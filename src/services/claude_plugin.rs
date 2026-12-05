@@ -41,7 +41,7 @@ const EXECUTABLES: &[&str] = &["hooks/tmux-title.sh", "hooks/heartbeat.sh"];
 
 /// Bumped whenever a shipped file changes, so an install by an older forestui
 /// is recognised as old rather than reported as the user having edited it.
-const SHIPPED_VERSION: &str = "5";
+const SHIPPED_VERSION: &str = "6";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -57,6 +57,13 @@ pub enum Status {
     /// Installed at this build's version, but these files differ from what it
     /// ships. That is a hand edit, and it is never overwritten unasked.
     Drifted(Vec<String>),
+    /// A *newer* forestui installed this — the user is running two builds,
+    /// say a branch beside a release. Not outdated: "upgrading" from here
+    /// would install the older hooks over the newer ones. Left alone unless
+    /// the user explicitly overwrites it.
+    Newer {
+        installed: String,
+    },
 }
 
 impl Status {
@@ -68,6 +75,11 @@ impl Status {
                 format!("Installed at version {installed}, this build ships {SHIPPED_VERSION}")
             }
             Status::Drifted(files) => format!("Installed, {} file(s) modified", files.len()),
+            Status::Newer { installed } => {
+                format!(
+                    "Installed at version {installed}, newer than this build's {SHIPPED_VERSION}"
+                )
+            }
         }
     }
 }
@@ -111,10 +123,13 @@ pub fn status_in(dir: &Path) -> Status {
     if !dir.join(".claude-plugin/plugin.json").exists() {
         return Status::NotInstalled;
     }
-    if installed_version(dir).as_deref() != Some(SHIPPED_VERSION) {
-        return Status::Outdated {
-            installed: installed_version(dir).unwrap_or_else(|| "unknown".to_string()),
-        };
+    let installed = installed_version(dir);
+    if installed.as_deref() != Some(SHIPPED_VERSION) {
+        let installed = installed.unwrap_or_else(|| "unknown".to_string());
+        if is_newer(&installed, SHIPPED_VERSION) {
+            return Status::Newer { installed };
+        }
+        return Status::Outdated { installed };
     }
 
     let drifted: Vec<String> = ASSETS
@@ -131,6 +146,19 @@ pub fn status_in(dir: &Path) -> Status {
         Status::Installed
     } else {
         Status::Drifted(drifted)
+    }
+}
+
+/// Whether an installed plugin version is ahead of this build's. Versions are
+/// plain integers; anything unparseable is not newer, so a corrupt install
+/// still reads as outdated and gets repaired.
+fn is_newer(installed: &str, shipped: &str) -> bool {
+    match (
+        installed.trim().parse::<u64>(),
+        shipped.trim().parse::<u64>(),
+    ) {
+        (Ok(installed), Ok(shipped)) => installed > shipped,
+        _ => false,
     }
 }
 
@@ -167,6 +195,16 @@ pub fn install_in(dir: &Path, overwrite_drift: bool) -> Result<(), String> {
             "{} was modified after forestui installed it ({}). Re-install to overwrite those edits.",
             dir.display(),
             files.join(", ")
+        ));
+    }
+    // Installing over a newer build's hooks is a downgrade — the same
+    // "only when explicitly asked" as overwriting a hand edit.
+    if let Status::Newer { installed } = status_in(dir)
+        && !overwrite_drift
+    {
+        return Err(format!(
+            "{} was installed by a newer forestui (version {installed}). Re-install to replace it with this build's.",
+            dir.display()
         ));
     }
 
@@ -293,6 +331,34 @@ mod tests {
         // Upgrading is not clobbering, so it needs no overwrite flag.
         install_in(&dir, false).expect("an upgrade installs without confirmation");
         assert_eq!(status_in(&dir), Status::Installed);
+    }
+
+    /// A branch build installed a newer plugin beside an older release. The
+    /// release must not call that outdated — "upgrading" would downgrade —
+    /// and must not nag about it at startup.
+    #[test]
+    fn a_newer_install_is_not_outdated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(PLUGIN_NAME);
+        install_in(&dir, false).unwrap();
+        let manifest = dir.join(".claude-plugin/plugin.json");
+        let newer = std::fs::read_to_string(&manifest)
+            .unwrap()
+            .replace(&format!("\"{SHIPPED_VERSION}\""), "\"999\"");
+        std::fs::write(&manifest, newer).unwrap();
+
+        let status = status_in(&dir);
+        assert_eq!(
+            status,
+            Status::Newer {
+                installed: "999".into()
+            }
+        );
+        assert_eq!(upgrade_notice(&status), None);
+        assert!(install_in(&dir, false).is_err(), "no silent downgrade");
+        install_in(&dir, true).expect("an explicit re-install replaces it");
+        assert_eq!(status_in(&dir), Status::Installed);
+        assert!(is_newer("10", "9") && !is_newer("9", "10") && !is_newer("x", "1"));
     }
 
     /// A hand-edited hook is the user's work. Reporting it and stopping is the

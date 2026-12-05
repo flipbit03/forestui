@@ -37,6 +37,29 @@ pub enum LivePlace {
 pub struct LiveSession {
     pub session_id: String,
     pub place: LivePlace,
+    /// What the plugin last reported the session doing — `Idle` when there is
+    /// no heartbeat (plugin missing) or no report yet.
+    pub state: crate::agent_status::AgentState,
+    /// Which report that was. Bumped on every hook, so a repeated word is
+    /// still news (see [`crate::agent_status::Tracker::observe`]).
+    pub seq: u64,
+    /// Where the session runs, for mapping it onto a worktree. Empty without
+    /// a heartbeat.
+    pub cwd: String,
+}
+
+impl LiveSession {
+    /// A live session with no report from the plugin yet.
+    #[cfg(test)]
+    pub fn new(session_id: impl Into<String>, place: LivePlace) -> Self {
+        Self {
+            session_id: session_id.into(),
+            place,
+            state: crate::agent_status::AgentState::Idle,
+            seq: 0,
+            cwd: String::new(),
+        }
+    }
 }
 
 /// A session's heartbeat, as `heartbeat.sh` writes it from inside the session.
@@ -48,6 +71,12 @@ pub struct Heartbeat {
     pub tmux_pane: String,
     #[serde(default)]
     pub cwd: String,
+    /// The plugin's word for what the session is doing; empty from a plugin
+    /// too old to report it.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub seq: u64,
 }
 
 /// Where the plugin writes heartbeats. Must match `heartbeat.sh` verbatim.
@@ -79,17 +108,39 @@ pub fn merge(
 ) -> Vec<LiveSession> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<LiveSession> = Vec::new();
+    // Every heartbeat carries the session's state, including those whose
+    // window the stamps already found — read them before the merge consumes
+    // the list.
+    let reports: std::collections::HashMap<String, (crate::agent_status::AgentState, u64, String)> =
+        beats
+            .iter()
+            .map(|beat| {
+                (
+                    beat.session_id.clone(),
+                    (
+                        crate::agent_status::AgentState::parse(&beat.status),
+                        beat.seq,
+                        beat.cwd.clone(),
+                    ),
+                )
+            })
+            .collect();
+    let report = |session_id: &str| reports.get(session_id).cloned().unwrap_or_default();
 
     // Stamped windows where Claude is the pane's foreground process. A window
     // whose Claude exited deliberately stays out: that session is free again.
     for window in windows {
         if window.running && seen.insert(window.session_id.clone()) {
+            let (state, seq, cwd) = report(&window.session_id);
             out.push(LiveSession {
                 session_id: window.session_id,
                 place: LivePlace::Window {
                     window_id: window.window_id,
                     window_name: window.window_name,
                 },
+                state,
+                seq,
+                cwd,
             });
         }
     }
@@ -111,6 +162,9 @@ pub fn merge(
             _ => LivePlace::Elsewhere { pid: beat.pid },
         };
         out.push(LiveSession {
+            state: crate::agent_status::AgentState::parse(&beat.status),
+            seq: beat.seq,
+            cwd: beat.cwd,
             session_id: beat.session_id,
             place,
         });
@@ -393,6 +447,60 @@ mod tests {
             "a traversal id escaped the live dir"
         );
 
+        // Every later hook reports a state, bumps the counter, and keeps the
+        // pid the full write found. The walk is not repeated for these.
+        let read = || -> Heartbeat {
+            serde_json::from_str(&std::fs::read_to_string(live.join("beat-1.json")).unwrap())
+                .unwrap()
+        };
+        let before = read();
+        assert_eq!(before.status, "working", "UserPromptSubmit reports working");
+        let report = |event: &str, input: &str| {
+            run(event, input, None);
+            read()
+        };
+        let perm = report(
+            "PermissionRequest",
+            r#"{"session_id":"beat-1","tool_name":"Bash"}"#,
+        );
+        assert_eq!(perm.status, "permission");
+        assert_eq!(perm.seq, before.seq + 1);
+        assert_eq!(perm.pid, 4242);
+        assert_eq!(perm.cwd, "/w/x", "a status-only report keeps the cwd");
+        assert_eq!(
+            report("PostToolUse", r#"{"session_id":"beat-1"}"#).status,
+            "working",
+            "an answered permission resumes work"
+        );
+        let done = report("Stop", r#"{"session_id":"beat-1"}"#);
+        assert_eq!(done.status, "done");
+        // The race the spike caught: a PostToolUse arriving after Stop must
+        // not reopen the turn.
+        let late = report("PostToolUse", r#"{"session_id":"beat-1"}"#);
+        assert_eq!(late.status, "done", "a late PostToolUse reopened the turn");
+        assert_eq!(late.seq, done.seq, "an ignored report is not news");
+        assert_eq!(
+            report(
+                "PermissionRequest",
+                r#"{"session_id":"beat-1","tool_name":"AskUserQuestion"}"#
+            )
+            .status,
+            "question",
+            "questions arrive through PermissionRequest too"
+        );
+        assert_eq!(
+            report("StopFailure", r#"{"session_id":"beat-1"}"#).status,
+            "error"
+        );
+        assert_eq!(
+            report("Notification", r#"{"session_id":"beat-1"}"#).status,
+            "idle"
+        );
+        assert!(
+            !live.join(".beat-1.lock").exists(),
+            "every hook releases its lock"
+        );
+
         // SessionEnd sweeps the heartbeat away.
         run("SessionEnd", r#"{"session_id":"beat-1"}"#, None);
         assert!(!live.join("beat-1.json").exists(), "SessionEnd must sweep");
@@ -404,6 +512,8 @@ mod tests {
             pid,
             tmux_pane: pane.into(),
             cwd: String::new(),
+            status: String::new(),
+            seq: 0,
         }
     }
 

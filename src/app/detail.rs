@@ -491,6 +491,14 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
                     title_line.push(("● live elsewhere".to_string(), theme::accent()));
                 }
             }
+            // What the agent is doing, in the same glyph the tab shows.
+            if let Some((indicator, glyph)) = app.agent_glyph(&session.id) {
+                title_line.push((" · ".to_string(), theme::muted()));
+                title_line.push((
+                    format!("{glyph} {}", indicator.label()),
+                    theme::agent(indicator),
+                ));
+            }
         }
         left.push(title_line);
         // The name is what you scan the list for, so it gets the whitespace —

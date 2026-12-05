@@ -78,6 +78,7 @@ pub fn render_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> Hits {
         Modal::CustomButtons(m) => custom_buttons(frame, m, area, &mut hits),
         Modal::EditButton(m) => edit_button(frame, m, area, &mut hits),
         Modal::ThemePicker(m) => theme_picker(frame, m, area, &mut hits),
+        Modal::AgentPicker(m) => agent_picker(frame, m, area, &mut hits),
         Modal::ClaudeIntegration(m) => claude_integration(frame, m, area, &mut hits),
         Modal::Confirm(m) => confirm(frame, m, area, &mut hits),
         Modal::RenameSession(m) => rename_session(frame, m, area, &mut hits),
@@ -698,9 +699,10 @@ fn create_from_issue(frame: &mut Frame, modal: &CreateFromIssueModal, area: Rect
 // ------------------------------------------------------------------ Settings
 
 fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hits) {
-    // Three labelled controls, the custom-button and integration sections, then
-    // the gap and the buttons.
-    let rect = widgets::centered_rect(WIDE, CHROME + 26, area);
+    // Three labelled controls, the custom-button, integration and agent-status
+    // sections, then the gap and the buttons. 36 rows in all, inside a
+    // 40-row terminal's 95%.
+    let rect = widgets::centered_rect(WIDE, CHROME + 30, area);
     let mut column = dialog(frame, rect, "Settings", theme::title());
 
     let editor = EDITORS
@@ -775,6 +777,37 @@ fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hit
                 modal.remote_control,
                 modal.focus == SettingsModal::FOCUS_REMOTE_CONTROL,
                 SettingsModal::FOCUS_REMOTE_CONTROL,
+            ),
+        ],
+        false,
+    );
+    // The style control animates at the chosen speed, so the dialog itself is
+    // the preview of what both pickers chose.
+    let spinner = crate::agent_status::spinner(modal.agent_spinner);
+    let frame_now = crate::agent_status::frame_at(crate::util::epoch_ms(), modal.agent_spinner_ms);
+    let glyph = crate::agent_status::Indicator::Working.glyph(spinner, frame_now);
+    column.line(frame, widgets::section("AGENT STATUS"));
+    column.controls(
+        frame,
+        hits,
+        vec![
+            control(
+                &format!("{glyph} {}…", spinner.name),
+                modal.focus == SettingsModal::FOCUS_SPINNER,
+                theme::Variant::Normal,
+                SettingsModal::FOCUS_SPINNER,
+            ),
+            control(
+                &format!("{} ms…", modal.agent_spinner_ms),
+                modal.focus == SettingsModal::FOCUS_SPEED,
+                theme::Variant::Normal,
+                SettingsModal::FOCUS_SPEED,
+            ),
+            checkbox(
+                "Title line on Claude panes",
+                modal.agent_title_line,
+                modal.focus == SettingsModal::FOCUS_TITLE_LINE,
+                SettingsModal::FOCUS_TITLE_LINE,
             ),
         ],
         false,
@@ -946,6 +979,83 @@ fn edit_button(frame: &mut Frame, modal: &EditButtonModal, area: Rect, hits: &mu
             ),
         ],
         true,
+    );
+}
+
+// -------------------------------------------------------------- Agent pickers
+
+fn agent_picker(
+    frame: &mut Frame,
+    modal: &crate::modal::AgentPickerModal,
+    area: Rect,
+    hits: &mut Hits,
+) {
+    use crate::agent_status::{Indicator, SPEEDS_MS, SPINNERS, frame_at, spinner};
+    use crate::modal::AgentPickerKind;
+
+    let rows = modal.len();
+    let title = match modal.kind {
+        AgentPickerKind::Style => "Spinner Style",
+        AgentPickerKind::Speed => "Spinner Speed",
+    };
+    let rect = widgets::centered_rect(48, CHROME + rows as u16 + 2, area);
+    let mut column = dialog(frame, rect, title, theme::title());
+    let now = crate::util::epoch_ms();
+
+    for row in 0..rows {
+        let Some(line_rect) = column.take(1) else {
+            break;
+        };
+        // Every row animates with its own candidate, so the list compares
+        // the options side by side as they will actually move.
+        let (candidate, speed, label, strip) = match modal.kind {
+            AgentPickerKind::Style => {
+                let candidate = &SPINNERS[row];
+                (
+                    candidate,
+                    modal.speed_ms,
+                    candidate.name.to_string(),
+                    candidate.frames.concat(),
+                )
+            }
+            AgentPickerKind::Speed => {
+                let candidate = spinner(modal.spinner);
+                (
+                    candidate,
+                    SPEEDS_MS[row],
+                    format!("{} ms", SPEEDS_MS[row]),
+                    String::new(),
+                )
+            }
+        };
+        let glyph = Indicator::Working.glyph(candidate, frame_at(now, speed));
+        let selected = row == modal.index;
+        let row_style = if selected {
+            theme::cursor()
+        } else {
+            theme::secondary()
+        };
+        let width = (line_rect.width as usize).saturating_sub(7);
+        let text = if strip.is_empty() {
+            format!("{label:<width$}")
+        } else {
+            let pad = width.saturating_sub(strip.chars().count() + 1);
+            format!("{label:<pad$} {strip}")
+        };
+        let line = Line::from(vec![
+            Span::styled(if selected { " ▸ " } else { "   " }.to_string(), row_style),
+            Span::styled(glyph.to_string(), row_style.fg(theme::active().warning)),
+            Span::styled("  ", row_style),
+            Span::styled(text, row_style),
+        ]);
+        frame.render_widget(Paragraph::new(line), line_rect);
+        hits.push((line_rect, row, ModalClick::Activate));
+    }
+    column.gap();
+    column.text(
+        frame,
+        "↑/↓ choose · Enter apply · Esc cancel",
+        theme::muted(),
     );
 }
 

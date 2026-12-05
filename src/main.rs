@@ -1,5 +1,6 @@
 //! forestui — a terminal UI for managing Git worktrees.
 
+mod agent_status;
 mod app;
 mod cli;
 mod event;
@@ -141,6 +142,15 @@ async fn run(self_update: bool, modes: terminal::InputModes) -> anyhow::Result<(
             app.redraw = false;
             if let Err(error) = ui_terminal.draw(|frame| ui::draw(frame, &mut app)) {
                 break Err(anyhow::Error::from(error));
+            }
+            // Escape sequences for the outer terminal (the OSC 9;4 progress
+            // ring) go out between frames, never inside one.
+            let out = app.agents.take_terminal_output();
+            if !out.is_empty() {
+                use std::io::Write;
+                let mut stdout = std::io::stdout();
+                let _ = stdout.write_all(out.as_bytes());
+                let _ = stdout.flush();
             }
         }
         let Some(event) = rx.recv().await else {

@@ -161,6 +161,8 @@ pub enum AppEvent {
     },
     /// Reload the detail pane only.
     ReloadDetail,
+    /// The agent status engine's background results and tmux's own events.
+    Agents(crate::app::agents::AgentEvent),
 }
 
 /// Clonable handle used by background tasks to push events back to the loop.

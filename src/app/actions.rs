@@ -164,13 +164,17 @@ impl App {
                 // `branch_prefix`, so a changed prefix has to rebuild the rows
                 // or they keep showing the old elision until something else does.
                 self.rebuild_rows();
+                // The title line and the spinner style may have changed.
+                self.agents_sync();
             }
             // The picker already applied the theme live and `receive_child`
             // carried the slug into the Settings dialog; persisting waits for
             // Save.
             ModalResult::CustomButtonsSaved(_)
             | ModalResult::CustomButtonSaved(_)
-            | ModalResult::ThemeChosen(_) => {}
+            | ModalResult::ThemeChosen(_)
+            | ModalResult::SpinnerChosen(_)
+            | ModalResult::SpinnerSpeedChosen(_) => {}
             ModalResult::Confirmed(action) => self.apply_confirmed(action),
             ModalResult::SessionRenamed {
                 path,

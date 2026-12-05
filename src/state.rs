@@ -37,7 +37,7 @@ impl WorktreeReconcile {
 /// path instead made a symlinked forest compare a config entry against
 /// git's resolved listing as *different* locations, and prune a row git
 /// still tracked.
-fn resolve(path: &str) -> PathBuf {
+pub(crate) fn resolve(path: &str) -> PathBuf {
     let expanded = crate::util::expanduser(path);
     if let Ok(resolved) = std::fs::canonicalize(&expanded) {
         return resolved;

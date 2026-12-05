@@ -991,13 +991,13 @@ mod tests {
         app.state.toggle_pin(&path, "abc");
         app.live_sessions.insert(
             "abc".into(),
-            crate::services::live::LiveSession {
-                session_id: "abc".into(),
-                place: crate::services::live::LivePlace::Window {
+            crate::services::live::LiveSession::new(
+                "abc",
+                crate::services::live::LivePlace::Window {
                     window_id: "@9".into(),
                     window_name: "claude:demo:wt".into(),
                 },
-            },
+            ),
         );
         let screen = render(&mut app);
         // The badge rides the title line, naming the window only because it

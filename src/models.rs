@@ -313,6 +313,26 @@ pub struct Settings {
     /// off.
     #[serde(default = "default_true")]
     pub remote_control: bool,
+    /// Slug of the spinner style for working agents
+    /// (`agent_status::SPINNERS`). Unknown slugs fall back to the default.
+    #[serde(default = "default_agent_spinner")]
+    pub agent_spinner: String,
+    /// How long each spinner frame stays up, in milliseconds. Snapped to the
+    /// nearest speed Settings offers.
+    #[serde(default = "default_agent_spinner_ms")]
+    pub agent_spinner_ms: u64,
+    /// Draw a title line — the agent's icon and Claude's own title — on top
+    /// of every Claude pane. On by default, like the tab icons it mirrors.
+    #[serde(default = "default_true")]
+    pub agent_title_line: bool,
+}
+
+fn default_agent_spinner() -> String {
+    crate::agent_status::DEFAULT_SPINNER.into()
+}
+
+fn default_agent_spinner_ms() -> u64 {
+    crate::agent_status::DEFAULT_SPEED_MS
 }
 
 impl Default for Settings {
@@ -323,6 +343,9 @@ impl Default for Settings {
             theme_name: default_theme_name(),
             custom_buttons: Vec::new(),
             remote_control: true,
+            agent_spinner: default_agent_spinner(),
+            agent_spinner_ms: default_agent_spinner_ms(),
+            agent_title_line: true,
         }
     }
 }

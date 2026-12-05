@@ -49,11 +49,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) -> Option<HoverReveal>
         Some(HitTarget::SidebarRow(index)) | Some(HitTarget::SidebarToggle(index)) => Some(index),
         _ => None,
     };
+    let icons: Vec<Option<Icon>> = app.rows.iter().map(|row| row_icon(app, row)).collect();
     let items: Vec<ListItem> = app
         .rows
         .iter()
+        .zip(&icons)
         .enumerate()
-        .map(|(index, row)| row_to_item(row, hovered == Some(index)))
+        .map(|(index, (row, icon))| row_to_item(row, *icon, hovered == Some(index)))
         .collect();
     let mut state = ListState::default();
     state.select(Some(app.sidebar_index));
@@ -118,7 +120,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) -> Option<HoverReveal>
     if screen_row >= inner.height as usize {
         return None;
     }
-    let line = row_line(row);
+    let line = row_line(row, icons.get(index).copied().flatten());
     if line.width() <= inner.width as usize {
         return None;
     }
@@ -199,10 +201,42 @@ fn draw_gh_status(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn row_to_item(row: &SidebarRow, hovered: bool) -> ListItem<'static> {
+/// An agent indicator and the glyph to draw it with.
+type Icon = (crate::agent_status::Indicator, &'static str);
+
+/// The most urgent agent state on a row: the sessions running in that
+/// worktree, or in the repository's own checkout — plus, while a repository
+/// is folded shut, everything under it, so a collapsed tree still says when
+/// something inside needs the user.
+fn row_icon(app: &App, row: &SidebarRow) -> Option<Icon> {
+    match row {
+        SidebarRow::Repository { id, collapsed, .. } => {
+            let mut ids = vec![*id];
+            if *collapsed && let Some(repo) = app.state.repositories().iter().find(|r| r.id == *id)
+            {
+                ids.extend(repo.worktrees.iter().map(|w| w.id));
+            }
+            app.agent_glyph_for_rows(&ids)
+        }
+        SidebarRow::Worktree { id, .. } => app.agent_glyph_for_rows(&[*id]),
+        _ => None,
+    }
+}
+
+fn icon_spans(icon: Option<Icon>) -> Vec<Span<'static>> {
+    match icon {
+        Some((indicator, glyph)) => vec![
+            Span::styled(glyph.to_string(), theme::agent(indicator)),
+            Span::raw(" "),
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn row_to_item(row: &SidebarRow, icon: Option<Icon>, hovered: bool) -> ListItem<'static> {
     // `ListItem`'s own style paints the whole row, so hover reads as a band
     // across the sidebar exactly as Textual's `ListItem:hover` did.
-    let item = ListItem::new(row_line(row));
+    let item = ListItem::new(row_line(row, icon));
     if hovered {
         item.style(Style::default().bg(theme::active().bg_hover))
     } else {
@@ -213,7 +247,7 @@ fn row_to_item(row: &SidebarRow, hovered: bool) -> ListItem<'static> {
 /// One sidebar row as its full, unclipped line. The list clips this at the
 /// divider; the hover reveal draws it whole — both must come from here or the
 /// revealed text could disagree with the row it replaces.
-fn row_line(row: &SidebarRow) -> Line<'static> {
+fn row_line(row: &SidebarRow, icon: Option<Icon>) -> Line<'static> {
     match row {
         SidebarRow::Repository {
             name,
@@ -230,10 +264,10 @@ fn row_line(row: &SidebarRow) -> Line<'static> {
                 (true, false) => "▼ ",
                 (true, true) => "▶ ",
             };
-            Line::from(vec![
-                Span::styled(twisty, theme::muted()),
-                Span::styled(name.clone(), theme::title()),
-            ])
+            let mut spans = vec![Span::styled(twisty, theme::muted())];
+            spans.extend(icon_spans(icon));
+            spans.push(Span::styled(name.clone(), theme::title()));
+            Line::from(spans)
         }
         SidebarRow::Worktree {
             name,
@@ -242,10 +276,9 @@ fn row_line(row: &SidebarRow) -> Line<'static> {
             ..
         } => {
             let connector = if *is_last { "└─" } else { "├─" };
-            let mut spans = vec![Span::styled(
-                format!("{connector} {name}"),
-                theme::primary(),
-            )];
+            let mut spans = vec![Span::styled(format!("{connector} "), theme::primary())];
+            spans.extend(icon_spans(icon));
+            spans.push(Span::styled(name.clone(), theme::primary()));
             if let Some(branch) = branch {
                 spans.push(Span::styled(format!(" [{branch}]"), theme::accent()));
             }
@@ -277,7 +310,7 @@ mod tests {
             branch: Some("release-2".into()),
             is_last: true,
         };
-        let rendered = format!("{:?}", row_to_item(&row, false));
+        let rendered = format!("{:?}", row_to_item(&row, None, false));
         // The Textual build lost this to console-markup parsing; assert it survives.
         assert!(rendered.contains("release-2"));
         assert!(rendered.contains("wt-two"));
@@ -294,8 +327,36 @@ mod tests {
             branch: None,
             is_last: true,
         };
-        let rendered = format!("{:?}", row_to_item(&row, false));
+        let rendered: String = row_line(&row, None)
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
         assert!(rendered.contains("wt-two"));
         assert!(!rendered.contains('['));
+    }
+
+    /// The agent icon sits between the tree angle and the name, in the
+    /// indicator's colour — the same place the tab puts it.
+    #[test]
+    fn an_agent_icon_leads_the_name() {
+        let row = SidebarRow::Worktree {
+            repo_id: Uuid::new_v4(),
+            id: Uuid::new_v4(),
+            name: "wt-two".into(),
+            branch: None,
+            is_last: false,
+        };
+        let line = row_line(
+            &row,
+            Some((crate::agent_status::Indicator::Permission, "!")),
+        );
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "├─ ! wt-two");
+        let icon = line.spans.iter().find(|s| s.content == "!").unwrap();
+        assert_eq!(
+            icon.style,
+            theme::agent(crate::agent_status::Indicator::Permission)
+        );
     }
 }

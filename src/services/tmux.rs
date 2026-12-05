@@ -1,10 +1,11 @@
 //! tmux integration.
 //!
-//! Every call shells out to the `tmux` binary. The commands are short-lived and
-//! synchronous — the same blocking behaviour the libtmux-based build had.
+//! Every call travels over forestui's one control-mode connection (see
+//! [`crate::services::tmux_control`]) and blocks for its reply — a few
+//! milliseconds, with no process started per call. Only the bootstrap in
+//! `cli.rs`, which runs before any session exists, starts `tmux` itself.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const TUI_EDITORS: [&str; 10] = [
     "vim", "nvim", "vi", "emacs", "nano", "helix", "hx", "micro", "kakoune", "kak",
@@ -28,15 +29,12 @@ fn tmux(args: &[&str]) -> Option<String> {
     // `new-window` opened a real window in a real session; this gate makes
     // that whole class impossible instead of relying on every future test to
     // stay away from the launch paths. Under the gate tmux reads and writes
-    // both answer as they do outside tmux entirely.
+    // both answer as they do outside tmux entirely. (The control connection
+    // carries the same gate, so this one is belt and braces.)
     if cfg!(test) {
         return None;
     }
-    let output = Command::new("tmux").args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).to_string())
+    crate::services::tmux_control::run(args)
 }
 
 /// The tmux session forestui creates its windows in.
@@ -82,7 +80,12 @@ pub fn current_session() -> Option<String> {
     let clients = tmux(&[
         "list-clients",
         "-F",
-        "#{client_activity} #{session_id} #{session_group}",
+        // A control-mode client — forestui's own connection among them —
+        // is not a terminal anyone is looking at; its line comes out empty
+        // and the parse skips it. Counting it would make forestui's own
+        // commands the "most recent activity" and pin every new window to
+        // the session the connection happens to be attached to.
+        "#{?client_control_mode,,#{client_activity} #{session_id} #{session_group}}",
     ])
     .unwrap_or_default();
     Some(most_active_in_group(&clients, &group, &own))
@@ -140,8 +143,17 @@ pub fn rename_window_by_id(window_id: &str, name: &str) -> bool {
 }
 
 /// Jump to a window, for the duplicate-open guard's "switch there" choice.
+///
+/// Qualified with the session the user is looking at. A bare window id
+/// resolves against the *calling client's* session, and the caller is now
+/// the control connection — in a grouped setup that is whichever group
+/// member it attached to, not necessarily the terminal in front of the user.
 pub fn select_window(window_id: &str) -> bool {
-    tmux(&["select-window", "-t", window_id]).is_some()
+    let target = match current_session() {
+        Some(session) => format!("{session}:{window_id}"),
+        None => window_id.to_string(),
+    };
+    tmux(&["select-window", "-t", &target]).is_some()
 }
 
 /// The window holding a pane, and the tmux session that owns it.
@@ -447,7 +459,7 @@ pub fn create_editor_window(worktree_name: &str, worktree_path: &str, editor: &s
     let window_name = format!("edit:{worktree_name}");
 
     if let Some(existing) = find_window(&window_name) {
-        return tmux(&["select-window", "-t", &existing]).is_some();
+        return select_window(&existing);
     }
     new_window(&window_name, worktree_path, Some(&format!("{editor} ."))).is_some()
 }
