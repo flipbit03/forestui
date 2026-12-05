@@ -128,14 +128,20 @@ if [ -z "$found" ]; then
     case "$pid" in '' | 0 | 1) break ;; esac
     # macOS ps prints comm as the executable's full path; Linux prints the
     # bare name. Compared by basename so both answer the same question.
+    # The native installer names the binary after its version
+    # (`~/.local/share/claude/versions/2.1.337`), so a bare version is
+    # Claude too — and so is anything launched as `claude …`.
     comm=$(ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ')
     comm=${comm##*/}
+    arg0=$(ps -o args= -p "$pid" 2>/dev/null | awk '{print $1}')
+    arg0=${arg0##*/}
     case "$comm" in
-      claude* | node*)
-        found="$pid"
-        break
-        ;;
+      claude* | node* | [0-9]*.[0-9]*.[0-9]*) found="$pid" ;;
     esac
+    case "$arg0" in
+      claude*) found="$pid" ;;
+    esac
+    [ -n "$found" ] && break
     i=$((i + 1))
   done
   # No claude in the ancestry: write nothing. A heartbeat that cannot be

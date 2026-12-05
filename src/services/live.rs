@@ -246,9 +246,9 @@ pub fn read_heartbeats_in(dir: &Path, alive: impl Fn(&[u32]) -> HashSet<u32>) ->
         .collect()
 }
 
-/// Which of these pids are running claude right now. One `ps` for the lot;
-/// a reused pid whose command is something else does not count — a heartbeat
-/// must never outlive the session it describes.
+/// Which of these pids are running claude right now. Two `ps` calls for the
+/// lot; a reused pid whose command is something else does not count — a
+/// heartbeat must never outlive the session it describes.
 fn alive_claude_pids(pids: &[u32]) -> HashSet<u32> {
     if pids.is_empty() {
         return HashSet::new();
@@ -258,23 +258,56 @@ fn alive_claude_pids(pids: &[u32]) -> HashSet<u32> {
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["-o", "pid=,comm=", "-p", &list])
-        .output()
-    else {
-        return HashSet::new();
+    let column = |field: &str| -> std::collections::HashMap<u32, String> {
+        let Ok(output) = std::process::Command::new("ps")
+            .args(["-o", &format!("pid=,{field}="), "-p", &list])
+            .output()
+        else {
+            return Default::default();
+        };
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_start();
+                let (pid, rest) = line.split_once(char::is_whitespace)?;
+                Some((pid.parse().ok()?, rest.trim().to_string()))
+            })
+            .collect()
     };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let pid: u32 = parts.next()?.parse().ok()?;
-            // macOS ps prints comm as the executable's full path; Linux the
-            // bare name. Compared by basename so both answer alike.
-            let comm = parts.next()?.rsplit('/').next()?;
-            (comm.starts_with("claude") || comm.starts_with("node")).then_some(pid)
-        })
+    let comms = column("comm");
+    let args = column("args");
+    comms
+        .into_iter()
+        .filter(|(pid, comm)| looks_like_claude(comm, args.get(pid).map_or("", String::as_str)))
+        .map(|(pid, _)| pid)
         .collect()
+}
+
+/// Whether a process is Claude, from its `comm` and `args` as `ps` prints
+/// them. Must agree with `heartbeat.sh`'s walk, which recorded the pid.
+///
+/// - `claude…` or `node…` as the executable (an npm install runs under node);
+/// - a bare version as the executable — the native installer's binary is
+///   `~/.local/share/claude/versions/2.1.337`, so that is what `comm` says;
+/// - `claude …` as the command line, whatever the binary is called.
+///
+/// macOS prints `comm` as a full path and Linux as a bare name, so both are
+/// compared by basename.
+pub fn looks_like_claude(comm: &str, args: &str) -> bool {
+    let base = |s: &str| s.rsplit('/').next().unwrap_or("").to_string();
+    let comm = base(comm.trim());
+    let arg0 = base(args.split_whitespace().next().unwrap_or(""));
+    let is_version = {
+        let parts: Vec<&str> = comm.split('.').collect();
+        parts.len() >= 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    };
+    comm.starts_with("claude")
+        || comm.starts_with("node")
+        || is_version
+        || arg0.starts_with("claude")
 }
 
 #[cfg(test)]
@@ -326,6 +359,32 @@ mod tests {
             "mismatched file swept"
         );
         assert!(dir.path().join("alive-1.json").exists(), "live one kept");
+    }
+
+    /// The native installer's binary is named after its version; a heartbeat
+    /// from such a session used to be swept as dead on the first scan.
+    #[test]
+    fn claude_is_recognised_however_it_was_installed() {
+        assert!(looks_like_claude("2.1.337", "claude --model haiku"));
+        assert!(looks_like_claude(
+            "/Users/x/.local/share/claude/versions/2.1.337",
+            "/Users/x/.local/bin/claude"
+        ));
+        assert!(looks_like_claude("claude", "claude"));
+        assert!(looks_like_claude(
+            "node",
+            "node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"
+        ));
+        assert!(
+            looks_like_claude("2.1.337", ""),
+            "version-named binary alone"
+        );
+        assert!(!looks_like_claude("zsh", "-zsh"));
+        assert!(!looks_like_claude("python3", "python3 server.py"));
+        assert!(
+            !looks_like_claude("3.12", "python3.12"),
+            "two-part versions are not claude"
+        );
     }
 
     /// A missing directory is the common case (plugin not installed, nothing
