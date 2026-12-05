@@ -12,7 +12,7 @@
 //!   a fresh scan or a fresh view of who is looking at what.
 //! - **Screen checks** cover what hooks cannot see. While a session is taken
 //!   to be working or waiting, its pane is read once a second for Claude's
-//!   spinner line (see `agent_status::spinner_visible`).
+//!   spinner line, its input box, or a dialog (see `agent_status::classify`).
 //! - **The spinner** turns on the wall clock at the user's chosen speed; each
 //!   new frame is pushed to the windows that are spinning.
 //!
@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::App;
-use crate::agent_status::{Indicator, Tracker, frame_at, speed, spinner, spinner_visible};
+use crate::agent_status::{Indicator, Screen, Tracker, classify, frame_at, speed, spinner};
 use crate::event::AppEvent;
 use crate::services::live::LivePlace;
 use crate::services::tmux_control::{self, Notice};
@@ -42,9 +42,10 @@ pub enum AgentEvent {
         managed: Vec<String>,
         unseen: Vec<(String, Indicator)>,
     },
-    /// Screen checks: per session, whether Claude's spinner line is on its
-    /// pane (`None` when the pane did not look like Claude's).
-    Screens(Vec<(String, Option<bool>)>),
+    /// Screen checks: per session, what its pane shows (`None` when the pane
+    /// did not look like Claude's) and a digest of the pane's text, to tell a
+    /// pane still being written to from one that went still.
+    Screens(Vec<(String, Option<Screen>, u64)>),
 }
 
 /// tmux's answer to "who is looking at what".
@@ -117,6 +118,8 @@ pub struct Agents {
     /// worktree id), by its working directory. Worked out when the live
     /// picture changes, never while drawing — it resolves paths on disk.
     owners: HashMap<String, uuid::Uuid>,
+    /// The last screen check's digest per session.
+    screen_digests: HashMap<String, u64>,
 }
 
 impl Agents {
@@ -278,9 +281,16 @@ impl App {
             AgentEvent::Screens(results) => {
                 self.agents.screen_in_flight = false;
                 let mut changed = false;
-                for (session, visible) in results {
-                    if let Some(visible) = visible {
-                        changed |= self.agents.tracker.screen(&session, visible);
+                for (session, screen, digest) in results {
+                    // No earlier capture to compare with: give it the benefit
+                    // of the doubt rather than count a miss.
+                    let moved = self
+                        .agents
+                        .screen_digests
+                        .insert(session.clone(), digest)
+                        .is_none_or(|previous| previous != digest);
+                    if let Some(screen) = screen {
+                        changed |= self.agents.tracker.screen(&session, screen, moved);
                     }
                 }
                 if changed {
@@ -378,6 +388,9 @@ impl App {
         }
         let live = &self.live_sessions;
         self.agents.tracker.retain(|id| live.contains_key(id));
+        self.agents
+            .screen_digests
+            .retain(|id, _| live.contains_key(id));
         self.agents_index_owners();
         self.agents_sync();
         if changed {
@@ -468,9 +481,15 @@ impl App {
             let results = targets
                 .into_iter()
                 .map(|(session, window)| {
-                    let visible = tmux_control::run(&["capture-pane", "-p", "-t", &window])
-                        .and_then(|text| spinner_visible(&text));
-                    (session, visible)
+                    let text = tmux_control::run(&["capture-pane", "-p", "-t", &window])
+                        .unwrap_or_default();
+                    let digest = {
+                        use std::hash::{Hash, Hasher};
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        text.hash(&mut hasher);
+                        hasher.finish()
+                    };
+                    (session, classify(&text), digest)
                 })
                 .collect();
             tx.send(AppEvent::Agents(AgentEvent::Screens(results)));

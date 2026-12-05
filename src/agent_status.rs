@@ -243,28 +243,38 @@ impl Tracker {
         before != self.indicator(session_id)
     }
 
-    /// Fold a screen check: whether Claude's spinner line is on the pane.
-    /// Hooks cannot see an Esc (no hook fires) or an approval (nothing fires
-    /// until the tool finishes); the screen can. Returns whether the
-    /// indicator changed.
-    pub fn screen(&mut self, session_id: &str, spinner_visible: bool) -> bool {
+    /// Fold a screen check. Hooks cannot see an Esc (no hook fires), an
+    /// approval or an answer (nothing fires until the tool finishes), or a
+    /// denial (nothing fires at all); the screen can. `changed` says whether
+    /// the pane's content moved since the previous check: Claude hides its
+    /// spinner line while streaming text, so a pane that is still being
+    /// written to counts as working too. Returns whether the indicator
+    /// changed.
+    pub fn screen(&mut self, session_id: &str, screen: Screen, changed: bool) -> bool {
         let before = self.indicator(session_id);
-        match (self.effective.get(session_id).copied(), spinner_visible) {
-            (Some(AgentState::Working), false) => {
+        let state = self.effective.get(session_id).copied();
+        match (state, screen) {
+            (Some(AgentState::Working), Screen::Working) => {
+                self.misses.remove(session_id);
+            }
+            (Some(AgentState::Working), _) if changed => {
+                self.misses.remove(session_id);
+            }
+            // Working, but no spinner and nothing moving: an Esc ended it.
+            (Some(AgentState::Working), Screen::Prompt | Screen::Other)
+            // Waiting, but the prompt is back: denied or cancelled.
+            | (Some(AgentState::Permission | AgentState::Question), Screen::Prompt) => {
                 let misses = self.misses.entry(session_id.to_string()).or_default();
                 *misses += 1;
                 if *misses >= MISSES_TO_IDLE {
                     self.misses.remove(session_id);
-                    self.effective
-                        .insert(session_id.to_string(), AgentState::Idle);
+                    self.effective.insert(session_id.to_string(), AgentState::Idle);
                 }
             }
-            (Some(AgentState::Working), true) => {
+            // Waiting, and the spinner is back: approved or answered.
+            (Some(AgentState::Permission | AgentState::Question), Screen::Working) => {
                 self.misses.remove(session_id);
-            }
-            (Some(AgentState::Permission | AgentState::Question), true) => {
-                self.effective
-                    .insert(session_id.to_string(), AgentState::Working);
+                self.effective.insert(session_id.to_string(), AgentState::Working);
             }
             _ => {}
         }
@@ -337,16 +347,31 @@ impl Tracker {
     }
 }
 
-/// Whether a pane's text shows Claude's spinner line — `✽ Embellishing… (5s ·
-/// ↓ 114 tokens)` — which Claude draws exactly while it works: thinking,
-/// streaming, running a tool. `None` when the screen does not look like
-/// Claude's at all (no input box), which must change nothing.
+/// What a Claude pane shows, as far as the status cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    /// The spinner line — `✽ Embellishing… (5s · ↓ 114 tokens)` — which
+    /// Claude draws exactly while it works: thinking, streaming, running a
+    /// tool.
+    Working,
+    /// The input box, ready for a prompt, and no spinner: nothing is
+    /// happening and nothing is being asked.
+    Prompt,
+    /// Anything else — a permission or question dialog in place of the
+    /// input box.
+    Other,
+}
+
+/// Read a pane's text. `None` when the screen does not look like Claude's
+/// at all (no input box or dialog rules), which must change nothing.
 ///
-/// The line sits just above the input box, whose borders are full-width
-/// `─` rules — at most with a `⎿ Tip:` line or blanks between. Only that
-/// first line above the box is looked at, so a quote of an old spinner line
-/// in a turn's output can never be mistaken for a live one.
-pub fn spinner_visible(pane_text: &str) -> Option<bool> {
+/// Claude's input box is two full-width `─` rules with the `❯` prompt on the
+/// line right after the first; the spinner line sits just above the box, at
+/// most with a `⎿ Tip:` line or blanks between. Only that first line above
+/// the box is looked at, so a quote of an old spinner line in a turn's
+/// output can never be mistaken for a live one. A dialog replaces the box:
+/// its first line after the rule is the dialog's title, not `❯`.
+pub fn classify(pane_text: &str) -> Option<Screen> {
     let lines: Vec<&str> = pane_text.lines().collect();
     let rules: Vec<usize> = lines
         .iter()
@@ -362,7 +387,17 @@ pub fn spinner_visible(pane_text: &str) -> Option<bool> {
         let trimmed = line.trim();
         !trimmed.is_empty() && !trimmed.starts_with('⎿')
     });
-    Some(above.is_some_and(|line| is_spinner_line(line)))
+    if above.is_some_and(|line| is_spinner_line(line)) {
+        return Some(Screen::Working);
+    }
+    let prompt = lines
+        .get(top + 1)
+        .is_some_and(|line| line.trim_start().starts_with('❯'));
+    Some(if prompt {
+        Screen::Prompt
+    } else {
+        Screen::Other
+    })
 }
 
 /// A horizontal rule: a line that starts with a run of `─` and is mostly
@@ -562,8 +597,14 @@ mod tests {
     fn the_screen_corrects_what_hooks_cannot_see() {
         let mut t = Tracker::default();
         t.observe("s", AgentState::Working, 1, false);
-        assert!(!t.screen("s", false), "one miss is not enough");
-        assert!(t.screen("s", false), "two misses end the spinner (Esc)");
+        assert!(
+            !t.screen("s", Screen::Prompt, false),
+            "one miss is not enough"
+        );
+        assert!(
+            t.screen("s", Screen::Prompt, false),
+            "two misses end the spinner (Esc)"
+        );
         assert_eq!(t.indicator("s"), None);
         // The correction holds until the plugin says something new — even the
         // same word, which is the next prompt after the Esc.
@@ -573,14 +614,41 @@ mod tests {
         assert_eq!(t.indicator("s"), Some(Indicator::Working));
 
         t.observe("s", AgentState::Permission, 3, false);
-        assert!(!t.screen("s", false), "a dialog shows no spinner");
-        assert!(t.screen("s", true), "spinner back: approved");
+        assert!(
+            !t.screen("s", Screen::Other, false),
+            "the dialog is still up"
+        );
+        assert!(!t.screen("s", Screen::Other, false));
+        assert_eq!(t.indicator("s"), Some(Indicator::Permission));
+        assert!(
+            t.screen("s", Screen::Working, false),
+            "spinner back: approved"
+        );
         assert_eq!(t.indicator("s"), Some(Indicator::Working));
         // A spinner between misses resets the count.
-        t.screen("s", false);
-        t.screen("s", true);
-        assert!(!t.screen("s", false));
+        t.screen("s", Screen::Other, false);
+        t.screen("s", Screen::Working, false);
+        assert!(!t.screen("s", Screen::Other, false));
         assert_eq!(t.indicator("s"), Some(Indicator::Working));
+
+        // Streaming text: no spinner line, but the pane keeps changing.
+        t.observe("s", AgentState::Working, 10, false);
+        for _ in 0..5 {
+            assert!(!t.screen("s", Screen::Prompt, true), "still streaming");
+        }
+        assert_eq!(t.indicator("s"), Some(Indicator::Working));
+        t.screen("s", Screen::Prompt, false);
+        assert!(
+            t.screen("s", Screen::Prompt, false),
+            "went still: interrupted"
+        );
+        assert_eq!(t.indicator("s"), None);
+
+        // Denied: the prompt is back, with no spinner and no hook.
+        t.observe("s", AgentState::Question, 4, false);
+        assert!(!t.screen("s", Screen::Prompt, false));
+        assert!(t.screen("s", Screen::Prompt, false), "denied or cancelled");
+        assert_eq!(t.indicator("s"), None);
     }
 
     #[test]
@@ -596,7 +664,7 @@ mod tests {
 
     /// Screens captured from Claude Code 2.1.337 inside tmux.
     #[test]
-    fn the_spinner_line_is_recognised_where_claude_draws_it() {
+    fn claude_screens_are_read_where_claude_draws_them() {
         let working = "\
 ● Creating made-by-claude.txt, sleeping 6 seconds, printing ok · 2s
   ⎿  $ touch made-by-claude.txt && sleep 6 && echo ok (3s)
@@ -607,7 +675,7 @@ mod tests {
 ────────────────────────────────────────────────────────────────────────────
   cadu@host work (master) [Haiku 5.5 medium] ctx:4%
   -- INSERT -- ⏵⏵ auto mode on (shift+tab to cycle)";
-        assert_eq!(spinner_visible(working), Some(true));
+        assert_eq!(classify(working), Some(Screen::Working));
 
         let done = "\
 ✽ Embellishing… (5s · ↓ 114 tokens) was the old line, quoted in output
@@ -617,7 +685,7 @@ mod tests {
 ❯
 ────────────────────────────────────────────────────────────────────────────
   -- INSERT -- ⏸ manual mode on";
-        assert_eq!(spinner_visible(done), Some(false));
+        assert_eq!(classify(done), Some(Screen::Prompt));
 
         let dialog = "\
 ────────────────────────────────────────────────────────────────────────────
@@ -628,9 +696,33 @@ mod tests {
    4. No
  Esc to cancel · Tab to amend
 ─────────────────────────────────────────────────────────────── spike-perm ─";
-        assert_eq!(spinner_visible(dialog), Some(false));
+        assert_eq!(classify(dialog), Some(Screen::Other));
 
-        assert_eq!(spinner_visible("bash-5.2$ ls\nfoo bar"), None, "not Claude");
+        assert_eq!(classify("bash-5.2$ ls\nfoo bar"), None, "not Claude");
+
+        // After a denial, captured live: no spinner, the prompt is back.
+        let denied = "\
+❯ Use the Bash tool to run exactly: touch denied.txt && echo hi
+  Did not run 1 call
+  ⎿  $ touch denied.txt && echo hi
+  ⎿  Interrupted · What should Claude do instead?
+──────────────────────────────────────────────────────────── claude:demo:feature-a ─
+❯
+────────────────────────────────────────────────────────────────────────────
+  -- INSERT -- ⏸ manual mode on";
+        assert_eq!(classify(denied), Some(Screen::Prompt));
+
+        // The question dialog, captured live.
+        let question = "\
+❯ Use the AskUserQuestion tool to ask me whether I prefer tea or coffee.
+────────────────────────────────────────────────────────────────────────────
+ ☐ Drink
+Do you prefer tea or coffee?
+❯ 1. Tea
+  2. Coffee
+────────────────────────────────────────────────────────────────────────────
+Enter to select · ↑/↓ to navigate · Esc to cancel";
+        assert_eq!(classify(question), Some(Screen::Other));
         assert!(is_spinner_line("· Generating… (3s · ↓ 115 tokens)"));
         assert!(is_spinner_line("✢ Kneading…"));
         assert!(!is_spinner_line("✻ Crunched for 3s · done 7:18 PM"));

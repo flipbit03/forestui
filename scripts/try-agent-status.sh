@@ -2,6 +2,7 @@
 # try-agent-status.sh — try this branch's forestui hands-on, fully sandboxed.
 #
 #   usage: scripts/try-agent-status.sh [--keep] [--model <model>]
+#          scripts/try-agent-status.sh --cleanup <sandbox-dir>
 #
 # Run it from a NEW terminal tab, outside tmux. It builds the branch, then
 # starts forestui on a private everything:
@@ -17,10 +18,12 @@
 #   - a throwaway forest with one demo repository and two worktrees, already
 #     marked trusted so Claude does not stop to ask.
 #
-# Real Claude sessions run in it, on your account. When forestui exits (or
-# you close the tab) the sandbox tmux server is killed and every file —
-# including the copied credentials — is deleted. `--keep` leaves the
-# directory behind for inspection.
+# Real Claude sessions run in it, on your account. When this tab detaches (or
+# you close it) the sandbox tmux server is killed and every file — including
+# the copied credentials — is deleted. If another terminal is still attached
+# to the sandbox, it is left running and the script says how to finish the
+# cleanup later (`--cleanup <dir>`). `--keep` leaves the directory behind
+# for inspection.
 #
 # `--model` passes a model to every Claude it starts (e.g. `haiku` to keep
 # experiments cheap). Remote Control is off in the sandbox so its sessions
@@ -30,15 +33,30 @@ set -euo pipefail
 
 KEEP=0
 MODEL=""
+CLEANUP=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --keep) KEEP=1 ;;
+    --cleanup) CLEANUP="${2:?--cleanup needs the sandbox directory}"; shift ;;
     --model) MODEL="${2:?--model needs a value}"; shift ;;
     -h | --help) sed -n '2,30p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
 done
+
+# The sandbox server only: an explicit socket path can never reach the
+# user's own server, whatever the environment says.
+sandbox_socket() { printf '%s/tmux/tmux-%s/default' "$1" "$(id -u)"; }
+
+if [ -n "$CLEANUP" ]; then
+  case "$CLEANUP" in /tmp/fui-try.*) ;; *) echo "not a sandbox: $CLEANUP" >&2; exit 2 ;; esac
+  sock="$(sandbox_socket "$CLEANUP")"
+  [ -S "$sock" ] && tmux -S "$sock" kill-server >/dev/null 2>&1 || true
+  rm -rf "$CLEANUP"
+  echo "Removed $CLEANUP"
+  exit 0
+fi
 
 if [ -n "${TMUX:-}" ]; then
   echo "Run this from a terminal tab outside tmux: it starts its own tmux server." >&2
@@ -70,9 +88,16 @@ SRC="$ROOT/src/demo"
 mkdir -p "$SOCKDIR" "$CLAUDE_DIR" "$FOREST" "$SRC" "$SBHOME/.config/forestui"
 
 cleanup() {
-  # The sandbox server only: an explicit socket path can never reach the
-  # user's own server, whatever the environment says.
-  local sock="$SOCKDIR/tmux-$(id -u)/default"
+  local sock
+  sock="$(sandbox_socket "$ROOT")"
+  # Another terminal still attached (`tmux attach` from a second tab): the
+  # sandbox is in use, so leave it running rather than pull it out from
+  # under that terminal.
+  # forestui's own control-mode connection is a client too, and not a person.
+  if [ -S "$sock" ] && tmux -S "$sock" list-clients -F '#{?client_control_mode,,x}' 2>/dev/null | grep -q x; then
+    echo "Sandbox still attached elsewhere; finish with: $0 --cleanup $ROOT"
+    return
+  fi
   [ -S "$sock" ] && tmux -S "$sock" kill-server >/dev/null 2>&1 || true
   if [ "$KEEP" = 1 ]; then
     echo "Sandbox kept at $ROOT (contains a copy of your Claude credentials — delete it when done)."
@@ -96,9 +121,15 @@ printf '%s' "$GLOBAL" | jq --arg src "$SRC" --arg forest "$FOREST" '
     }' > "$CLAUDE_DIR/.claude.json"
 chmod 600 "$CLAUDE_DIR/.claude.json"
 cp "$CLAUDE_DIR/.claude.json" "$SBHOME/.claude.json"
-if [ -n "$MODEL" ]; then
-  jq -n --arg model "$MODEL" '{model: $model}' > "$CLAUDE_DIR/settings.json"
+# Carry over the one-time "YOLO mode" acceptance if you gave it, so the YOLO
+# button does not stop at Claude's bypass-permissions warning in here.
+SKIP_DANGEROUS="false"
+if [ -f "$REAL_HOME/.claude/settings.json" ]; then
+  SKIP_DANGEROUS="$(jq -r '.skipDangerousModePermissionPrompt // false' "$REAL_HOME/.claude/settings.json" 2>/dev/null || echo false)"
 fi
+jq -n --arg model "$MODEL" --argjson skip "${SKIP_DANGEROUS:-false}" '
+  {skipDangerousModePermissionPrompt: $skip}
+  + (if $model == "" then {} else {model: $model} end)' > "$CLAUDE_DIR/settings.json"
 
 # --- your tmux look, your git identity, a quiet shell ----------------------
 [ -f "$REAL_HOME/.tmux.conf" ] && cp "$REAL_HOME/.tmux.conf" "$SBHOME/.tmux.conf"
@@ -135,6 +166,9 @@ jq -n --arg src "$SRC" '{repositories: [{name: "demo", source_path: $src, worktr
 sandbox_env=(
   env
   -u TMUX -u TMUX_PANE
+  # Shell config pointers would lead the sandbox's shells back into your own
+  # dotfiles (ZDOTDIR), and Oh My Zsh with them.
+  -u ZDOTDIR -u ZSH -u ZSH_CUSTOM
   $(env | grep -o '^\(CLAUDE[A-Z_]*\|AI_AGENT\)=' | sed 's/=$//; s/^/-u /')
   HOME="$SBHOME"
   CLAUDE_CONFIG_DIR="$CLAUDE_DIR"
