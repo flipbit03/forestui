@@ -164,6 +164,9 @@ pub struct App {
     pub live_sessions: std::collections::HashMap<String, crate::services::live::LiveSession>,
     /// One live scan at a time — it shells out to tmux once per sweep.
     live_scan_in_flight: bool,
+    /// What to call forestui's own tmux window, applied once the tmux
+    /// connection is up.
+    pub own_window_name: Option<String>,
     /// The agent status engine: what every Claude session is doing, and what
     /// tmux and the panes show for it (see `app/agents.rs`).
     pub agents: agents::Agents,
@@ -302,6 +305,7 @@ impl App {
             input_modes: crate::terminal::InputModes::default(),
             focus_events_owned: false,
             agents: agents::Agents::default(),
+            own_window_name: None,
             drawn_items: Vec::new(),
             name_input: TextInput::new(""),
             branch_input: TextInput::new(""),
@@ -358,6 +362,9 @@ impl App {
     pub fn on_start(&mut self) {
         // First: every tmux call below travels over this connection.
         self.agents_start();
+        if let Some(name) = self.own_window_name.take() {
+            tmux::rename_window(&name);
+        }
         if self.input_modes.focus {
             match tmux::ensure_focus_events() {
                 tmux::FocusEvents::Ours => self.focus_events_owned = true,
