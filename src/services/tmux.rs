@@ -873,7 +873,7 @@ pub fn create_claude_window(
     base_name: &str,
     path: &str,
     launch: ClaudeLaunch<'_>,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let resume_session_id = launch.resume_session_id;
     current_session()?;
 
@@ -904,7 +904,7 @@ pub fn create_claude_window(
             // Same values either way.
             stamp_birth_name(&id, &window_name);
             stamp_session_id(&id, session_id);
-            Some(window_name)
+            Some((id, window_name))
         }
         // A shell with no startup hook we know. The window runs the plain
         // default shell and the line is typed into it — stamped first, which
@@ -914,7 +914,7 @@ pub fn create_claude_window(
             let id = new_window(&window_name, path, None)?;
             stamp_birth_name(&id, &window_name);
             stamp_session_id(&id, session_id);
-            send_line(&id, &line).then_some(window_name)
+            send_line(&id, &line).then_some((id, window_name))
         }
     }
 }

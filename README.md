@@ -14,6 +14,10 @@ forestui brings Git worktree management to the terminal with a TUI built on
 - **Worktree Operations**: Create, rename, archive, and delete worktrees
 - **TUI Editor Integration**: Opens TUI editors (vim, nvim, helix, etc.) in tmux windows
 - **Claude Code Integration**: Track and resume Claude Code sessions per worktree
+- **Agent Status**: Every Claude tab shows what its agent is doing — a
+  spinner while it works, `!`/`?` when it needs you, `✓`/`✗` when it finished
+  while you were elsewhere — in the tmux tab, a title line on the pane, the
+  sidebar, and your terminal's own tab title
 - **Session Management**: See which sessions are live in a tmux window,
   rename, pin, and delete sessions, and read each conversation's branch,
   token totals, and estimated cost off its card
@@ -82,8 +86,8 @@ Pass `--no-self-update` to skip the check entirely. A build from source
 
 ## The Claude integration
 
-One installable plugin gives forestui two abilities: shared names and
-liveness. Each tmux tab and the Claude session inside it stay under one name —
+One installable plugin gives forestui three abilities: shared names,
+liveness, and agent status. Each tmux tab and the Claude session inside it stay under one name —
 a session opened from forestui is named after its tab from the moment it
 opens, renaming the tab renames the session, and `/rename` inside Claude
 renames the tab; the name is used verbatim, no prefix added or stripped, and
@@ -114,6 +118,44 @@ This installs a Claude Code plugin as its own directory. Your
 `~/.claude/settings.json` is not modified and your existing hooks are
 untouched. Only windows forestui opened are affected — a `claude` you start
 yourself, in or out of tmux, is left alone.
+
+### Agent status
+
+With the plugin installed, every Claude session reports what it is doing, and
+forestui shows it everywhere at once:
+
+```
+ 0:forestui  1:◐ yolo:forestui  2:! yolo:forestui:2  3:? claude:spike  4:✓ claude:fix-bug  5:✗ claude:broken
+```
+
+| Icon | Meaning |
+|---|---|
+| spinner (`◐ ◓ ◑ ◒` by default) | working — thinking, writing, running a tool |
+| `!` | waiting for you to approve a tool |
+| `?` | waiting for you to answer a question |
+| `✓` | finished while you were not looking; clears when you look |
+| `✗` | ended on an API error while you were not looking; clears when you look |
+
+The icon sits in front of the name in the tmux tab (coloured on inactive tabs,
+in the tab's own colour on the active one), on a title line at the top of the
+Claude pane (`── ◐ ✳ yolo:forestui ──`, followed by Claude's own pane title),
+in front of the worktree in the sidebar, and on the session card. Your
+terminal's own tab gets it too: the window title carries the most urgent icon,
+and Windows Terminal and Ghostty show a progress ring/bar while anything works.
+
+"Looking" means the window is the active one in a terminal that has focus —
+a turn that finishes on the window in front of you leaves no `✓`, but one that
+finishes while you are in another app does.
+
+Settings → *Agent status* picks the spinner (half circle, quarter circle,
+braille, dots, line, pulse, arrows or a static dot) and its speed (300, 500,
+1000 or 1500 ms), and turns the pane title line on or off. Every glyph is plain
+single-width Unicode; no Nerd Font is needed.
+
+forestui only changes tmux options on the windows it opened for Claude and on
+its own session (`window-status-format` copies of yours with the icon added,
+`pane-border-status`, `set-titles`), and hands every one of them back when it
+exits. If you reload `.tmux.conf`, the copies follow within a second.
 
 ### Remote Control
 

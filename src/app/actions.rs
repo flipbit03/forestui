@@ -839,7 +839,11 @@ impl App {
         );
 
         match window {
-            Some(window_name) => {
+            Some((window_id, window_name)) => {
+                // Dress the window as a Claude window now, before the live
+                // scan can see Claude running in it: the title line and the
+                // tab format are there from its first frame.
+                self.agents_adopt_window(&window_id);
                 let verb = if resume_session_id.is_some() {
                     "Resuming"
                 } else {

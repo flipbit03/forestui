@@ -120,7 +120,15 @@ pub struct Agents {
     owners: HashMap<String, uuid::Uuid>,
     /// The last screen check's digest per session.
     screen_digests: HashMap<String, u64>,
+    /// Claude windows forestui just opened, managed before the live scan
+    /// sees Claude running in them (its shell starts first). Dropped once a
+    /// scan claims the window, or after [`PENDING_GRACE`].
+    pending: HashMap<String, Instant>,
 }
+
+/// How long a just-opened Claude window is treated as one without the live
+/// scan's confirmation — long enough for Claude to start and stamp it.
+const PENDING_GRACE: Duration = Duration::from_secs(20);
 
 impl Agents {
     /// Bytes waiting for forestui's own terminal.
@@ -203,6 +211,16 @@ impl App {
         tmux_control::send(&["set-option", "-p", "-t", &pane, "allow-passthrough", "all"]);
         self.agents_seed(&pane);
         self.agents_refresh_view();
+        self.scan_live_sessions();
+    }
+
+    /// Treat a window forestui just opened for Claude as a Claude window
+    /// right away: formats and title line from its first frame.
+    pub(super) fn agents_adopt_window(&mut self, window_id: &str) {
+        self.agents
+            .pending
+            .insert(window_id.to_string(), Instant::now());
+        self.agents_sync();
         self.scan_live_sessions();
     }
 
@@ -315,6 +333,7 @@ impl App {
             Notice::WindowClosed { window } => {
                 // tmux discards a closed window's options itself.
                 self.agents.applied.remove(&window);
+                self.agents.pending.remove(&window);
                 self.scan_live_sessions();
             }
             Notice::WindowsChanged => self.scan_live_sessions(),
@@ -565,6 +584,13 @@ impl App {
             let slot = desired.entry(window_id.clone()).or_default();
             slot.0 = Indicator::most_urgent(slot.0.into_iter().chain(indicator));
             slot.1 = slot.1.or(unseen);
+        }
+        // Just-opened windows the scan has not confirmed yet.
+        self.agents.pending.retain(|window, opened| {
+            !desired.contains_key(window) && opened.elapsed() < PENDING_GRACE
+        });
+        for window in self.agents.pending.keys() {
+            desired.entry(window.clone()).or_default();
         }
 
         let base = match &self.agents.base_formats {

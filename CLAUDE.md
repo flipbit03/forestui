@@ -55,9 +55,10 @@ acceptance playbook.
 - **serde / serde_json** for the two JSON config files
 - **clap** (derive) for the CLI
 
-Git and tmux are driven by shelling out to the real binaries, not through
-bindings. That keeps the commands inspectable and avoids a libgit2 build
-dependency.
+Git is driven by shelling out to the real binary, not through bindings. tmux
+is driven over one persistent **control-mode connection** (`tmux -C`, see
+"tmux control mode" below) — the same commands, inspectable, without a process
+per call. Only the bootstrap in `cli.rs` starts `tmux` itself.
 
 ## Project Structure
 
@@ -67,8 +68,10 @@ forestui/
 ├── src/
 │   ├── main.rs               # Entry point, tokio runtime, crash reporting
 │   ├── cli.rs                # clap args + the tmux bootstrap (ensure_tmux)
+│   ├── agent_status.rs       # Agent states, indicators, spinners, screen reading
 │   ├── app/
 │   │   ├── mod.rs            # App state, startup, sidebar, event folding
+│   │   ├── agents.rs         # The agent status engine (tmux + panes)
 │   │   ├── detail.rs         # Detail-pane content walk (single source of truth)
 │   │   ├── keys.rs           # Keyboard input and the rename fields
 │   │   ├── mouse.rs          # Hit testing, hover, wheel routing, scrollbar
@@ -89,6 +92,9 @@ forestui/
 │   └── services/
 │       ├── git.rs            # Async git operations
 │       ├── tmux.rs           # tmux window management
+│       ├── tmux_control.rs   # The control-mode connection every tmux call uses
+│       ├── tmux_status.rs    # Agent icons as tmux options (pure)
+│       ├── live.rs           # Where each Claude session runs, and its state
 │       ├── github.rs         # gh CLI integration
 │       ├── claude_plugin.rs  # Installing the Claude Code title-sync plugin
 │       ├── claude_session.rs # Claude Code session tracking
@@ -323,6 +329,84 @@ that already asks for it (`--remote-control` or Claude's `--rc` alias, bare or
 override the button's name. A Claude too old to know the flag would refuse
 every launch, so `services/claude_cli.rs` asks `claude --help` once at startup
 and drops the flag only on a definite no; a probe that could not run keeps it.
+
+### tmux control mode
+
+Every tmux call after startup travels over one `tmux -C attach-session -f
+no-output,ignore-size -t $TMUX_PANE` connection (`services/tmux_control.rs`).
+`services::tmux::tmux()` keeps its signature and blocks for the reply — a few
+milliseconds — so callers did not change. Rules the protocol imposes:
+
+- **One command per line.** Replies are matched to commands in order (a FIFO
+  of waiters; `%begin … 1` marks a reply to us, the attach block carries `0`).
+  A line holding `a ; b` produces two reply blocks and desynchronises every
+  later reply, so `command_line` quotes each argument separately and newlines
+  are stripped before writing.
+- **Single-quote every word.** tmux single quotes are wholly literal (no `$`,
+  no escapes); a `'` is written as `'"'"'`. `show-options` and
+  `display -p '#{option}'` print `$` back as `\$` — `unescape_option` undoes
+  that when a value is read to be written again.
+- **The connection is a client.** It appears in `list-clients` with
+  `#{client_control_mode}` set; anything that reasons about "the terminal the
+  user is in" must skip it (`current_session` does, as does the view used for
+  "seen"). A bare window target resolves against *its* session, so targets
+  that depend on the user's terminal are session-qualified (`select_window`).
+- **It can drop.** `tmux attach -d` detaches every other client, and a grouped
+  session closing under it ends it. The app reconnects to `$TMUX_PANE`'s
+  session (wherever forestui's window is now) and resends its whole desired
+  state; until then `tmux()` answers `None`, exactly as a failed process did.
+- **Anything that runs before `App::on_start`** has no connection yet — that
+  is why the window rename moved out of `main` into `on_start`.
+
+Unit tests never connect (the same `cfg!(test)` gate as before).
+
+### Agent status
+
+Each Claude tab shows what its agent is doing (issue #65). The design rule is
+that **forestui is the only brain**: the plugin reports, tmux displays, and
+`app/agents.rs` decides.
+
+- **Reports.** `heartbeat.sh` maps Claude's hooks to one word in the session's
+  heartbeat file (`status`) plus a per-file counter (`seq`) bumped on every
+  report, under a `mkdir` lock. Hooks can arrive out of order — a
+  `PostToolUse` was seen running after the turn's `Stop` — so "resumed work"
+  (`PostToolUse`, `PostToolUseFailure`, `ElicitationResult`) only applies over
+  `permission`/`question`. Questions arrive through `PermissionRequest`, told
+  apart by `tool_name == AskUserQuestion`.
+- **Noticing.** One `stat` of the heartbeat directory per tick triggers a live
+  scan; tmux pushes window switches, closes and client changes.
+- **What hooks cannot see.** No hook fires on Esc, on an approval or answer
+  (until the tool finishes), or on some denials. While a session is taken to be
+  working or waiting, its pane is read once a second (`agent_status::classify`):
+  Claude's spinner line above the input box means working; **a pane whose
+  content keeps changing also means working** — Claude hides the spinner line
+  while it streams text; a still pane with no spinner means the turn ended;
+  the input box back while waiting means denied or cancelled. A correction
+  holds until the plugin reports something new (a new `seq`).
+- **Seen.** A `✓`/`✗` is raised only by a transition to done/error while the
+  window is not being looked at (the active window of a session with a real,
+  focused client), cleared when it is, and persisted in the window option
+  `@forestui_unseen` so a restart keeps it. A session already done when first
+  seen raises nothing — a restart must not light up every old session.
+- **Displaying.** Claude windows get copies of the user's global
+  `window-status-format`/`-current-format` with `#{@forestui_icon}` /
+  `#{@forestui_glyph}` injected before `#W`; the icon wraps itself in
+  `#[push-default]`/`#[pop-default]` so the user's own style survives it. The
+  copies follow the global values through `refresh-client -B` subscriptions
+  evaluated on forestui's own pane (its window is never managed). The pane
+  title line is `pane-border-status top` with the icon and `#{pane_title}`.
+  The outer terminal gets `set-titles` (prefix in `@forestui_outer`) and OSC
+  9;4 through passthrough (`allow-passthrough all` on forestui's own pane).
+  Every option is diffed against what was last sent, handed back on exit
+  (`unseen` excepted), and a crashed run's leftovers (`@forestui_managed`) are
+  adopted and cleaned on the next start.
+- **Animation.** The frame is derived from the wall clock
+  (`agent_status::frame_at`), so every surface shows the same frame; a new
+  frame is pushed only while something is working.
+
+Claude's process name is its version under the native installer
+(`~/.local/share/claude/versions/2.1.337`), so both the hook's walk and
+`live::looks_like_claude` accept a bare version and a `claude …` command line.
 
 ### Terminal input modes
 
@@ -573,6 +657,14 @@ undone and the exit status still reports the signal. Unit tests can pin the
 mode strings and the guard's `Drop`; only a real terminal can show what a
 signal handler actually emitted. Run it after touching `src/terminal.rs`; it
 isolates itself (own forest, own `TMUX_TMPDIR`) and cleans up.
+
+**Agent status, hands-on:** `scripts/try-agent-status.sh [--model haiku]`
+starts the build on a private tmux server, `HOME` and Claude config (only the
+login is copied in) with a throwaway forest, from a terminal tab outside tmux,
+and deletes all of it on exit. It is also the harness for real-Claude
+acceptance runs under `tu`: those use real turns, because what the status
+depends on — hook timing, dialogs, the spinner line — only shows up in a real
+Claude.
 
 **Visual/behavioural verification:** forestui is a TUI app — lint, typecheck and
 unit tests alone cannot catch visual bugs, wrong window names, broken
