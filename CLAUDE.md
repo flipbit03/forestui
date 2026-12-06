@@ -660,13 +660,32 @@ mode strings and the guard's `Drop`; only a real terminal can show what a
 signal handler actually emitted. Run it after touching `src/terminal.rs`; it
 isolates itself (own forest, own `TMUX_TMPDIR`) and cleans up.
 
-**Agent status, hands-on:** `scripts/try-agent-status.sh [--model haiku]`
-starts the build on a private tmux server, `HOME` and Claude config (only the
-login is copied in) with a throwaway forest, from a terminal tab outside tmux,
-and deletes all of it on exit. It is also the harness for real-Claude
-acceptance runs under `tu`: those use real turns, because what the status
-depends on — hook timing, dialogs, the spinner line — only shows up in a real
-Claude.
+**Hands-on sandbox:** `scripts/sandbox.sh` is how a developer tries the
+current checkout by hand — real tmux, real Claude sessions, their own tmux
+look — while their real forestui keeps running. Run from a terminal tab
+**outside tmux**, it builds the checkout and starts it on a private tmux
+server (`TMUX_TMPDIR`), a private `HOME` and a private Claude config holding
+only copies of the login and global Claude state, with a throwaway forest
+(a demo repository with two worktrees, or clones of real ones via
+`--repo <path>`, repeatable). Every repository and worktree it starts with is pre-trusted in Claude (a
+worktree created during testing asks once, as it would anywhere), the
+user's `~/.tmux.conf` and git identity are copied in, their shell dotfiles are
+kept out, and Remote Control is off. Detaching or closing the tab deletes
+everything; if another terminal is still attached it says so and prints the
+`--cleanup <dir>` command instead.
+
+Suggest it whenever a change needs judging by eye or by feel — layout, colours,
+timing, anything involving Claude — and the user wants to try it themselves.
+It is also the harness for real-Claude acceptance runs under `tu`; when
+driving it from a tool:
+
+- strip every `CLAUDE_*` variable first (a surrounding Claude session leaks
+  its session id, and a child Claude adopts the parent's title);
+- the first prompt in its fresh Claude config can be swallowed by first-run
+  notices — send a warm-up prompt;
+- `tu kill` sends SIGKILL, so the script's own cleanup never runs: clean up
+  with `--cleanup <dir>` for **the directory that run printed** — never a glob
+  of `/tmp/fui-sandbox.*`, the user may be testing in another one.
 
 **Visual/behavioural verification:** forestui is a TUI app — lint, typecheck and
 unit tests alone cannot catch visual bugs, wrong window names, broken

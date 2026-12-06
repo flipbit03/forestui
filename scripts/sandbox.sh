@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# sandbox.sh — run this checkout's forestui hands-on, fully sandboxed.
+#
+#   usage: scripts/sandbox.sh [--repo <path>]... [--keep]
+#          scripts/sandbox.sh --cleanup <sandbox-dir>
+#
+# For trying a branch by hand: real tmux, real Claude sessions, your own tmux
+# look — without going anywhere near the forestui you are running right now.
+# Run it from a NEW terminal tab, outside tmux. It builds the checkout it
+# lives in, then starts that forestui on a private everything:
+#
+#   - its own tmux server (TMUX_TMPDIR) — your live tmux, your running
+#     forestui and their Claude tabs are never touched;
+#   - its own HOME and Claude config directory, holding only copies of your
+#     Claude login (`~/.claude/.credentials.json`) and global Claude state
+#     (`~/.claude.json`, minus your project list and MCP servers). Anything the
+#     build writes — its settings, the Claude plugin it installs, heartbeats,
+#     transcripts — lands in the sandbox, never in your real `~/.claude` or
+#     `~/.config/forestui`;
+#   - your `~/.tmux.conf` and git identity, so the bars look like yours and
+#     commits are yours; your shell dotfiles stay out (a one-line prompt marks
+#     every shell `[sandbox]`);
+#   - a throwaway forest. By default it holds a demo repository with two
+#     worktrees. `--repo <path>` (repeatable) clones a real repository in
+#     instead — a clone, so the original is never touched.
+#
+# Every repository and worktree the sandbox starts with is pre-trusted in
+# Claude, so no folder-trust dialog stops a session there. Claude trusts
+# folder by folder, so a worktree you create while testing asks once, exactly
+# as it would outside the sandbox. Run Claude as you normally would; Remote
+# Control is off so sandbox sessions do not show up on your phone.
+#
+# When this tab detaches (or you close it) the sandbox tmux server is killed
+# and every file — including the copied credentials — is deleted. If another
+# terminal is still attached to the sandbox, it is left running and the script
+# prints the `--cleanup <dir>` command that finishes the job. `--keep` leaves
+# the directory behind for inspection.
+#
+# Driving it from a tool (tu): strip any CLAUDE_* variables a surrounding
+# Claude session would leak, and clean up with `--cleanup <dir>` using the
+# directory this run printed — never a glob, another sandbox may be in use.
+
+set -euo pipefail
+# A failing step must say so instead of ending the script silently.
+trap 'echo "sandbox: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
+
+KEEP=0
+CLEANUP=""
+REPOS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keep) KEEP=1 ;;
+    --cleanup) CLEANUP="${2:?--cleanup needs the sandbox directory}"; shift ;;
+    --repo) REPOS+=("${2:?--repo needs a path}"); shift ;;
+    -h | --help) sed -n '2,40p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+# The sandbox server only: an explicit socket path can never reach the
+# user's own server, whatever the environment says.
+sandbox_socket() { printf '%s/tmux/tmux-%s/default' "$1" "$(id -u)"; }
+
+if [ -n "$CLEANUP" ]; then
+  case "$CLEANUP" in /tmp/fui-sandbox.*) ;; *) echo "not a sandbox: $CLEANUP" >&2; exit 2 ;; esac
+  sock="$(sandbox_socket "$CLEANUP")"
+  [ -S "$sock" ] && tmux -S "$sock" kill-server >/dev/null 2>&1 || true
+  rm -rf "$CLEANUP"
+  echo "Removed $CLEANUP"
+  exit 0
+fi
+
+if [ -n "${TMUX:-}" ]; then
+  echo "Run this from a terminal tab outside tmux: it starts its own tmux server." >&2
+  exit 1
+fi
+
+CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REAL_HOME="$HOME"
+for tool in jq git tmux claude cargo; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "missing: $tool" >&2; exit 1; }
+done
+[ -f "$REAL_HOME/.claude/.credentials.json" ] || {
+  echo "No Claude login at ~/.claude/.credentials.json — run claude once and log in." >&2
+  exit 1
+}
+for repo in "${REPOS[@]}"; do
+  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "not a git repository: $repo" >&2; exit 1; }
+done
+
+echo "Building forestui from $CHECKOUT ($(git -C "$CHECKOUT" rev-parse --abbrev-ref HEAD)) ..."
+(cd "$CHECKOUT" && cargo build --release --quiet)
+FUI="$CHECKOUT/target/release/forestui"
+
+# Short: tmux refuses long socket paths.
+ROOT="$(mktemp -d /tmp/fui-sandbox.XXXXXX)"
+chmod 700 "$ROOT"
+SOCKDIR="$ROOT/tmux"
+SBHOME="$ROOT/home"
+CLAUDE_DIR="$SBHOME/.claude"
+FOREST="$ROOT/forest"
+SRC="$ROOT/src"
+mkdir -p "$SOCKDIR" "$CLAUDE_DIR" "$FOREST" "$SRC" "$SBHOME/.config/forestui"
+
+cleanup() {
+  local sock
+  sock="$(sandbox_socket "$ROOT")"
+  # Another terminal still attached (`tmux attach` from a second tab): the
+  # sandbox is in use, so leave it running rather than pull it out from
+  # under that terminal. forestui's own control-mode connection is a client
+  # too, and not a person.
+  if [ -S "$sock" ] && tmux -S "$sock" list-clients -F '#{?client_control_mode,,x}' 2>/dev/null | grep -q x; then
+    echo "Sandbox still attached elsewhere; finish with: $0 --cleanup $ROOT"
+    return
+  fi
+  [ -S "$sock" ] && tmux -S "$sock" kill-server >/dev/null 2>&1 || true
+  if [ "$KEEP" = 1 ]; then
+    echo "Sandbox kept at $ROOT (contains a copy of your Claude credentials — delete it when done)."
+  else
+    rm -rf "$ROOT"
+  fi
+}
+trap cleanup EXIT
+
+# --- your tmux look, your git identity, a quiet shell ----------------------
+[ -f "$REAL_HOME/.tmux.conf" ] && cp "$REAL_HOME/.tmux.conf" "$SBHOME/.tmux.conf"
+if [ -f "$REAL_HOME/.config/tmux/tmux.conf" ]; then
+  mkdir -p "$SBHOME/.config/tmux"
+  cp "$REAL_HOME/.config/tmux/tmux.conf" "$SBHOME/.config/tmux/tmux.conf"
+fi
+[ -f "$REAL_HOME/.gitconfig" ] && cp "$REAL_HOME/.gitconfig" "$SBHOME/.gitconfig"
+# An empty HOME sends zsh into its first-run wizard and bash into nothing
+# useful; a one-line rc for each gives a plain prompt instead.
+printf "PROMPT='%%F{8}[sandbox]%%f %%~ %%# '\n" > "$SBHOME/.zshrc"
+printf "PS1='[sandbox] \\\\w \\\\$ '\n" > "$SBHOME/.bashrc"
+touch "$SBHOME/.hushlogin"
+
+# --- forestui: settings ----------------------------------------------------
+cat > "$SBHOME/.config/forestui/settings.json" <<'JSON'
+{ "remote_control": false }
+JSON
+
+# --- the forest ------------------------------------------------------------
+repos_json="[]"
+add_repo() { # name source_path
+  repos_json="$(printf '%s' "$repos_json" | jq --arg name "$1" --arg src "$2" \
+    '. + [{name: $name, source_path: $src, worktrees: []}]')"
+}
+if [ "${#REPOS[@]}" -eq 0 ]; then
+  demo="$SRC/demo"
+  git -C "$SRC" init -q -b main demo
+  printf '# demo\n\nA throwaway repository for trying forestui.\n' > "$demo/README.md"
+  printf 'def add(a, b):\n    return a + b\n' > "$demo/calc.py"
+  git -C "$demo" add -A
+  git -C "$demo" -c user.name=sandbox -c user.email=sandbox@example.invalid commit -q -m "initial"
+  mkdir -p "$FOREST/demo"
+  git -C "$demo" worktree add -q "$FOREST/demo/feature-a" -b feat/feature-a
+  git -C "$demo" worktree add -q "$FOREST/demo/feature-b" -b feat/feature-b
+  add_repo demo "$demo"
+else
+  for repo in "${REPOS[@]}"; do
+    name="$(basename "$(cd "$repo" && pwd)")"
+    echo "Cloning $repo into the sandbox ..."
+    git clone -q --no-hardlinks "$repo" "$SRC/$name"
+    add_repo "$name" "$SRC/$name"
+  done
+fi
+printf '%s' "$repos_json" | jq '{repositories: .}' > "$FOREST/.forestui-config.json"
+
+# --- Claude: your login, a clean config ------------------------------------
+install -m 600 "$REAL_HOME/.claude/.credentials.json" "$CLAUDE_DIR/.credentials.json"
+GLOBAL="{}"
+[ -f "$REAL_HOME/.claude.json" ] && GLOBAL="$(cat "$REAL_HOME/.claude.json")"
+# Trust every repository and worktree the sandbox starts with (Claude trusts
+# folder by folder); drop your project list and MCP servers.
+trusted="$(for repo in "$SRC"/*; do git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p'; done | jq -R . | jq -s .)"
+printf '%s' "$GLOBAL" | jq --argjson paths "$trusted" '
+  del(.mcpServers)
+  | .projects = ($paths | map({key: ., value: {hasTrustDialogAccepted: true}}) | from_entries)' \
+  > "$CLAUDE_DIR/.claude.json"
+chmod 600 "$CLAUDE_DIR/.claude.json"
+cp "$CLAUDE_DIR/.claude.json" "$SBHOME/.claude.json"
+# Carry over the one-time "YOLO mode" acceptance if you gave it, so the YOLO
+# button does not stop at Claude's bypass-permissions warning in here.
+SKIP_DANGEROUS="false"
+if [ -f "$REAL_HOME/.claude/settings.json" ]; then
+  SKIP_DANGEROUS="$(jq -r '.skipDangerousModePermissionPrompt // false' "$REAL_HOME/.claude/settings.json" 2>/dev/null || echo false)"
+fi
+jq -n --argjson skip "${SKIP_DANGEROUS:-false}" '{skipDangerousModePermissionPrompt: $skip}' \
+  > "$CLAUDE_DIR/settings.json"
+
+# Everything below runs with the sandbox environment, and without anything a
+# surrounding Claude session or your shell setup would leak into it.
+sandbox_env=(
+  env
+  -u TMUX -u TMUX_PANE
+  # Shell config pointers would lead the sandbox's shells back into your own
+  # dotfiles (ZDOTDIR), and Oh My Zsh with them.
+  -u ZDOTDIR -u ZSH -u ZSH_CUSTOM
+  $(env | grep -o '^\(CLAUDE[A-Z_]*\|AI_AGENT\)=' | sed 's/=$//; s/^/-u /' || true)
+  HOME="$SBHOME"
+  CLAUDE_CONFIG_DIR="$CLAUDE_DIR"
+  TMUX_TMPDIR="$SOCKDIR"
+  FORESTUI_NO_AUTO_UPDATE=1
+)
+
+"${sandbox_env[@]}" "$FUI" --claude-plugin install >/dev/null
+
+cat <<EOF
+
+  Sandbox ready at $ROOT
+  forestui from $CHECKOUT, on a private tmux server — your own tmux is untouched.
+
+  Open a Claude window with n (or y for YOLO) and use it as you normally would.
+  The first prompt in the sandbox's fresh Claude config can be swallowed by
+  Claude's first-run notices; just send it again.
+  Quit forestui with q, then detach (or close the tab) to clean everything up.
+
+EOF
+"${sandbox_env[@]}" "$FUI" --no-self-update "$FOREST" || true

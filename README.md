@@ -325,6 +325,13 @@ make format
 
 # Run the app
 make run
+
+# Try this checkout hands-on, sandboxed: run from a terminal tab outside tmux.
+# Private tmux server, HOME and Claude config (your login is copied in), a
+# throwaway forest; your real tmux and forestui are never touched, and closing
+# the tab deletes it all. --repo <path> clones a real repository in instead of
+# the demo one.
+scripts/sandbox.sh
 ```
 
 See [CLAUDE.md](CLAUDE.md) for AI-assisted development guidelines, and
