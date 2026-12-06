@@ -204,10 +204,11 @@ fn draw_gh_status(frame: &mut Frame, app: &App, area: Rect) {
 /// An agent indicator and the glyph to draw it with.
 type Icon = (crate::agent_status::Indicator, &'static str);
 
-/// The most urgent agent state on a row: the sessions running in that
-/// worktree, or in the repository's own checkout — plus, while a repository
-/// is folded shut, everything under it, so a collapsed tree still says when
-/// something inside needs the user.
+/// The agent state a row shows: the sessions running in that worktree, or in
+/// the repository's own checkout — plus, while a repository is folded shut,
+/// everything under it, so a collapsed tree still says when something inside
+/// needs the user. Several different states rotate, in step with the outer
+/// title (`App::agent_glyph_for_rows`).
 fn row_icon(app: &App, row: &SidebarRow) -> Option<Icon> {
     match row {
         SidebarRow::Repository { id, collapsed, .. } => {

@@ -10,7 +10,7 @@ use crate::app::{App, Direction, HitTarget, ModalClick};
 use crate::modal::{
     AddRepositoryModal, AddWorktreeModal, ClaudeIntegrationModal, ConfirmModal,
     CreateFromIssueModal, CustomButtonsModal, EDITORS, EditButtonModal, Modal, RenameSessionModal,
-    SPINNER, SettingsModal, ThemePickerModal,
+    SPINNER, SettingsModal, SettingsTab, ThemePickerModal,
 };
 use crate::theme;
 use crate::ui::widgets::{self, BUTTON_HEIGHT, TextInput};
@@ -49,7 +49,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // Button nests, and a half-covered parent behind the child is just noise.
     // Only the top is clickable either, for the same reason.
     let hovered = match app.hovered {
-        Some(HitTarget::ModalControl { index, .. }) => Some(index),
+        Some(HitTarget::ModalControl { index, click }) => Some((index, click)),
         _ => None,
     };
     let hits = match app.modals.last() {
@@ -286,13 +286,15 @@ fn disabled(label: &str, index: usize) -> Control {
 }
 
 thread_local! {
-    /// Focus index the pointer is over, for the duration of one `draw`.
+    /// Focus index the pointer is over, and what a click there does, for the
+    /// duration of one `draw`. The click tells apart targets that share an
+    /// index — the Settings tabs are all the tab bar.
     ///
     /// Every control already resolves its own `focused` from its index, and
     /// hover is the same shape. Carrying it here rather than through all
     /// nineteen call sites keeps them readable; it is set and cleared inside a
     /// single synchronous `draw`, so nothing observes it between frames.
-    static HOVERED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static HOVERED: std::cell::Cell<Option<(usize, ModalClick)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The shared body of [`control`] and [`disabled`]: the box, styled the way
@@ -306,7 +308,7 @@ fn boxed(
 ) -> Control {
     // A disabled control must not light up under the pointer: an affordance
     // promising a click it will not honour is worse than none.
-    let hovered = enabled && HOVERED.with(|cell| cell.get()) == Some(index);
+    let hovered = enabled && HOVERED.with(|cell| cell.get()).map(|(i, _)| i) == Some(index);
     let fill = theme::action_bg(variant, hovered);
     let border = theme::action_border(focused, variant, hovered);
     // A control that cannot run keeps its box, so neither the layout nor the
@@ -698,119 +700,313 @@ fn create_from_issue(frame: &mut Frame, modal: &CreateFromIssueModal, area: Rect
 
 // ------------------------------------------------------------------ Settings
 
+/// The tab bar, its rule, and the gap under it.
+const SETTINGS_TAB_ROWS: u16 = 3;
+
+/// One section of a Settings page: a header, muted help lines (wrapped to the
+/// page width), and one control row or the branch-prefix input. The page is
+/// laid out from this list, so its height is computed, never hand-counted.
+struct SettingsSection {
+    title: &'static str,
+    /// Lines that say something about the setting's state — the
+    /// integration's install status, how many custom buttons exist. Always
+    /// shown.
+    info: Vec<String>,
+    /// Lines that explain the setting. The first thing a short terminal
+    /// gives up, after the gaps.
+    help: Vec<String>,
+    body: SectionBody,
+    /// The control the section holds, to keep it on screen when it has focus.
+    focus: usize,
+}
+
+enum SectionBody {
+    Controls(Vec<Control>),
+    Prefix,
+}
+
+/// How much of a page is drawn. A page that does not fit drops the gaps
+/// between sections first, then the help lines; the state lines stay.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Density {
+    gaps: bool,
+    help: bool,
+}
+
+const DENSITIES: [Density; 3] = [
+    Density {
+        gaps: true,
+        help: true,
+    },
+    Density {
+        gaps: false,
+        help: true,
+    },
+    Density {
+        gaps: false,
+        help: false,
+    },
+];
+
+impl SettingsSection {
+    fn new(
+        title: &'static str,
+        info: &[&str],
+        help: &[&str],
+        width: u16,
+        body: SectionBody,
+        focus: usize,
+    ) -> Self {
+        let wrap = |lines: &[&str]| -> Vec<String> {
+            lines
+                .iter()
+                .flat_map(|line| crate::ui::wrap_words(line, width as usize))
+                .collect()
+        };
+        Self {
+            title,
+            info: wrap(info),
+            help: wrap(help),
+            body,
+            focus,
+        }
+    }
+
+    fn rows(&self, density: Density) -> u16 {
+        let help = if density.help { self.help.len() } else { 0 };
+        1 + (self.info.len() + help) as u16 + BUTTON_HEIGHT
+    }
+}
+
+/// Rows a page needs: its sections and, at full density, one blank row
+/// between each two.
+fn page_rows(sections: &[SettingsSection], density: Density) -> u16 {
+    let body: u16 = sections.iter().map(|s| s.rows(density)).sum();
+    let gaps = if density.gaps {
+        (sections.len() as u16).saturating_sub(1)
+    } else {
+        0
+    };
+    body + gaps
+}
+
+/// The sections of one Settings page, at `width` columns.
+fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec<SettingsSection> {
+    let focused = |index: usize| modal.focus == index;
+    let section = |title, help: &[&str], body, focus| {
+        SettingsSection::new(title, &[], help, width, body, focus)
+    };
+    let stated = |title, info: &[&str], body, focus| {
+        SettingsSection::new(title, info, &[], width, body, focus)
+    };
+    match tab {
+        SettingsTab::General => {
+            let editor = EDITORS
+                .get(modal.editor_index)
+                .map_or("", |(name, _)| *name);
+            vec![
+                section(
+                    "DEFAULT EDITOR",
+                    &[
+                        "What a worktree's Editor button opens; (tmux) editors open in a tmux window.",
+                    ],
+                    SectionBody::Controls(vec![cycle(
+                        editor,
+                        focused(SettingsModal::FOCUS_EDITOR),
+                        SettingsModal::FOCUS_EDITOR,
+                    )]),
+                    SettingsModal::FOCUS_EDITOR,
+                ),
+                section(
+                    "BRANCH PREFIX",
+                    &["Starts the branch name of every new worktree, as in feat/<name>."],
+                    SectionBody::Prefix,
+                    SettingsModal::FOCUS_PREFIX,
+                ),
+            ]
+        }
+        SettingsTab::Appearance => {
+            let theme_name = crate::theme::by_slug(modal.theme_slug).map_or("", |t| t.name);
+            // The style control animates at the chosen speed, so the dialog
+            // itself previews what both pickers chose.
+            let spinner = crate::agent_status::spinner(modal.agent_spinner);
+            let frame_now =
+                crate::agent_status::frame_at(crate::util::epoch_ms(), modal.agent_spinner_ms);
+            let glyph = crate::agent_status::Indicator::Working.glyph(spinner, frame_now);
+            vec![
+                section(
+                    "THEME",
+                    &["forestui's colours, previewed live while you pick."],
+                    SectionBody::Controls(vec![control(
+                        &format!("{theme_name}…"),
+                        focused(SettingsModal::FOCUS_THEME),
+                        theme::Variant::Normal,
+                        SettingsModal::FOCUS_THEME,
+                    )]),
+                    SettingsModal::FOCUS_THEME,
+                ),
+                section(
+                    "SPINNER STYLE",
+                    &["What a working Claude session shows in tabs, the title and the sidebar."],
+                    SectionBody::Controls(vec![control(
+                        &format!("{glyph} {}…", spinner.name),
+                        focused(SettingsModal::FOCUS_SPINNER),
+                        theme::Variant::Normal,
+                        SettingsModal::FOCUS_SPINNER,
+                    )]),
+                    SettingsModal::FOCUS_SPINNER,
+                ),
+                section(
+                    "SPINNER SPEED",
+                    &["How long each frame of the spinner stays up."],
+                    SectionBody::Controls(vec![control(
+                        &format!("{} ms…", modal.agent_spinner_ms),
+                        focused(SettingsModal::FOCUS_SPEED),
+                        theme::Variant::Normal,
+                        SettingsModal::FOCUS_SPEED,
+                    )]),
+                    SettingsModal::FOCUS_SPEED,
+                ),
+            ]
+        }
+        SettingsTab::Claude => {
+            let status = modal.integration_status.label();
+            let summary = modal.buttons_summary();
+            vec![
+                stated(
+                    "CLAUDE CODE INTEGRATION",
+                    &[status.as_str()],
+                    SectionBody::Controls(vec![control(
+                        "Manage Integration...",
+                        focused(SettingsModal::FOCUS_INTEGRATION),
+                        theme::Variant::Normal,
+                        SettingsModal::FOCUS_INTEGRATION,
+                    )]),
+                    SettingsModal::FOCUS_INTEGRATION,
+                ),
+                section(
+                    "REMOTE CONTROL",
+                    &["Sessions forestui starts can be picked up from the Claude app."],
+                    SectionBody::Controls(vec![checkbox(
+                        "Start sessions with Remote Control",
+                        modal.remote_control,
+                        focused(SettingsModal::FOCUS_REMOTE_CONTROL),
+                        SettingsModal::FOCUS_REMOTE_CONTROL,
+                    )]),
+                    SettingsModal::FOCUS_REMOTE_CONTROL,
+                ),
+                stated(
+                    "CUSTOM CLAUDE BUTTONS",
+                    &[summary.as_str()],
+                    SectionBody::Controls(vec![control(
+                        "Manage Custom Buttons...",
+                        focused(SettingsModal::FOCUS_MANAGE),
+                        theme::Variant::Normal,
+                        SettingsModal::FOCUS_MANAGE,
+                    )]),
+                    SettingsModal::FOCUS_MANAGE,
+                ),
+            ]
+        }
+        SettingsTab::Terminal => {
+            let example = match &modal.hostname {
+                Some(host) => {
+                    format!("Adds the machine's name to the title: forestui-forest ({host})")
+                }
+                None => "Adds the machine's name to the terminal title.".to_string(),
+            };
+            let ring = match modal.agent_terminal_progress {
+                None => "Auto",
+                Some(true) => "On",
+                Some(false) => "Off",
+            };
+            vec![
+                section(
+                    "TERMINAL TITLE",
+                    &[example.as_str()],
+                    SectionBody::Controls(vec![checkbox(
+                        "Show hostname in title",
+                        modal.title_hostname,
+                        focused(SettingsModal::FOCUS_HOSTNAME),
+                        SettingsModal::FOCUS_HOSTNAME,
+                    )]),
+                    SettingsModal::FOCUS_HOSTNAME,
+                ),
+                section(
+                    "ACTIVITY RING (OSC 9;4)",
+                    &[
+                        "Agent activity as a ring on your terminal's tab icon.",
+                        "Auto turns it on for Windows Terminal, Ghostty and ConEmu.",
+                    ],
+                    SectionBody::Controls(vec![cycle(
+                        ring,
+                        focused(SettingsModal::FOCUS_PROGRESS),
+                        SettingsModal::FOCUS_PROGRESS,
+                    )]),
+                    SettingsModal::FOCUS_PROGRESS,
+                ),
+            ]
+        }
+    }
+}
+
 fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hits) {
-    // Three labelled controls, the custom-button and integration sections,
-    // then the gap and the buttons.
-    let rect = widgets::centered_rect(WIDE, CHROME + 26, area);
+    // Every page gets the tallest page's rows, so the box does not change
+    // size as the tabs turn. Help lines wrap, so that depends on the width
+    // the box will have: the content is the box less its borders and padding.
+    let width = widgets::centered_rect(WIDE, 1, area)
+        .width
+        .saturating_sub(6);
+    let tallest = SettingsTab::ALL
+        .iter()
+        .map(|tab| page_rows(&settings_sections(modal, *tab, width), DENSITIES[0]))
+        .max()
+        .unwrap_or(0);
+    let height = CHROME + SETTINGS_TAB_ROWS + tallest + 1 + BUTTON_HEIGHT;
+    let rect = widgets::centered_rect(WIDE, height, area);
     let mut column = dialog(frame, rect, "Settings", theme::title());
 
-    let editor = EDITORS
-        .get(modal.editor_index)
-        .map_or("", |(name, _)| *name);
-    column.line(frame, widgets::section("DEFAULT EDITOR"));
-    column.controls(
-        frame,
-        hits,
-        vec![cycle(
-            editor,
-            modal.focus == SettingsModal::FOCUS_EDITOR,
-            SettingsModal::FOCUS_EDITOR,
-        )],
-        false,
-    );
+    settings_tabs(frame, modal, &mut column, hits);
 
-    column.line(frame, widgets::section("BRANCH PREFIX"));
-    column.input(
-        frame,
-        hits,
-        &modal.branch_prefix,
-        modal.focus,
-        SettingsModal::FOCUS_PREFIX,
-    );
-
-    let theme_name = crate::theme::by_slug(modal.theme_slug).map_or("", |t| t.name);
-    // The agent-status controls share the theme's row: a section of their own
-    // pushed the dialog to 36 rows, and on a terminal under ~38 rows that
-    // clipped Save and Cancel off the bottom. The style control animates at
-    // the chosen speed, so the dialog itself previews what both pickers chose.
-    let spinner = crate::agent_status::spinner(modal.agent_spinner);
-    let frame_now = crate::agent_status::frame_at(crate::util::epoch_ms(), modal.agent_spinner_ms);
-    let glyph = crate::agent_status::Indicator::Working.glyph(spinner, frame_now);
-    let progress = match modal.agent_terminal_progress {
-        None => "Auto",
-        Some(true) => "On",
-        Some(false) => "Off",
-    };
-    column.line(frame, widgets::section("THEME · AGENT STATUS"));
-    column.controls(
-        frame,
-        hits,
-        vec![
-            control(
-                &format!("{theme_name}…"),
-                modal.focus == SettingsModal::FOCUS_THEME,
-                theme::Variant::Normal,
-                SettingsModal::FOCUS_THEME,
-            ),
-            control(
-                &format!("{glyph} {}…", spinner.name),
-                modal.focus == SettingsModal::FOCUS_SPINNER,
-                theme::Variant::Normal,
-                SettingsModal::FOCUS_SPINNER,
-            ),
-            control(
-                &format!("{} ms…", modal.agent_spinner_ms),
-                modal.focus == SettingsModal::FOCUS_SPEED,
-                theme::Variant::Normal,
-                SettingsModal::FOCUS_SPEED,
-            ),
-            cycle(
-                &format!("Tab progress: {progress}"),
-                modal.focus == SettingsModal::FOCUS_PROGRESS,
-                SettingsModal::FOCUS_PROGRESS,
-            ),
-        ],
-        false,
-    );
-
-    column.line(frame, widgets::section("CUSTOM CLAUDE BUTTONS"));
-    column.text(frame, modal.buttons_summary(), theme::muted());
-    column.controls(
-        frame,
-        hits,
-        vec![control(
-            "Manage Custom Buttons...",
-            modal.focus == SettingsModal::FOCUS_MANAGE,
-            theme::Variant::Normal,
-            SettingsModal::FOCUS_MANAGE,
-        )],
-        false,
-    );
-    column.gap();
-    column.line(frame, widgets::section("CLAUDE CODE INTEGRATION"));
-    column.text(frame, modal.integration_status.label(), theme::muted());
-    // The Remote Control checkbox shares this row rather than taking a
-    // section of its own: five more rows pushed the dialog past a 40-row
-    // terminal's 95%, painting its lower controls over one another.
-    column.controls(
-        frame,
-        hits,
-        vec![
-            control(
-                "Manage Integration...",
-                modal.focus == SettingsModal::FOCUS_INTEGRATION,
-                theme::Variant::Normal,
-                SettingsModal::FOCUS_INTEGRATION,
-            ),
-            checkbox(
-                "Start sessions with Remote Control",
-                modal.remote_control,
-                modal.focus == SettingsModal::FOCUS_REMOTE_CONTROL,
-                SettingsModal::FOCUS_REMOTE_CONTROL,
-            ),
-        ],
-        false,
-    );
+    // On a terminal too short for the whole dialog the page gives up rows,
+    // never Save and Cancel.
+    let rows = tallest.min(column.remaining().saturating_sub(BUTTON_HEIGHT + 1));
+    if let Some(page_rect) = column.take(rows) {
+        let sections = settings_sections(modal, modal.tab, width);
+        let hidden = settings_page(frame, modal, sections, page_rect, hits);
+        // Say so on the tab bar's rule, which is always there, when Tab
+        // reaches sections the page has no room to show.
+        // Only right of the tab labels: on a narrow box the long form would
+        // cover the selected tab's underline, so it shortens, then gives up.
+        let tabs: u16 = SettingsTab::ALL
+            .iter()
+            .map(|tab| tab.label().chars().count() as u16 + 3)
+            .sum();
+        let room = page_rect.width.saturating_sub(tabs + 1);
+        let forms: &[&str] = match hidden {
+            (true, true) => &[" ↑↓ more — Tab ", " ↑↓ "],
+            (true, false) => &[" ↑ more — Shift+Tab ", " ↑ "],
+            (false, true) => &[" ↓ more — Tab ", " ↓ "],
+            (false, false) => &[],
+        };
+        let hint = forms
+            .iter()
+            .copied()
+            .find(|form| form.chars().count() as u16 <= room);
+        if let Some(hint) = hint {
+            let width = hint.chars().count() as u16;
+            let rule = Rect {
+                x: (page_rect.x + page_rect.width).saturating_sub(width + 1),
+                y: page_rect.y.saturating_sub(SETTINGS_TAB_ROWS - 1),
+                width: width.min(page_rect.width),
+                height: 1,
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(hint, theme::muted()))),
+                rule,
+            );
+        }
+    }
     column.gap();
     column.controls(
         frame,
@@ -831,6 +1027,143 @@ fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hit
         ],
         true,
     );
+}
+
+/// Draw a page into `area`. When it does not fit, the gaps between sections
+/// go first, then the help lines; when even that does not fit, the page
+/// shows a window of whole sections. The window is the dialog's
+/// `settings_scroll`, and it moves only to bring the focused section into
+/// view — never because of a click on something already visible, which
+/// would slide the next click onto a different control. A control is never
+/// drawn over another. Returns whether sections are hidden above and below.
+fn settings_page(
+    frame: &mut Frame,
+    modal: &SettingsModal,
+    sections: Vec<SettingsSection>,
+    area: Rect,
+    hits: &mut Hits,
+) -> (bool, bool) {
+    let density = DENSITIES
+        .into_iter()
+        .find(|d| page_rows(&sections, *d) <= area.height)
+        .unwrap_or(DENSITIES[2]);
+    let fits = page_rows(&sections, density) <= area.height;
+    let mut first = if fits {
+        0
+    } else {
+        modal.scroll.get().min(sections.len().saturating_sub(1))
+    };
+    if !fits && let Some(focused) = sections.iter().position(|s| s.focus == modal.focus) {
+        first = first.min(focused);
+        while first < focused && page_rows(&sections[first..=focused], density) > area.height {
+            first += 1;
+        }
+    }
+    modal.scroll.set(first);
+
+    let total = sections.len();
+    let mut last = first;
+    let mut page = Column::new(area);
+    for (index, section) in sections.into_iter().enumerate().skip(first) {
+        let gap = u16::from(index > first && density.gaps);
+        // The focused section on its own is taller than the page: keep its
+        // header and control, and lose its text, rather than draw nothing.
+        let bare = index == first && page.remaining() < section.rows(density);
+        let rows = if bare {
+            1 + BUTTON_HEIGHT
+        } else {
+            gap + section.rows(density)
+        };
+        if page.remaining() < rows {
+            break;
+        }
+        if gap > 0 {
+            page.gap();
+        }
+        page.line(frame, widgets::section(section.title));
+        if !bare {
+            for line in section.info {
+                page.text(frame, line, theme::muted());
+            }
+        }
+        if density.help && !bare {
+            for line in section.help {
+                page.text(frame, line, theme::muted());
+            }
+        }
+        match section.body {
+            SectionBody::Controls(controls) => page.controls(frame, hits, controls, false),
+            SectionBody::Prefix => page.input(
+                frame,
+                hits,
+                &modal.branch_prefix,
+                modal.focus,
+                SettingsModal::FOCUS_PREFIX,
+            ),
+        }
+        last = index;
+    }
+    (first > 0, last + 1 < total)
+}
+
+/// The tab bar: one label per page, the current one filled (accent while the
+/// bar has focus) and underlined by a heavy stretch of the rule below.
+/// Each tab is a click target that selects its page.
+fn settings_tabs(frame: &mut Frame, modal: &SettingsModal, column: &mut Column, hits: &mut Hits) {
+    let Some(bar) = column.take(1) else {
+        return;
+    };
+    let focused = modal.focus == SettingsModal::FOCUS_TABS;
+    let hovered = HOVERED.with(|cell| cell.get());
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut rule: Vec<Span<'static>> = Vec::new();
+    let mut x = bar.x;
+    let right = bar.x + bar.width;
+    for (index, tab) in SettingsTab::ALL.iter().enumerate() {
+        let label = format!(" {} ", tab.label());
+        let width = label.chars().count() as u16;
+        let selected = *tab == modal.tab;
+        let under_pointer = hovered == Some((SettingsModal::FOCUS_TABS, ModalClick::Row(index)));
+        let style = match (selected, focused) {
+            (true, true) => theme::cursor().add_modifier(Modifier::BOLD),
+            (true, false) => theme::cursor_unfocused().add_modifier(Modifier::BOLD),
+            (false, _) if under_pointer => theme::action(false, theme::Variant::Normal, true),
+            (false, _) => theme::secondary(),
+        };
+        let visible = width.min(right.saturating_sub(x));
+        if visible > 0 {
+            hits.push((
+                Rect {
+                    x,
+                    y: bar.y,
+                    width: visible,
+                    height: 1,
+                },
+                SettingsModal::FOCUS_TABS,
+                ModalClick::Row(index),
+            ));
+        }
+        spans.push(Span::styled(label, style));
+        let (glyph, rule_style) = if selected {
+            ("━", theme::border_focused())
+        } else {
+            ("─", theme::border())
+        };
+        rule.push(Span::styled(glyph.repeat(width as usize), rule_style));
+        if index + 1 < SettingsTab::ALL.len() {
+            spans.push(Span::raw(" "));
+            rule.push(Span::styled("─", theme::border()));
+        }
+        x = x.saturating_add(width + 1);
+    }
+    let used = x.saturating_sub(bar.x + 1);
+    rule.push(Span::styled(
+        "─".repeat(bar.width.saturating_sub(used) as usize),
+        theme::border(),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), bar);
+    column.line(frame, Line::from(rule));
+    column.gap();
 }
 
 // ------------------------------------------------------------ Custom buttons
@@ -1640,49 +1973,295 @@ mod tests {
         }
     }
 
+    /// Each page draws its own sections and nothing of the others', the old
+    /// shared row is gone, and the box is the same size on every page — and
+    /// fits a 40-row terminal with Save and Cancel on screen.
+    #[test]
+    fn settings_pages_draw_their_own_sections_at_one_size() {
+        let expected: [(SettingsTab, &[&str]); 4] = [
+            (SettingsTab::General, &["DEFAULT EDITOR", "BRANCH PREFIX"]),
+            (
+                SettingsTab::Appearance,
+                &["THEME", "SPINNER STYLE", "SPINNER SPEED"],
+            ),
+            (
+                SettingsTab::Claude,
+                &[
+                    "CLAUDE CODE INTEGRATION",
+                    "REMOTE CONTROL",
+                    "CUSTOM CLAUDE BUTTONS",
+                ],
+            ),
+            (
+                SettingsTab::Terminal,
+                &["TERMINAL TITLE", "ACTIVITY RING (OSC 9;4)"],
+            ),
+        ];
+        let all_headers: Vec<&str> = expected
+            .iter()
+            .flat_map(|(_, h)| h.iter().copied())
+            .collect();
+        let mut boxes = Vec::new();
+        for (tab, headers) in expected {
+            let mut modal = SettingsModal::new(&Settings::default());
+            modal.tab = tab;
+            let screen = render(&Modal::Settings(Box::new(modal)), 160, 40);
+            assert!(!screen.contains("THEME · AGENT STATUS"), "{screen}");
+            assert!(!screen.contains("Tab progress"), "{screen}");
+            for header in &all_headers {
+                let here = headers.contains(header);
+                // "THEME" is also a prefix of nothing else, but "REMOTE
+                // CONTROL" and friends must only be on their own page.
+                let shown = screen
+                    .lines()
+                    .any(|line| line.trim_start_matches(['│', ' ']).starts_with(header));
+                assert_eq!(shown, here, "{tab:?}: {header} shown={shown}:\n{screen}");
+            }
+            assert!(screen.contains("│  Save  │"), "{tab:?}:\n{screen}");
+            let top = screen
+                .lines()
+                .position(|l| l.contains('┌'))
+                .unwrap_or_default();
+            let bottom = screen
+                .lines()
+                .collect::<Vec<_>>()
+                .iter()
+                .rposition(|l| l.contains('└'))
+                .unwrap_or_default();
+            boxes.push((top, bottom));
+        }
+        assert!(boxes.windows(2).all(|w| w[0] == w[1]), "{boxes:?}");
+    }
+
+    /// On a terminal too short for the whole dialog, no control is drawn
+    /// over another and whatever has the focus is on screen: the help lines
+    /// go first, then the page scrolls by whole sections. Save and Cancel stay.
+    #[test]
+    fn settings_pages_degrade_without_overlap_on_short_terminals() {
+        for (width, height) in [
+            (60, 20),
+            (80, 18),
+            (80, 22),
+            (80, 24),
+            (80, 30),
+            (120, 31),
+            (160, 40),
+        ] {
+            for tab in SettingsTab::ALL {
+                let mut probe = SettingsModal::new(&Settings::default());
+                probe.select_tab(tab);
+                for focus in probe.ring() {
+                    let mut modal = SettingsModal::new(&Settings::default());
+                    modal.select_tab(tab);
+                    modal.focus = focus;
+                    let wrapped = Modal::Settings(Box::new(modal));
+                    let (screen, hits) = render_with_hits(&wrapped, width, height);
+                    let at = format!("{width}x{height} {tab:?} focus {focus}");
+                    for (i, (a, ai, _)) in hits.iter().enumerate() {
+                        for (b, bi, _) in hits.iter().skip(i + 1) {
+                            assert!(
+                                !a.intersects(*b) || ai == bi,
+                                "{at}: controls {ai} and {bi} overlap:\n{screen}"
+                            );
+                        }
+                    }
+                    assert!(
+                        hits.iter().any(|(_, i, _)| *i == focus),
+                        "{at}: the focused control is not on screen:\n{screen}"
+                    );
+                    // The selected tab's underline is never covered by
+                    // the "more" hint.
+                    assert_eq!(
+                        screen.chars().filter(|c| *c == '━').count(),
+                        tab.label().chars().count() + 2,
+                        "{at}: the tab underline is broken:\n{screen}"
+                    );
+                    for index in [SettingsModal::FOCUS_SAVE, SettingsModal::FOCUS_CANCEL] {
+                        assert!(hits.iter().any(|(_, i, _)| *i == index), "{at}:\n{screen}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A short terminal drops gaps before help, and never the state lines:
+    /// the integration's install status and the custom-button count stay.
+    #[test]
+    fn settings_compaction_keeps_the_state_lines() {
+        for height in [22, 24, 30] {
+            let mut modal = SettingsModal::new(&Settings::default());
+            modal.select_tab(SettingsTab::Claude);
+            modal.focus = SettingsModal::FOCUS_MANAGE;
+            let status = modal.integration_status.label();
+            let screen = render(&Modal::Settings(Box::new(modal)), 80, height);
+            assert!(
+                screen.contains("No custom buttons configured"),
+                "{height}:\n{screen}"
+            );
+            let mut modal = SettingsModal::new(&Settings::default());
+            modal.select_tab(SettingsTab::Claude);
+            modal.focus = SettingsModal::FOCUS_INTEGRATION;
+            let screen = render(&Modal::Settings(Box::new(modal)), 80, height);
+            assert!(screen.contains(&status), "{height}:\n{screen}");
+        }
+        // 80x30 has room for every Claude section once the gaps go.
+        let mut modal = SettingsModal::new(&Settings::default());
+        modal.select_tab(SettingsTab::Claude);
+        let (screen, hits) = render_with_hits(&Modal::Settings(Box::new(modal)), 80, 30);
+        for index in SettingsTab::Claude.controls() {
+            assert!(
+                hits.iter().any(|(_, i, _)| i == index),
+                "{index}:\n{screen}"
+            );
+        }
+    }
+
+    /// Focusing a control that is already on screen — what a click does —
+    /// does not scroll the page, so a second click lands on the same control.
+    /// When sections are hidden, the page says so.
+    #[test]
+    fn settings_scroll_holds_still_for_a_visible_control() {
+        let mut modal = SettingsModal::new(&Settings::default());
+        modal.select_tab(SettingsTab::Claude);
+        modal.focus = SettingsModal::FOCUS_MANAGE;
+        let mut wrapped = Modal::Settings(Box::new(modal));
+        let (screen, hits) = render_with_hits(&wrapped, 80, 24);
+        assert!(screen.contains("↑ more"), "{screen}");
+        let place = |hits: &Hits, index: usize| {
+            hits.iter()
+                .find(|(_, i, _)| *i == index)
+                .map(|(rect, _, _)| *rect)
+        };
+        let manage = place(&hits, SettingsModal::FOCUS_MANAGE);
+        let visible: Vec<usize> = SettingsTab::Claude
+            .controls()
+            .iter()
+            .copied()
+            .filter(|i| place(&hits, *i).is_some())
+            .collect();
+        assert!(manage.is_some(), "{screen}");
+        for index in visible {
+            let before = place(&hits, index);
+            assert!(wrapped.set_focus(index));
+            let (screen, hits) = render_with_hits(&wrapped, 80, 24);
+            assert_eq!(place(&hits, index), before, "{index} moved:\n{screen}");
+        }
+        // Focus on Save leaves the window where it was, too.
+        assert!(wrapped.set_focus(SettingsModal::FOCUS_SAVE));
+        let (_, hits) = render_with_hits(&wrapped, 80, 24);
+        assert_eq!(place(&hits, SettingsModal::FOCUS_MANAGE), manage);
+    }
+
+    /// Help lines wrap at the box's width rather than being cut off.
+    #[test]
+    fn settings_help_lines_wrap_on_narrow_terminals() {
+        let mut modal = SettingsModal::new(&Settings::default());
+        modal.tab = SettingsTab::Appearance;
+        let screen = render(&Modal::Settings(Box::new(modal)), 60, 40);
+        let text: String = screen
+            .lines()
+            .map(|l| l.trim_matches(|c: char| c == '│' || c.is_whitespace()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains(
+                "What a working Claude session shows in tabs, the title and the sidebar."
+            ),
+            "{screen}"
+        );
+    }
+
+    /// The Terminal page previews the title with the real short hostname.
+    #[test]
+    fn the_terminal_page_previews_the_hostname() {
+        let mut modal = SettingsModal::new(&Settings::default());
+        modal.tab = SettingsTab::Terminal;
+        modal.hostname = Some("BOX-7".into());
+        let screen = render(&Modal::Settings(Box::new(modal)), 160, 40);
+        assert!(screen.contains("forestui-forest (BOX-7)"), "{screen}");
+    }
+
     #[test]
     fn clicking_a_modal_control_maps_to_its_focus_index() {
         // Every index below is the constant the modal in `src/modal.rs` acts on;
         // a click that focused anything else would act on the wrong control.
-        let settings = Modal::Settings(Box::new(SettingsModal::new(&Settings::default())));
-        let (screen, hits) = render_with_hits(&settings, 160, 40);
-        for (needle, index) in [
-            ("│ ◂ Vim (tmux) ▸ │", SettingsModal::FOCUS_EDITOR),
-            ("feat/", SettingsModal::FOCUS_PREFIX),
-            ("│ Forest Dark… │", SettingsModal::FOCUS_THEME),
-            ("│ 500 ms… │", SettingsModal::FOCUS_SPEED),
-            ("Tab progress: Auto", SettingsModal::FOCUS_PROGRESS),
-            ("│ Manage Custom Buttons... │", SettingsModal::FOCUS_MANAGE),
+        let pages: [(SettingsTab, Vec<(&str, usize)>); 4] = [
             (
-                "│ Manage Integration... │",
-                SettingsModal::FOCUS_INTEGRATION,
+                SettingsTab::General,
+                vec![
+                    ("│ ◂ Vim (tmux) ▸ │", SettingsModal::FOCUS_EDITOR),
+                    ("│feat/", SettingsModal::FOCUS_PREFIX),
+                ],
             ),
             (
-                "│ [x] Start sessions with Remote Control │",
-                SettingsModal::FOCUS_REMOTE_CONTROL,
+                SettingsTab::Appearance,
+                vec![
+                    ("│ Forest Dark… │", SettingsModal::FOCUS_THEME),
+                    ("Half circle…", SettingsModal::FOCUS_SPINNER),
+                    ("│ 500 ms… │", SettingsModal::FOCUS_SPEED),
+                ],
             ),
+            (
+                SettingsTab::Claude,
+                vec![
+                    (
+                        "│ Manage Integration... │",
+                        SettingsModal::FOCUS_INTEGRATION,
+                    ),
+                    (
+                        "│ [x] Start sessions with Remote Control │",
+                        SettingsModal::FOCUS_REMOTE_CONTROL,
+                    ),
+                    ("│ Manage Custom Buttons... │", SettingsModal::FOCUS_MANAGE),
+                ],
+            ),
+            (
+                SettingsTab::Terminal,
+                vec![
+                    (
+                        "│ [x] Show hostname in title │",
+                        SettingsModal::FOCUS_HOSTNAME,
+                    ),
+                    ("│ ◂ Auto ▸ │", SettingsModal::FOCUS_PROGRESS),
+                ],
+            ),
+        ];
+        let mut screen = String::new();
+        let mut hits = Hits::new();
+        for (tab, needles) in pages {
+            let mut modal = SettingsModal::new(&Settings::default());
+            modal.tab = tab;
+            let settings = Modal::Settings(Box::new(modal));
+            (screen, hits) = render_with_hits(&settings, 160, 40);
+            let mut all = needles;
             // Short labels are padded out to Textual's `min-width: 10`.
-            ("│  Save  │", SettingsModal::FOCUS_SAVE),
-            ("│ Cancel │", SettingsModal::FOCUS_CANCEL),
-        ] {
-            assert_eq!(
-                index_at(&hits, cell_of(&screen, needle)),
-                Some(index),
-                "{needle} in:\n{screen}"
-            );
+            all.push(("│  Save  │", SettingsModal::FOCUS_SAVE));
+            all.push(("│ Cancel │", SettingsModal::FOCUS_CANCEL));
+            for (needle, index) in all {
+                assert_eq!(
+                    index_at(&hits, cell_of(&screen, needle)),
+                    Some(index),
+                    "{tab:?}: {needle} in:\n{screen}"
+                );
+            }
+            // Every tab of the bar selects its own page.
+            for (row, other) in SettingsTab::ALL.iter().enumerate() {
+                let at = cell_of(&screen, &format!(" {} ", other.label()));
+                assert_eq!(index_at(&hits, at), Some(SettingsModal::FOCUS_TABS));
+                assert_eq!(index_click(&hits, at), Some(ModalClick::Row(row)));
+            }
+            // A plain 80-column terminal still shows each page's controls whole.
+            let (narrow, narrow_hits) = render_with_hits(&settings, 80, 40);
+            let Modal::Settings(m) = &settings else {
+                unreachable!()
+            };
+            for index in m.tab.controls() {
+                assert!(
+                    narrow_hits.iter().any(|(_, i, _)| i == index),
+                    "{tab:?}: control {index} not clickable at 80 columns:\n{narrow}"
+                );
+            }
         }
-
-        // The checkbox shares the integration row, so it must still fit whole —
-        // and still answer the mouse — on a plain 80-column terminal.
-        let (narrow, narrow_hits) = render_with_hits(&settings, 80, 40);
-        assert_eq!(
-            index_at(
-                &narrow_hits,
-                cell_of(&narrow, "│ [x] Start sessions with Remote Control │")
-            ),
-            Some(SettingsModal::FOCUS_REMOTE_CONTROL),
-            "{narrow}"
-        );
 
         // A button is three rows tall, and every one of them has to answer the
         // mouse — its border is part of the button.

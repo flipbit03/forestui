@@ -23,7 +23,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::App;
-use crate::agent_status::{Indicator, Screen, Tracker, classify, frame_at, speed, spinner};
+use crate::agent_status::{
+    Indicator, Screen, Tracker, classify, frame_at, ring_shown, rotation_slot, shown, speed,
+    spinner,
+};
 use crate::event::AppEvent;
 use crate::services::live::LivePlace;
 use crate::services::tmux_control::{self, Notice};
@@ -106,6 +109,9 @@ pub struct Agents {
     pub tracker: Tracker,
     /// The spinner frame last drawn.
     pub frame: usize,
+    /// The rotation slot last drawn: which indicator every rotating summary
+    /// (outer title, sidebar rows, progress ring) is on.
+    pub slot: usize,
     generation: Option<u64>,
     connected_at: Option<Instant>,
     reconnect_at: Option<Instant>,
@@ -123,6 +129,9 @@ pub struct Agents {
     /// Sessions told to put `@forestui_outer` into the outer terminal title.
     outer_sessions: HashSet<String>,
     outer_prefix: Option<String>,
+    /// The `set-titles-string` those sessions were last given — it changes
+    /// with the hostname setting.
+    outer_format: Option<String>,
     progress: (u8, u8),
     progress_sent: Option<Instant>,
     /// Whether forestui's own pane was given `allow-passthrough all` on the
@@ -225,6 +234,7 @@ impl App {
         agents.applied.clear();
         agents.outer_sessions.clear();
         agents.outer_prefix = None;
+        agents.outer_format = None;
         agents.view = None;
         agents.passthrough = false;
 
@@ -531,16 +541,26 @@ impl App {
             }
         }
 
-        let frame = frame_at(
-            crate::util::epoch_ms(),
-            speed(self.settings.agent_spinner_ms),
-        );
+        let now = crate::util::epoch_ms();
+        let frame = frame_at(now, speed(self.settings.agent_spinner_ms));
+        // A rotating summary moves on once a second whether or not anything
+        // works — `!` ⇄ `✓` has no spinner to carry it.
+        let slot = rotation_slot(now);
+        let mut changed = false;
+        if slot != self.agents.slot {
+            self.agents.slot = slot;
+            changed = self.agents_rotating();
+        }
         if frame != self.agents.frame {
             self.agents.frame = frame;
-            if self.agents.tracker.any_working() {
-                self.agents_sync();
-                self.redraw = true;
-            }
+            // A working session's own tmux tab, or its card, animates in
+            // every slot, so a frame is due whenever something forestui
+            // displays is working.
+            changed |= self.agents_spinner_visible();
+        }
+        if changed {
+            self.agents_sync();
+            self.redraw = true;
         }
 
         let due =
@@ -563,6 +583,35 @@ impl App {
         {
             self.agents_send_progress(self.agents.progress);
         }
+    }
+
+    /// The indicators of the live sessions forestui draws somewhere: those in
+    /// a window on its tmux (their tab, the outer title) and those a sidebar
+    /// row owns (the row, its cards). A session running elsewhere under no
+    /// tracked repository shows nowhere.
+    fn agents_displayed(&self) -> impl Iterator<Item = Indicator> + '_ {
+        self.live_sessions
+            .values()
+            .filter(|live| {
+                matches!(live.place, LivePlace::Window { .. })
+                    || self.agents.owners.contains_key(&live.session_id)
+            })
+            .filter_map(|live| self.agents.tracker.indicator(&live.session_id))
+    }
+
+    /// Whether a rotation slot change may show anything new: some summary has
+    /// two or more states to rotate through. Every summary covers a subset of
+    /// the displayed sessions, so fewer than two distinct states among them
+    /// means nothing rotates; two or more may still sit on separate rows, so
+    /// this can say yes when nothing moves — a once-a-second repaint at worst.
+    pub(super) fn agents_rotating(&self) -> bool {
+        Indicator::rotation(self.agents_displayed()).len() > 1
+    }
+
+    /// Whether a spinner frame change may show anything new.
+    pub(super) fn agents_spinner_visible(&self) -> bool {
+        self.agents_displayed()
+            .any(|indicator| indicator == Indicator::Working)
     }
 
     fn agents_check_screens(&mut self) {
@@ -622,9 +671,10 @@ impl App {
         Some((indicator, indicator.glyph(spinner, self.agents.frame)))
     }
 
-    /// The most urgent indicator among the sessions that belong to any of
-    /// `rows` (repository and worktree ids) — one row, or a collapsed
-    /// repository with everything under it.
+    /// The indicator the sessions that belong to any of `rows` (repository
+    /// and worktree ids) show right now — one row, or a collapsed repository
+    /// with everything under it. Several different states rotate, in phase
+    /// with the outer title.
     pub fn agent_glyph_for_rows(&self, rows: &[uuid::Uuid]) -> Option<(Indicator, &'static str)> {
         let indicators = self
             .agents
@@ -632,7 +682,7 @@ impl App {
             .iter()
             .filter(|(_, owner)| rows.contains(owner))
             .filter_map(|(session, _)| self.agents.tracker.indicator(session));
-        let indicator = Indicator::most_urgent(indicators)?;
+        let indicator = shown(&Indicator::rotation(indicators), self.agents.slot)?;
         let spinner = spinner(&self.settings.agent_spinner);
         Some((indicator, indicator.glyph(spinner, self.agents.frame)))
     }
@@ -675,6 +725,9 @@ impl App {
         // What each Claude window on forestui's tmux should show.
         type Unseen = Option<(Indicator, String)>;
         let mut desired: HashMap<String, (Option<Indicator>, Unseen)> = HashMap::new();
+        // Every session's indicator, for the outer summary: per session, not
+        // per window, so two states sharing a window both rotate.
+        let mut everywhere: Vec<Indicator> = Vec::new();
         for live in self.live_sessions.values() {
             let LivePlace::Window { window_id, .. } = &live.place else {
                 continue;
@@ -685,9 +738,10 @@ impl App {
                 .tracker
                 .unseen(&live.session_id)
                 .map(|flag| (flag, live.session_id.clone()));
-            let slot = desired.entry(window_id.clone()).or_default();
-            slot.0 = Indicator::most_urgent(slot.0.into_iter().chain(indicator));
-            slot.1 = slot.1.take().or(unseen);
+            everywhere.extend(indicator);
+            let want = desired.entry(window_id.clone()).or_default();
+            want.0 = Indicator::most_urgent(want.0.into_iter().chain(indicator));
+            want.1 = want.1.take().or(unseen);
         }
         // Just-opened windows the scan has not confirmed yet.
         self.agents.pending.retain(|window, opened| {
@@ -748,25 +802,35 @@ impl App {
             }
         }
 
-        // The outer terminal: the most urgent state anywhere on this tmux.
-        let urgent = Indicator::most_urgent(desired.values().filter_map(|(i, _)| *i));
+        // The outer terminal: every state anywhere on this tmux, in turn.
+        let rotation = Indicator::rotation(everywhere);
+        let slot = self.agents.slot;
+        let format = ts::outer_title_format(self.settings.title_hostname);
         if let Some(view) = &self.agents.view {
             for session in &view.group {
                 if self.agents.outer_sessions.insert(session.clone()) {
                     send(&strings(&["set-option", "-t", session, "set-titles", "on"]));
-                    send(&strings(&[
-                        "set-option",
-                        "-t",
-                        session,
-                        "set-titles-string",
-                        ts::OUTER_TITLE_FORMAT,
-                    ]));
-                    // A session configured now needs the current prefix too.
+                    // A session configured now needs the current format and
+                    // prefix too.
+                    self.agents.outer_format = None;
                     self.agents.outer_prefix = None;
                 }
             }
         }
-        let prefix = urgent.map_or(String::new(), |i| format!("{} ", i.glyph(spinner, frame)));
+        if self.agents.outer_format.as_deref() != Some(format.as_str()) {
+            for session in &self.agents.outer_sessions {
+                send(&strings(&[
+                    "set-option",
+                    "-t",
+                    session,
+                    "set-titles-string",
+                    &format,
+                ]));
+            }
+            self.agents.outer_format = Some(format);
+        }
+        let prefix = shown(&rotation, slot)
+            .map_or(String::new(), |i| format!("{} ", i.glyph(spinner, frame)));
         if self.agents.outer_prefix.as_deref() != Some(prefix.as_str()) {
             for session in &self.agents.outer_sessions {
                 if prefix.is_empty() {
@@ -797,7 +861,7 @@ impl App {
             self.agents.passthrough = true;
         }
         let progress = if enabled {
-            ts::progress(urgent)
+            ts::progress(ring_shown(&rotation, slot))
         } else {
             (0, 0)
         };
@@ -867,6 +931,7 @@ impl App {
         let _ = tmux_control::run_within(&["display-message", "-p", "ok"], Duration::from_secs(1));
         self.agents.applied.clear();
         self.agents.outer_sessions.clear();
+        self.agents.outer_format = None;
     }
 }
 
@@ -1015,6 +1080,66 @@ pub fn parse_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tick's two gates: a rotation slot is pushed when the displayed
+    /// sessions hold two or more states — spinner or not — and a spinner
+    /// frame only when something displayed is working. A session running
+    /// elsewhere under no tracked repository shows nowhere and moves neither.
+    #[tokio::test]
+    async fn the_tick_pushes_slots_and_frames_only_when_they_show() {
+        use crate::agent_status::AgentState;
+        use crate::services::live::LiveSession;
+        let (_dir, mut app) = crate::app::test_support::app_with_fixture();
+        let window = |id: &str| LivePlace::Window {
+            window_id: id.into(),
+            window_name: id.into(),
+        };
+        let add = |app: &mut App, id: &str, place: LivePlace, states: &[AgentState]| {
+            app.live_sessions
+                .insert(id.into(), LiveSession::new(id, place));
+            for (seq, state) in states.iter().enumerate() {
+                app.agents
+                    .tracker
+                    .observe(id, *state, seq as u64 + 1, false);
+            }
+        };
+        assert!(!app.agents_rotating());
+        assert!(!app.agents_spinner_visible());
+
+        // ! alone: steady, nothing animates.
+        add(
+            &mut app,
+            "ask",
+            window("@1"),
+            &[AgentState::Working, AgentState::Permission],
+        );
+        assert!(!app.agents_rotating());
+        assert!(!app.agents_spinner_visible());
+
+        // ! + ✓ with nothing working still rotates.
+        add(
+            &mut app,
+            "fin",
+            window("@2"),
+            &[AgentState::Working, AgentState::Done],
+        );
+        assert!(app.agents_rotating(), "! ⇄ ✓ needs no spinner to move");
+        assert!(!app.agents_spinner_visible());
+
+        // Working elsewhere, owned by no row: drawn nowhere.
+        add(
+            &mut app,
+            "far",
+            LivePlace::Elsewhere { pid: 1 },
+            &[AgentState::Working],
+        );
+        assert!(!app.agents_spinner_visible(), "nothing shows that spinner");
+
+        // Owned by a row, it shows there.
+        let row = app.state.repositories()[0].id;
+        app.agents.owners.insert("far".into(), row);
+        assert!(app.agents_spinner_visible());
+    }
 
     #[test]
     fn the_view_ignores_its_own_client_and_unfocused_terminals() {

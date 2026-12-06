@@ -327,6 +327,11 @@ pub struct Settings {
     /// does not know 9;4 may show it as a notification.
     #[serde(default)]
     pub agent_terminal_progress: Option<bool>,
+    /// Show the machine's short hostname after the forest in the outer
+    /// terminal title. On by default, and a file without the key loads with
+    /// it on, as `remote_control` does.
+    #[serde(default = "default_true")]
+    pub title_hostname: bool,
 }
 
 fn default_agent_spinner() -> String {
@@ -348,6 +353,7 @@ impl Default for Settings {
             agent_spinner: default_agent_spinner(),
             agent_spinner_ms: default_agent_spinner_ms(),
             agent_terminal_progress: None,
+            title_hostname: true,
         }
     }
 }

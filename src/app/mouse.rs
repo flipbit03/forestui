@@ -423,7 +423,9 @@ impl App {
         use ratatui::crossterm::event::KeyCode;
 
         if let Some(modal) = self.modals.last_mut() {
-            modal.set_focus(index);
+            if !modal.set_focus(index) {
+                return;
+            }
             if let ModalClick::Row(row) = click {
                 modal.set_row(row);
             }

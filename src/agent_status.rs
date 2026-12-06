@@ -91,10 +91,66 @@ impl Indicator {
         }
     }
 
-    /// The most urgent of a set, if any.
+    /// The most urgent of a set, if any. Only for places that show one
+    /// session's worth of state (a tmux tab); a summary over several sessions
+    /// rotates instead — see [`Indicator::rotation`].
     pub fn most_urgent(all: impl IntoIterator<Item = Self>) -> Option<Self> {
         all.into_iter().max_by_key(|indicator| indicator.urgency())
     }
+
+    /// Where an indicator sits in a rotation. Unlike [`Indicator::urgency`]
+    /// this is a total order, so a rotation reads the same every cycle.
+    fn rotation_rank(self) -> u8 {
+        match self {
+            Self::Permission => 0,
+            Self::Question => 1,
+            Self::Error => 2,
+            Self::Done => 3,
+            Self::Working => 4,
+        }
+    }
+
+    /// The distinct indicators of a set, in rotation order: `!` `?` `✗` `✓`
+    /// and the spinner last. A summary shows them one after another rather
+    /// than the most urgent alone, which hid every working agent behind a
+    /// single finished one.
+    pub fn rotation(all: impl IntoIterator<Item = Self>) -> Vec<Self> {
+        let mut distinct: Vec<Self> = Vec::new();
+        for indicator in all {
+            if !distinct.contains(&indicator) {
+                distinct.push(indicator);
+            }
+        }
+        distinct.sort_by_key(|indicator| indicator.rotation_rank());
+        distinct
+    }
+}
+
+/// How long a rotating summary shows each of its indicators.
+pub const ROTATION_MS: u64 = 1000;
+
+/// The rotation slot for a moment in time. Wall-clock derived like
+/// [`frame_at`], so every summary — the outer title, each sidebar row, the
+/// tab's progress ring — is on the same indicator at the same moment.
+pub fn rotation_slot(epoch_ms: u128) -> usize {
+    frame_at(epoch_ms, ROTATION_MS)
+}
+
+/// The indicator a rotation shows in `slot`.
+pub fn shown(rotation: &[Indicator], slot: usize) -> Option<Indicator> {
+    (!rotation.is_empty()).then(|| rotation[slot % rotation.len()])
+}
+
+/// What the outer terminal's progress ring shows in `slot`. The ring only
+/// tells what is *in progress*: a `✓` never reaches it. During a slot where
+/// the summary shows `✓`, the ring holds the in-progress indicator of the
+/// nearest earlier slot, so it follows the title without blinking off — `✓`
+/// alongside a working agent is a steady spin, and `✓` alone is no ring.
+pub fn ring_shown(rotation: &[Indicator], slot: usize) -> Option<Indicator> {
+    let len = rotation.len();
+    (0..len)
+        .map(|back| rotation[(slot % len + len - back) % len])
+        .find(|indicator| *indicator != Indicator::Done)
 }
 
 /// One spinner style for the working state.
@@ -370,14 +426,6 @@ impl Tracker {
         )
     }
 
-    /// Whether any session is spinning, which is what makes a spinner frame
-    /// worth drawing.
-    pub fn any_working(&self) -> bool {
-        self.effective
-            .values()
-            .any(|state| *state == AgentState::Working)
-    }
-
     /// Whether anything could need a "seen" decision soon: a session working
     /// or waiting (it may finish), or one already flagged.
     pub fn watching(&self) -> bool {
@@ -532,7 +580,6 @@ mod tests {
 
         assert!(t.observe("s", AgentState::Working, 2, false));
         assert_eq!(t.indicator("s"), Some(Indicator::Working));
-        assert!(t.any_working());
 
         assert!(t.observe("s", AgentState::Permission, 3, false));
         assert_eq!(t.indicator("s"), Some(Indicator::Permission));
@@ -540,7 +587,6 @@ mod tests {
         t.observe("s", AgentState::Working, 4, false);
         assert!(t.observe("s", AgentState::Done, 5, false));
         assert_eq!(t.indicator("s"), Some(Indicator::Done));
-        assert!(!t.any_working());
 
         // Claude's idle notice arrives later; the tick stays.
         assert!(!t.observe("s", AgentState::Idle, 6, false));
@@ -606,6 +652,88 @@ mod tests {
         );
         assert_eq!(Indicator::most_urgent([Working]), Some(Working));
         assert_eq!(Indicator::most_urgent([]), None);
+    }
+
+    #[test]
+    fn rotations_are_distinct_and_in_a_fixed_order() {
+        use Indicator::*;
+        assert_eq!(
+            Indicator::rotation([Working, Done, Done, Working]),
+            vec![Done, Working]
+        );
+        assert_eq!(
+            Indicator::rotation([Working, Done, Error, Question, Permission]),
+            vec![Permission, Question, Error, Done, Working]
+        );
+        // Permission before Question, though `urgency` ranks them equal.
+        assert_eq!(
+            Indicator::rotation([Question, Permission]),
+            vec![Permission, Question]
+        );
+        assert_eq!(Indicator::rotation([Done]), vec![Done]);
+        assert!(Indicator::rotation([]).is_empty());
+    }
+
+    #[test]
+    fn rotation_slots_turn_once_a_second_on_the_wall_clock() {
+        assert_eq!(rotation_slot(0), 0);
+        assert_eq!(rotation_slot(999), 0);
+        assert_eq!(rotation_slot(1000), 1);
+        assert_eq!(rotation_slot(2500), 2);
+    }
+
+    #[test]
+    fn a_rotation_shows_each_indicator_in_turn() {
+        use Indicator::*;
+        let rotation = [Done, Working];
+        assert_eq!(shown(&rotation, 0), Some(Done));
+        assert_eq!(shown(&rotation, 1), Some(Working));
+        assert_eq!(shown(&rotation, 2), Some(Done));
+        // A single indicator is steady.
+        for slot in 0..5 {
+            assert_eq!(shown(&[Error], slot), Some(Error));
+        }
+        assert_eq!(shown(&[], 3), None);
+    }
+
+    #[test]
+    fn the_ring_shows_only_what_is_in_progress() {
+        use Indicator::*;
+        let ring = |rotation: &[Indicator]| -> Vec<Option<Indicator>> {
+            (0..6).map(|slot| ring_shown(rotation, slot)).collect()
+        };
+        // ✓ + working: a steady spin, never a blink.
+        assert_eq!(ring(&[Done, Working]), vec![Some(Working); 6]);
+        // ! + working alternates.
+        assert_eq!(
+            ring(&[Permission, Working]),
+            [Some(Permission), Some(Working)].repeat(3)
+        );
+        // ! ✓ working: the ✓ slot holds the `!` before it.
+        assert_eq!(
+            ring(&[Permission, Done, Working]),
+            [Some(Permission), Some(Permission), Some(Working)].repeat(2)
+        );
+        // ✓ first in the cycle holds the last in-progress one, wrapping.
+        assert_eq!(
+            ring(&[Error, Done]),
+            vec![Some(Error); 6],
+            "✗ + ✓ is a steady error"
+        );
+        assert_eq!(ring(&[Done]), vec![None; 6], "✓ alone is no ring");
+        assert_eq!(ring(&[]), vec![None; 6]);
+    }
+
+    #[test]
+    fn the_ring_follows_the_title_whenever_the_title_is_in_progress() {
+        use Indicator::*;
+        let rotation = Indicator::rotation([Working, Done, Question, Error, Permission]);
+        for slot in 0..20 {
+            let title = shown(&rotation, slot);
+            if title != Some(Done) {
+                assert_eq!(ring_shown(&rotation, slot), title, "slot {slot}");
+            }
+        }
     }
 
     /// Every glyph must be one cell wide, or a tmux status bar and the

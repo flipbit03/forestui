@@ -12,7 +12,7 @@ use crate::models::{
 };
 use crate::ui::widgets::{TextInput, is_plain_press, text_input_claims};
 use crate::util;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -250,15 +250,18 @@ impl Modal {
     }
 
     /// Move this modal's focus to `index`, as a click on that control does.
+    /// Returns false when the modal refused: the control is not on screen
+    /// any more (a Settings tab turned under a click), so the click must not
+    /// go on to act on whatever has the focus instead.
     ///
     /// The list-style modals do not have a focus ring, so the index means the
     /// selected row for Custom Buttons and the choice for Confirm.
-    pub fn set_focus(&mut self, index: usize) {
+    pub fn set_focus(&mut self, index: usize) -> bool {
         match self {
+            Modal::Settings(m) => return m.focus_control(index),
             Modal::AddRepository(m) => m.focus = index.min(AddRepositoryModal::FIELDS - 1),
             Modal::AddWorktree(m) => m.focus = index.min(m.field_count() - 1),
             Modal::CreateFromIssue(m) => m.focus = index.min(CreateFromIssueModal::FIELDS - 1),
-            Modal::Settings(m) => m.focus = index.min(SettingsModal::FIELDS - 1),
             Modal::EditButton(m) => m.focus = index.min(EditButtonModal::FIELDS - 1),
             Modal::ThemePicker(m) => m.select(index),
             Modal::AgentPicker(m) => m.select(index),
@@ -272,6 +275,7 @@ impl Modal {
             Modal::Confirm(m) => m.confirm_focused = index == 1,
             Modal::RenameSession(m) => m.focus = index.min(RenameSessionModal::FIELDS - 1),
         }
+        true
     }
 
     /// Select a row in whichever list this modal shows, for a click on it.
@@ -295,6 +299,8 @@ impl Modal {
             }
             Modal::ThemePicker(m) => m.select(row),
             Modal::AgentPicker(m) => m.select(row),
+            // The tab bar's "rows" are its tabs.
+            Modal::Settings(m) => m.select_tab(SettingsTab::from_index(row)),
             _ => {}
         }
     }
@@ -308,10 +314,15 @@ impl Modal {
             m.spinner_index = (m.spinner_index + 1) % SPINNER.len();
             return true;
         }
-        // The Settings dialog previews the chosen spinner and the pickers
-        // animate every candidate; their frames come from the clock, so a
-        // repaint is all they need. Only while one of them is open.
-        matches!(self, Modal::AgentPicker(_) | Modal::Settings(_))
+        // The Settings dialog previews the chosen spinner on its Appearance
+        // page and the pickers animate every candidate; their frames come from
+        // the clock, so a repaint is all they need. Only while one of them is
+        // on screen — the other Settings pages hold still.
+        match self {
+            Modal::AgentPicker(_) => true,
+            Modal::Settings(m) => m.tab == SettingsTab::Appearance,
+            _ => false,
+        }
     }
 }
 
@@ -860,6 +871,67 @@ pub fn default_base_branch(branches: &[String], remotes: &[String], current: &st
 
 // ---------------------------------------------------------------------- Settings
 
+/// The Settings dialog's pages, left to right. Each holds settings that
+/// belong together; nothing shares a row with an unrelated neighbour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Appearance,
+    Claude,
+    Terminal,
+}
+
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 4] = [
+        SettingsTab::General,
+        SettingsTab::Appearance,
+        SettingsTab::Claude,
+        SettingsTab::Terminal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Appearance => "Appearance",
+            Self::Claude => "Claude",
+            Self::Terminal => "Terminal",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|t| *t == self).unwrap_or(0)
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL[index % Self::ALL.len()]
+    }
+
+    fn step(self, forward: bool) -> Self {
+        let len = Self::ALL.len();
+        let index = self.index();
+        Self::from_index(if forward { index + 1 } else { index + len - 1 })
+    }
+
+    /// This page's controls, in the order `ui/modals.rs` draws them.
+    pub fn controls(self) -> &'static [usize] {
+        match self {
+            Self::General => &[SettingsModal::FOCUS_EDITOR, SettingsModal::FOCUS_PREFIX],
+            Self::Appearance => &[
+                SettingsModal::FOCUS_THEME,
+                SettingsModal::FOCUS_SPINNER,
+                SettingsModal::FOCUS_SPEED,
+            ],
+            Self::Claude => &[
+                SettingsModal::FOCUS_INTEGRATION,
+                SettingsModal::FOCUS_REMOTE_CONTROL,
+                SettingsModal::FOCUS_MANAGE,
+            ],
+            Self::Terminal => &[SettingsModal::FOCUS_HOSTNAME, SettingsModal::FOCUS_PROGRESS],
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SettingsModal {
     pub editor_index: usize,
@@ -879,30 +951,47 @@ pub struct SettingsModal {
     pub agent_spinner_ms: u64,
     /// OSC 9;4 progress in the outer terminal's tab: `None` is auto.
     pub agent_terminal_progress: Option<bool>,
+    /// The machine's short name in the outer terminal title.
+    pub title_hostname: bool,
+    /// The short hostname, read once when the dialog opens, for the help
+    /// text that previews the title — never from the draw path.
+    pub hostname: Option<String>,
     /// Snapshot, not a live read. The renderer runs on every frame, and asking
     /// on each one meant three file reads and three digests per repaint — I/O
     /// in a draw path, which stutters visibly on a slow or networked home.
     /// Refreshed when this dialog opens and whenever the integration dialog it
     /// opens is dismissed.
     pub integration_status: crate::services::claude_plugin::Status,
-    /// One of the `FOCUS_*` constants; see [`SettingsModal`].
+    /// The page on show. Switching keeps every unsaved edit: one Save covers
+    /// all of them.
+    pub tab: SettingsTab,
+    /// The first section drawn when the page is taller than the terminal
+    /// allows. Only the renderer knows what fits, so it owns this: it moves
+    /// the window just enough to show the focused section, and leaves it
+    /// alone otherwise.
+    pub scroll: std::cell::Cell<usize>,
+    /// One of the `FOCUS_*` constants; see [`SettingsModal`]. Always one the
+    /// current page's [`SettingsModal::ring`] holds.
     pub focus: usize,
 }
 
 impl SettingsModal {
-    /// The focus ring, in the order `ui/modals.rs` draws it.
-    pub const FOCUS_EDITOR: usize = 0;
-    pub const FOCUS_PREFIX: usize = 1;
-    pub const FOCUS_THEME: usize = 2;
-    pub const FOCUS_SPINNER: usize = 3;
-    pub const FOCUS_SPEED: usize = 4;
-    pub const FOCUS_PROGRESS: usize = 5;
-    pub const FOCUS_MANAGE: usize = 6;
-    pub const FOCUS_INTEGRATION: usize = 7;
-    pub const FOCUS_REMOTE_CONTROL: usize = 8;
-    pub const FOCUS_SAVE: usize = 9;
-    pub const FOCUS_CANCEL: usize = 10;
-    pub const FIELDS: usize = Self::FOCUS_CANCEL + 1;
+    /// Every control of every page. The renderer records clicks against the
+    /// same constants `handle_key` matches on; [`SettingsTab::controls`] says
+    /// which of them a page shows.
+    pub const FOCUS_TABS: usize = 0;
+    pub const FOCUS_EDITOR: usize = 1;
+    pub const FOCUS_PREFIX: usize = 2;
+    pub const FOCUS_THEME: usize = 3;
+    pub const FOCUS_SPINNER: usize = 4;
+    pub const FOCUS_SPEED: usize = 5;
+    pub const FOCUS_INTEGRATION: usize = 6;
+    pub const FOCUS_REMOTE_CONTROL: usize = 7;
+    pub const FOCUS_MANAGE: usize = 8;
+    pub const FOCUS_HOSTNAME: usize = 9;
+    pub const FOCUS_PROGRESS: usize = 10;
+    pub const FOCUS_SAVE: usize = 11;
+    pub const FOCUS_CANCEL: usize = 12;
 
     pub fn new(settings: &Settings) -> Self {
         // Resolve an unknown slug to the default once, here, so the dialog
@@ -923,9 +1012,42 @@ impl SettingsModal {
             agent_spinner: crate::agent_status::spinner(&settings.agent_spinner).slug,
             agent_spinner_ms: crate::agent_status::speed(settings.agent_spinner_ms),
             agent_terminal_progress: settings.agent_terminal_progress,
+            title_hostname: settings.title_hostname,
+            hostname: crate::util::short_hostname(),
             integration_status: crate::services::claude_plugin::status(),
-            focus: Self::FOCUS_EDITOR,
+            tab: SettingsTab::General,
+            scroll: std::cell::Cell::new(0),
+            // On the tab bar, where Left/Right already switch pages — the
+            // first thing the dialog teaches is that it has more than one.
+            focus: Self::FOCUS_TABS,
         }
+    }
+
+    /// The focus ring of the current page: the tab bar, the page's
+    /// controls, then Save and Cancel.
+    pub fn ring(&self) -> Vec<usize> {
+        std::iter::once(Self::FOCUS_TABS)
+            .chain(self.tab.controls().iter().copied())
+            .chain([Self::FOCUS_SAVE, Self::FOCUS_CANCEL])
+            .collect()
+    }
+
+    /// Show `tab`, with the focus on the tab bar: whatever was focused before
+    /// may not be on the new page.
+    pub fn select_tab(&mut self, tab: SettingsTab) {
+        self.tab = tab;
+        self.focus = Self::FOCUS_TABS;
+        self.scroll.set(0);
+    }
+
+    /// Focus `index`, as a click does — only if the current page shows it.
+    /// Returns whether it did.
+    pub fn focus_control(&mut self, index: usize) -> bool {
+        let shown = self.ring().contains(&index);
+        if shown {
+            self.focus = index;
+        }
+        shown
     }
 
     pub fn buttons_summary(&self) -> String {
@@ -946,6 +1068,7 @@ impl SettingsModal {
             agent_spinner: self.agent_spinner.to_string(),
             agent_spinner_ms: self.agent_spinner_ms,
             agent_terminal_progress: self.agent_terminal_progress,
+            title_hostname: self.title_hostname,
         }
     }
 
@@ -960,11 +1083,24 @@ impl SettingsModal {
         if is_escape(key) {
             return self.close_without_saving();
         }
+        // Ctrl+Left/Right turn the page from anywhere, the branch-prefix
+        // input included — it has no use for them, and checking first means
+        // it never sees them.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Left | KeyCode::Right)
+        {
+            self.select_tab(self.tab.step(key.code == KeyCode::Right));
+            return ModalOutcome::None;
+        }
         if self.focus == Self::FOCUS_PREFIX && edit_input(&mut self.branch_prefix, key) {
             return ModalOutcome::None;
         }
 
         match (self.focus, key.code) {
+            (Self::FOCUS_TABS, KeyCode::Left | KeyCode::Right) => {
+                self.select_tab(self.tab.step(key.code == KeyCode::Right));
+                return ModalOutcome::None;
+            }
             (Self::FOCUS_EDITOR, KeyCode::Left) => {
                 self.editor_index = wrap_dec(self.editor_index, EDITORS.len());
                 return ModalOutcome::None;
@@ -993,15 +1129,27 @@ impl SettingsModal {
             _ => {}
         }
 
-        if cycle_focus(&mut self.focus, Self::FIELDS, key) {
+        let ring = self.ring();
+        let mut position = ring.iter().position(|i| *i == self.focus).unwrap_or(0);
+        if cycle_focus(&mut position, ring.len(), key) {
+            self.focus = ring[position];
             return ModalOutcome::None;
         }
 
         match (self.focus, key.code) {
+            // Into the page, rather than saving from the tab bar.
+            (Self::FOCUS_TABS, KeyCode::Enter) => {
+                self.focus = self.tab.controls()[0];
+                ModalOutcome::None
+            }
             // Enter toggles rather than saves: it is what a click sends, and a
             // click on a checkbox that closed the dialog would be a surprise.
             (Self::FOCUS_REMOTE_CONTROL, KeyCode::Enter | KeyCode::Char(' ')) => {
                 self.remote_control = !self.remote_control;
+                ModalOutcome::None
+            }
+            (Self::FOCUS_HOSTNAME, KeyCode::Enter | KeyCode::Char(' ')) => {
+                self.title_hostname = !self.title_hostname;
                 ModalOutcome::None
             }
             (Self::FOCUS_SPINNER, KeyCode::Enter) => {
@@ -1982,6 +2130,7 @@ mod tests {
     #[test]
     fn settings_cycles_selects_and_saves() {
         let mut modal = SettingsModal::new(&Settings::default());
+        modal.focus = SettingsModal::FOCUS_EDITOR;
         let start = modal.editor_index;
         modal.handle_key(key(KeyCode::Right));
         assert_ne!(modal.editor_index, start);
@@ -1995,6 +2144,156 @@ mod tests {
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
+    }
+
+    /// The dialog opens on General with the tab bar focused; Left/Right there
+    /// turn the page (wrapping), and Tab walks only the page on show.
+    #[test]
+    fn settings_tabs_turn_and_each_page_has_its_own_ring() {
+        let mut modal = SettingsModal::new(&Settings::default());
+        assert_eq!(modal.tab, SettingsTab::General);
+        assert_eq!(modal.focus, SettingsModal::FOCUS_TABS);
+
+        modal.handle_key(key(KeyCode::Right));
+        assert_eq!(modal.tab, SettingsTab::Appearance);
+        modal.handle_key(key(KeyCode::Left));
+        modal.handle_key(key(KeyCode::Left));
+        assert_eq!(modal.tab, SettingsTab::Terminal, "Left wraps");
+
+        for tab in SettingsTab::ALL {
+            modal.select_tab(tab);
+            let mut seen = vec![modal.focus];
+            for _ in 0..modal.ring().len() - 1 {
+                modal.handle_key(key(KeyCode::Tab));
+                seen.push(modal.focus);
+            }
+            let mut expected = vec![SettingsModal::FOCUS_TABS];
+            expected.extend(tab.controls());
+            expected.extend([SettingsModal::FOCUS_SAVE, SettingsModal::FOCUS_CANCEL]);
+            assert_eq!(seen, expected, "{tab:?}");
+            modal.handle_key(key(KeyCode::Tab));
+            assert_eq!(modal.focus, SettingsModal::FOCUS_TABS, "{tab:?} wraps");
+            modal.handle_key(key(KeyCode::BackTab));
+            assert_eq!(modal.focus, SettingsModal::FOCUS_CANCEL, "{tab:?} back");
+        }
+
+        // Enter on the tab bar goes into the page; it does not save.
+        modal.select_tab(SettingsTab::Claude);
+        assert!(matches!(
+            modal.handle_key(key(KeyCode::Enter)),
+            ModalOutcome::None
+        ));
+        assert_eq!(modal.focus, SettingsModal::FOCUS_INTEGRATION);
+
+        // A click on a control of another page does not move the focus there.
+        modal.focus_control(SettingsModal::FOCUS_EDITOR);
+        assert_eq!(modal.focus, SettingsModal::FOCUS_INTEGRATION);
+    }
+
+    /// Ctrl+Left/Right turn the page from anywhere, the branch-prefix input
+    /// included, without touching the text in it.
+    #[test]
+    fn settings_ctrl_arrows_turn_the_page_from_the_prefix_input() {
+        let mut modal = SettingsModal::new(&Settings::default());
+        modal.focus = SettingsModal::FOCUS_PREFIX;
+        let before = modal.branch_prefix.value().to_string();
+        assert!(matches!(
+            modal.handle_key(ctrl(KeyCode::Right)),
+            ModalOutcome::None
+        ));
+        assert_eq!(modal.tab, SettingsTab::Appearance);
+        assert_eq!(modal.focus, SettingsModal::FOCUS_TABS);
+        assert_eq!(modal.branch_prefix.value(), before);
+        modal.handle_key(ctrl(KeyCode::Left));
+        modal.handle_key(ctrl(KeyCode::Left));
+        assert_eq!(modal.tab, SettingsTab::Terminal);
+
+        // Through the whole Modal, which filters modified keys first.
+        let mut wrapped = Modal::Settings(Box::new(SettingsModal::new(&Settings::default())));
+        wrapped.handle_key(ctrl(KeyCode::Right));
+        let Modal::Settings(m) = &wrapped else {
+            unreachable!()
+        };
+        assert_eq!(m.tab, SettingsTab::Appearance);
+    }
+
+    /// Edits on one page survive turning to another, and Save carries every
+    /// page; the hostname checkbox toggles like Remote Control does.
+    #[test]
+    fn settings_edits_survive_tab_switches_and_save_together() {
+        let mut modal = SettingsModal::new(&Settings::default());
+        assert!(modal.title_hostname, "on unless the user turns it off");
+        // General: the editor.
+        modal.focus = SettingsModal::FOCUS_EDITOR;
+        modal.handle_key(key(KeyCode::Right));
+        let editor = EDITORS[modal.editor_index].1;
+        // Terminal: hostname off, ring On.
+        modal.select_tab(SettingsTab::Terminal);
+        modal.focus = SettingsModal::FOCUS_HOSTNAME;
+        modal.handle_key(key(KeyCode::Char(' ')));
+        assert!(!modal.title_hostname);
+        assert!(matches!(
+            modal.handle_key(key(KeyCode::Enter)),
+            ModalOutcome::None
+        ));
+        assert!(modal.title_hostname, "Enter toggles, it does not submit");
+        modal.handle_key(key(KeyCode::Enter));
+        modal.focus = SettingsModal::FOCUS_PROGRESS;
+        modal.handle_key(key(KeyCode::Right));
+        // Claude: Remote Control off.
+        modal.select_tab(SettingsTab::Claude);
+        modal.focus = SettingsModal::FOCUS_REMOTE_CONTROL;
+        modal.handle_key(key(KeyCode::Enter));
+        // Back to General: the editor change is still there.
+        modal.select_tab(SettingsTab::General);
+        assert_eq!(EDITORS[modal.editor_index].1, editor);
+
+        modal.focus = SettingsModal::FOCUS_SAVE;
+        let ModalOutcome::Submit(ModalResult::SettingsSaved(saved)) =
+            modal.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("Save must submit the settings");
+        };
+        assert_eq!(saved.default_editor, editor);
+        assert!(!saved.title_hostname);
+        assert_eq!(saved.agent_terminal_progress, Some(true));
+        assert!(!saved.remote_control);
+        let reopened = SettingsModal::new(&saved);
+        assert!(!reopened.title_hostname, "the dialog shows what was stored");
+    }
+
+    /// Only the Appearance page animates, so only it asks for repaints.
+    #[test]
+    fn settings_ticks_only_where_the_spinner_shows() {
+        let mut modal = Modal::Settings(Box::new(SettingsModal::new(&Settings::default())));
+        assert!(!modal.tick(), "General holds still");
+        if let Modal::Settings(m) = &mut modal {
+            m.select_tab(SettingsTab::Appearance);
+        }
+        assert!(modal.tick());
+    }
+
+    /// A click on a control of a page no longer on show is refused, and says
+    /// so, so the click does not go on to act on whatever has the focus.
+    #[test]
+    fn settings_refuses_focus_on_another_pages_control() {
+        let mut modal = Modal::Settings(Box::new(SettingsModal::new(&Settings::default())));
+        assert!(!modal.set_focus(SettingsModal::FOCUS_PROGRESS));
+        assert!(modal.set_focus(SettingsModal::FOCUS_EDITOR));
+    }
+
+    /// A click on a tab selects its page, through the same `set_row` path the
+    /// mouse uses.
+    #[test]
+    fn settings_a_tab_click_selects_its_page() {
+        let mut modal = Modal::Settings(Box::new(SettingsModal::new(&Settings::default())));
+        modal.set_focus(SettingsModal::FOCUS_TABS);
+        modal.set_row(SettingsTab::Terminal.index());
+        let Modal::Settings(m) = &modal else {
+            unreachable!()
+        };
+        assert_eq!(m.tab, SettingsTab::Terminal);
+        assert_eq!(m.focus, SettingsModal::FOCUS_TABS);
     }
 
     /// The Remote Control checkbox opens showing the stored value, toggles on
