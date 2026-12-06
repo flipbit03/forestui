@@ -250,15 +250,18 @@ impl Modal {
     }
 
     /// Move this modal's focus to `index`, as a click on that control does.
+    /// Returns false when the modal refused: the control is not on screen
+    /// any more (a Settings tab turned under a click), so the click must not
+    /// go on to act on whatever has the focus instead.
     ///
     /// The list-style modals do not have a focus ring, so the index means the
     /// selected row for Custom Buttons and the choice for Confirm.
-    pub fn set_focus(&mut self, index: usize) {
+    pub fn set_focus(&mut self, index: usize) -> bool {
         match self {
+            Modal::Settings(m) => return m.focus_control(index),
             Modal::AddRepository(m) => m.focus = index.min(AddRepositoryModal::FIELDS - 1),
             Modal::AddWorktree(m) => m.focus = index.min(m.field_count() - 1),
             Modal::CreateFromIssue(m) => m.focus = index.min(CreateFromIssueModal::FIELDS - 1),
-            Modal::Settings(m) => m.focus_control(index),
             Modal::EditButton(m) => m.focus = index.min(EditButtonModal::FIELDS - 1),
             Modal::ThemePicker(m) => m.select(index),
             Modal::AgentPicker(m) => m.select(index),
@@ -272,6 +275,7 @@ impl Modal {
             Modal::Confirm(m) => m.confirm_focused = index == 1,
             Modal::RenameSession(m) => m.focus = index.min(RenameSessionModal::FIELDS - 1),
         }
+        true
     }
 
     /// Select a row in whichever list this modal shows, for a click on it.
@@ -310,10 +314,15 @@ impl Modal {
             m.spinner_index = (m.spinner_index + 1) % SPINNER.len();
             return true;
         }
-        // The Settings dialog previews the chosen spinner and the pickers
-        // animate every candidate; their frames come from the clock, so a
-        // repaint is all they need. Only while one of them is open.
-        matches!(self, Modal::AgentPicker(_) | Modal::Settings(_))
+        // The Settings dialog previews the chosen spinner on its Appearance
+        // page and the pickers animate every candidate; their frames come from
+        // the clock, so a repaint is all they need. Only while one of them is
+        // on screen — the other Settings pages hold still.
+        match self {
+            Modal::AgentPicker(_) => true,
+            Modal::Settings(m) => m.tab == SettingsTab::Appearance,
+            _ => false,
+        }
     }
 }
 
@@ -1025,10 +1034,13 @@ impl SettingsModal {
     }
 
     /// Focus `index`, as a click does — only if the current page shows it.
-    pub fn focus_control(&mut self, index: usize) {
-        if self.ring().contains(&index) {
+    /// Returns whether it did.
+    pub fn focus_control(&mut self, index: usize) -> bool {
+        let shown = self.ring().contains(&index);
+        if shown {
             self.focus = index;
         }
+        shown
     }
 
     pub fn buttons_summary(&self) -> String {
@@ -2241,6 +2253,26 @@ mod tests {
         assert!(!saved.remote_control);
         let reopened = SettingsModal::new(&saved);
         assert!(!reopened.title_hostname, "the dialog shows what was stored");
+    }
+
+    /// Only the Appearance page animates, so only it asks for repaints.
+    #[test]
+    fn settings_ticks_only_where_the_spinner_shows() {
+        let mut modal = Modal::Settings(Box::new(SettingsModal::new(&Settings::default())));
+        assert!(!modal.tick(), "General holds still");
+        if let Modal::Settings(m) = &mut modal {
+            m.select_tab(SettingsTab::Appearance);
+        }
+        assert!(modal.tick());
+    }
+
+    /// A click on a control of a page no longer on show is refused, and says
+    /// so, so the click does not go on to act on whatever has the focus.
+    #[test]
+    fn settings_refuses_focus_on_another_pages_control() {
+        let mut modal = Modal::Settings(Box::new(SettingsModal::new(&Settings::default())));
+        assert!(!modal.set_focus(SettingsModal::FOCUS_PROGRESS));
+        assert!(modal.set_focus(SettingsModal::FOCUS_EDITOR));
     }
 
     /// A click on a tab selects its page, through the same `set_row` path the
