@@ -965,6 +965,11 @@ pub struct SettingsModal {
     /// The page on show. Switching keeps every unsaved edit: one Save covers
     /// all of them.
     pub tab: SettingsTab,
+    /// The first section drawn when the page is taller than the terminal
+    /// allows. Only the renderer knows what fits, so it owns this: it moves
+    /// the window just enough to show the focused section, and leaves it
+    /// alone otherwise.
+    pub scroll: std::cell::Cell<usize>,
     /// One of the `FOCUS_*` constants; see [`SettingsModal`]. Always one the
     /// current page's [`SettingsModal::ring`] holds.
     pub focus: usize,
@@ -1011,6 +1016,7 @@ impl SettingsModal {
             hostname: crate::util::short_hostname(),
             integration_status: crate::services::claude_plugin::status(),
             tab: SettingsTab::General,
+            scroll: std::cell::Cell::new(0),
             // On the tab bar, where Left/Right already switch pages — the
             // first thing the dialog teaches is that it has more than one.
             focus: Self::FOCUS_TABS,
@@ -1031,6 +1037,7 @@ impl SettingsModal {
     pub fn select_tab(&mut self, tab: SettingsTab) {
         self.tab = tab;
         self.focus = Self::FOCUS_TABS;
+        self.scroll.set(0);
     }
 
     /// Focus `index`, as a click does — only if the current page shows it.

@@ -708,6 +708,12 @@ const SETTINGS_TAB_ROWS: u16 = 3;
 /// laid out from this list, so its height is computed, never hand-counted.
 struct SettingsSection {
     title: &'static str,
+    /// Lines that say something about the setting's state — the
+    /// integration's install status, how many custom buttons exist. Always
+    /// shown.
+    info: Vec<String>,
+    /// Lines that explain the setting. The first thing a short terminal
+    /// gives up, after the gaps.
     help: Vec<String>,
     body: SectionBody,
     /// The control the section holds, to keep it on screen when it has focus.
@@ -719,40 +725,67 @@ enum SectionBody {
     Prefix,
 }
 
+/// How much of a page is drawn. A page that does not fit drops the gaps
+/// between sections first, then the help lines; the state lines stay.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Density {
+    gaps: bool,
+    help: bool,
+}
+
+const DENSITIES: [Density; 3] = [
+    Density {
+        gaps: true,
+        help: true,
+    },
+    Density {
+        gaps: false,
+        help: true,
+    },
+    Density {
+        gaps: false,
+        help: false,
+    },
+];
+
 impl SettingsSection {
     fn new(
         title: &'static str,
+        info: &[&str],
         help: &[&str],
         width: u16,
         body: SectionBody,
         focus: usize,
     ) -> Self {
-        let help = help
-            .iter()
-            .flat_map(|line| crate::ui::wrap_words(line, width as usize))
-            .collect();
+        let wrap = |lines: &[&str]| -> Vec<String> {
+            lines
+                .iter()
+                .flat_map(|line| crate::ui::wrap_words(line, width as usize))
+                .collect()
+        };
         Self {
             title,
-            help,
+            info: wrap(info),
+            help: wrap(help),
             body,
             focus,
         }
     }
 
-    fn rows(&self, compact: bool) -> u16 {
-        let help = if compact { 0 } else { self.help.len() as u16 };
-        1 + help + BUTTON_HEIGHT
+    fn rows(&self, density: Density) -> u16 {
+        let help = if density.help { self.help.len() } else { 0 };
+        1 + (self.info.len() + help) as u16 + BUTTON_HEIGHT
     }
 }
 
-/// Rows a page needs: its sections and, unless compact, one blank row
+/// Rows a page needs: its sections and, at full density, one blank row
 /// between each two.
-fn page_rows(sections: &[SettingsSection], compact: bool) -> u16 {
-    let body: u16 = sections.iter().map(|s| s.rows(compact)).sum();
-    let gaps = if compact {
-        0
-    } else {
+fn page_rows(sections: &[SettingsSection], density: Density) -> u16 {
+    let body: u16 = sections.iter().map(|s| s.rows(density)).sum();
+    let gaps = if density.gaps {
         (sections.len() as u16).saturating_sub(1)
+    } else {
+        0
     };
     body + gaps
 }
@@ -760,8 +793,12 @@ fn page_rows(sections: &[SettingsSection], compact: bool) -> u16 {
 /// The sections of one Settings page, at `width` columns.
 fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec<SettingsSection> {
     let focused = |index: usize| modal.focus == index;
-    let section =
-        |title, help: &[&str], body, focus| SettingsSection::new(title, help, width, body, focus);
+    let section = |title, help: &[&str], body, focus| {
+        SettingsSection::new(title, &[], help, width, body, focus)
+    };
+    let stated = |title, info: &[&str], body, focus| {
+        SettingsSection::new(title, info, &[], width, body, focus)
+    };
     match tab {
         SettingsTab::General => {
             let editor = EDITORS
@@ -836,7 +873,7 @@ fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec
             let status = modal.integration_status.label();
             let summary = modal.buttons_summary();
             vec![
-                section(
+                stated(
                     "CLAUDE CODE INTEGRATION",
                     &[status.as_str()],
                     SectionBody::Controls(vec![control(
@@ -858,7 +895,7 @@ fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec
                     )]),
                     SettingsModal::FOCUS_REMOTE_CONTROL,
                 ),
-                section(
+                stated(
                     "CUSTOM CLAUDE BUTTONS",
                     &[summary.as_str()],
                     SectionBody::Controls(vec![control(
@@ -922,7 +959,7 @@ fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hit
         .saturating_sub(6);
     let tallest = SettingsTab::ALL
         .iter()
-        .map(|tab| page_rows(&settings_sections(modal, *tab, width), false))
+        .map(|tab| page_rows(&settings_sections(modal, *tab, width), DENSITIES[0]))
         .max()
         .unwrap_or(0);
     let height = CHROME + SETTINGS_TAB_ROWS + tallest + 1 + BUTTON_HEIGHT;
@@ -936,7 +973,28 @@ fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hit
     let rows = tallest.min(column.remaining().saturating_sub(BUTTON_HEIGHT + 1));
     if let Some(page_rect) = column.take(rows) {
         let sections = settings_sections(modal, modal.tab, width);
-        settings_page(frame, modal, sections, page_rect, hits);
+        let hidden = settings_page(frame, modal, sections, page_rect, hits);
+        // Say so on the tab bar's rule, which is always there, when Tab
+        // reaches sections the page has no room to show.
+        let hint = match hidden {
+            (true, true) => Some(" ↑↓ more — Tab "),
+            (true, false) => Some(" ↑ more — Shift+Tab "),
+            (false, true) => Some(" ↓ more — Tab "),
+            (false, false) => None,
+        };
+        if let Some(hint) = hint {
+            let width = hint.chars().count() as u16;
+            let rule = Rect {
+                x: (page_rect.x + page_rect.width).saturating_sub(width + 1),
+                y: page_rect.y.saturating_sub(SETTINGS_TAB_ROWS - 1),
+                width: width.min(page_rect.width),
+                height: 1,
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(hint, theme::muted()))),
+                rule,
+            );
+        }
     }
     column.gap();
     column.controls(
@@ -960,37 +1018,54 @@ fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hit
     );
 }
 
-/// Draw a page into `area`. When it does not fit, the help lines and the
-/// gaps between sections go first; when even that does not fit, the page shows a window of whole sections
-/// that holds the focused one, so Tab scrolls through it — a control is
-/// never drawn over another, and the focus is never on something unseen.
+/// Draw a page into `area`. When it does not fit, the gaps between sections
+/// go first, then the help lines; when even that does not fit, the page
+/// shows a window of whole sections. The window is the dialog's
+/// `settings_scroll`, and it moves only to bring the focused section into
+/// view — never because of a click on something already visible, which
+/// would slide the next click onto a different control. A control is never
+/// drawn over another. Returns whether sections are hidden above and below.
 fn settings_page(
     frame: &mut Frame,
     modal: &SettingsModal,
     sections: Vec<SettingsSection>,
     area: Rect,
     hits: &mut Hits,
-) {
-    let compact = page_rows(&sections, false) > area.height;
-    let focused = sections
-        .iter()
-        .position(|s| s.focus == modal.focus)
-        .unwrap_or(0);
-    let mut first = 0;
-    while first < focused && page_rows(&sections[first..=focused], compact) > area.height {
-        first += 1;
+) -> (bool, bool) {
+    let density = DENSITIES
+        .into_iter()
+        .find(|d| page_rows(&sections, *d) <= area.height)
+        .unwrap_or(DENSITIES[2]);
+    let fits = page_rows(&sections, density) <= area.height;
+    let mut first = if fits {
+        0
+    } else {
+        modal.scroll.get().min(sections.len().saturating_sub(1))
+    };
+    if !fits && let Some(focused) = sections.iter().position(|s| s.focus == modal.focus) {
+        first = first.min(focused);
+        while first < focused && page_rows(&sections[first..=focused], density) > area.height {
+            first += 1;
+        }
     }
+    modal.scroll.set(first);
+
+    let total = sections.len();
+    let mut last = first;
     let mut page = Column::new(area);
     for (index, section) in sections.into_iter().enumerate().skip(first) {
-        let gap = u16::from(index > first && !compact);
-        if page.remaining() < gap + section.rows(compact) {
+        let gap = u16::from(index > first && density.gaps);
+        if page.remaining() < gap + section.rows(density) {
             break;
         }
         if gap > 0 {
             page.gap();
         }
         page.line(frame, widgets::section(section.title));
-        if !compact {
+        for line in section.info {
+            page.text(frame, line, theme::muted());
+        }
+        if density.help {
             for line in section.help {
                 page.text(frame, line, theme::muted());
             }
@@ -1005,7 +1080,9 @@ fn settings_page(
                 SettingsModal::FOCUS_PREFIX,
             ),
         }
+        last = index;
     }
+    (first > 0, last + 1 < total)
 }
 
 /// The tab bar: one label per page, the current one filled (accent while the
@@ -1969,6 +2046,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A short terminal drops gaps before help, and never the state lines:
+    /// the integration's install status and the custom-button count stay.
+    #[test]
+    fn settings_compaction_keeps_the_state_lines() {
+        for height in [22, 24, 30] {
+            let mut modal = SettingsModal::new(&Settings::default());
+            modal.select_tab(SettingsTab::Claude);
+            modal.focus = SettingsModal::FOCUS_MANAGE;
+            let status = modal.integration_status.label();
+            let screen = render(&Modal::Settings(Box::new(modal)), 80, height);
+            assert!(
+                screen.contains("No custom buttons configured"),
+                "{height}:\n{screen}"
+            );
+            let mut modal = SettingsModal::new(&Settings::default());
+            modal.select_tab(SettingsTab::Claude);
+            modal.focus = SettingsModal::FOCUS_INTEGRATION;
+            let screen = render(&Modal::Settings(Box::new(modal)), 80, height);
+            assert!(screen.contains(&status), "{height}:\n{screen}");
+        }
+        // 80x30 has room for every Claude section once the gaps go.
+        let mut modal = SettingsModal::new(&Settings::default());
+        modal.select_tab(SettingsTab::Claude);
+        let (screen, hits) = render_with_hits(&Modal::Settings(Box::new(modal)), 80, 30);
+        for index in SettingsTab::Claude.controls() {
+            assert!(
+                hits.iter().any(|(_, i, _)| i == index),
+                "{index}:\n{screen}"
+            );
+        }
+    }
+
+    /// Focusing a control that is already on screen — what a click does —
+    /// does not scroll the page, so a second click lands on the same control.
+    /// When sections are hidden, the page says so.
+    #[test]
+    fn settings_scroll_holds_still_for_a_visible_control() {
+        let mut modal = SettingsModal::new(&Settings::default());
+        modal.select_tab(SettingsTab::Claude);
+        modal.focus = SettingsModal::FOCUS_MANAGE;
+        let mut wrapped = Modal::Settings(Box::new(modal));
+        let (screen, hits) = render_with_hits(&wrapped, 80, 24);
+        assert!(screen.contains("↑ more"), "{screen}");
+        let place = |hits: &Hits, index: usize| {
+            hits.iter()
+                .find(|(_, i, _)| *i == index)
+                .map(|(rect, _, _)| *rect)
+        };
+        let manage = place(&hits, SettingsModal::FOCUS_MANAGE);
+        let visible: Vec<usize> = SettingsTab::Claude
+            .controls()
+            .iter()
+            .copied()
+            .filter(|i| place(&hits, *i).is_some())
+            .collect();
+        assert!(manage.is_some(), "{screen}");
+        for index in visible {
+            let before = place(&hits, index);
+            assert!(wrapped.set_focus(index));
+            let (screen, hits) = render_with_hits(&wrapped, 80, 24);
+            assert_eq!(place(&hits, index), before, "{index} moved:\n{screen}");
+        }
+        // Focus on Save leaves the window where it was, too.
+        assert!(wrapped.set_focus(SettingsModal::FOCUS_SAVE));
+        let (_, hits) = render_with_hits(&wrapped, 80, 24);
+        assert_eq!(place(&hits, SettingsModal::FOCUS_MANAGE), manage);
     }
 
     /// Help lines wrap at the box's width rather than being cut off.
