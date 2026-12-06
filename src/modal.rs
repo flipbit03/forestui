@@ -877,8 +877,6 @@ pub struct SettingsModal {
     pub agent_spinner: &'static str,
     /// Spinner frame duration, from `agent_status::SPEEDS_MS`.
     pub agent_spinner_ms: u64,
-    /// Draw the title line on top of Claude panes.
-    pub agent_title_line: bool,
     /// Snapshot, not a live read. The renderer runs on every frame, and asking
     /// on each one meant three file reads and three digests per repaint — I/O
     /// in a draw path, which stutters visibly on a slow or networked home.
@@ -899,9 +897,8 @@ impl SettingsModal {
     pub const FOCUS_REMOTE_CONTROL: usize = 5;
     pub const FOCUS_SPINNER: usize = 6;
     pub const FOCUS_SPEED: usize = 7;
-    pub const FOCUS_TITLE_LINE: usize = 8;
-    pub const FOCUS_SAVE: usize = 9;
-    pub const FOCUS_CANCEL: usize = 10;
+    pub const FOCUS_SAVE: usize = 8;
+    pub const FOCUS_CANCEL: usize = 9;
     pub const FIELDS: usize = Self::FOCUS_CANCEL + 1;
 
     pub fn new(settings: &Settings) -> Self {
@@ -922,7 +919,6 @@ impl SettingsModal {
             remote_control: settings.remote_control,
             agent_spinner: crate::agent_status::spinner(&settings.agent_spinner).slug,
             agent_spinner_ms: crate::agent_status::speed(settings.agent_spinner_ms),
-            agent_title_line: settings.agent_title_line,
             integration_status: crate::services::claude_plugin::status(),
             focus: Self::FOCUS_EDITOR,
         }
@@ -945,7 +941,6 @@ impl SettingsModal {
             remote_control: self.remote_control,
             agent_spinner: self.agent_spinner.to_string(),
             agent_spinner_ms: self.agent_spinner_ms,
-            agent_title_line: self.agent_title_line,
         }
     }
 
@@ -985,10 +980,6 @@ impl SettingsModal {
             // click on a checkbox that closed the dialog would be a surprise.
             (Self::FOCUS_REMOTE_CONTROL, KeyCode::Enter | KeyCode::Char(' ')) => {
                 self.remote_control = !self.remote_control;
-                ModalOutcome::None
-            }
-            (Self::FOCUS_TITLE_LINE, KeyCode::Enter | KeyCode::Char(' ')) => {
-                self.agent_title_line = !self.agent_title_line;
                 ModalOutcome::None
             }
             (Self::FOCUS_SPINNER, KeyCode::Enter) => {

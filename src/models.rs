@@ -321,10 +321,6 @@ pub struct Settings {
     /// nearest speed Settings offers.
     #[serde(default = "default_agent_spinner_ms")]
     pub agent_spinner_ms: u64,
-    /// Draw a title line — the agent's icon and Claude's own title — on top
-    /// of every Claude pane. On by default, like the tab icons it mirrors.
-    #[serde(default = "default_true")]
-    pub agent_title_line: bool,
 }
 
 fn default_agent_spinner() -> String {
@@ -345,7 +341,6 @@ impl Default for Settings {
             remote_control: true,
             agent_spinner: default_agent_spinner(),
             agent_spinner_ms: default_agent_spinner_ms(),
-            agent_title_line: true,
         }
     }
 }

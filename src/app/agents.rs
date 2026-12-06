@@ -66,7 +66,6 @@ pub struct TmuxView {
 struct Applied {
     /// The user formats the injected copies were built from.
     formats: Option<(String, String)>,
-    title_line: Option<bool>,
     icon: String,
     glyph: String,
     unseen: Option<Indicator>,
@@ -215,7 +214,7 @@ impl App {
     }
 
     /// Treat a window forestui just opened for Claude as a Claude window
-    /// right away: formats and title line from its first frame.
+    /// right away: its tab format from its first frame.
     pub(super) fn agents_adopt_window(&mut self, window_id: &str) {
         self.agents
             .pending
@@ -564,7 +563,7 @@ impl App {
     }
 
     /// Bring tmux in line with the current picture: icons, formats, title
-    /// lines, unseen flags, the outer title and the progress ring. Only what
+    /// unseen flags, the outer title and the progress ring. Only what
     /// differs from what tmux was last told is sent.
     pub(super) fn agents_sync(&mut self) {
         if !tmux_control::connected() {
@@ -597,7 +596,6 @@ impl App {
             (Some(a), Some(b)) => Some((a.clone(), b.clone())),
             _ => None,
         };
-        let title_line = self.settings.agent_title_line;
         for (window, (indicator, unseen)) in &desired {
             let applied = self.agents.applied.entry(window.clone()).or_default();
             let mut commands: Vec<Vec<String>> = Vec::new();
@@ -606,10 +604,6 @@ impl App {
             {
                 commands.extend(ts::manage(window, base));
                 applied.formats = Some(base.clone());
-            }
-            if applied.title_line != Some(title_line) {
-                commands.extend(ts::title_line(window, title_line));
-                applied.title_line = Some(title_line);
             }
             let glyph = indicator.map_or("", |i| i.glyph(spinner, frame));
             let icon = ts::icon_value(*indicator, glyph);

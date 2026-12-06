@@ -10,8 +10,6 @@
 //!   for inactive tabs, `#{@forestui_glyph}` (plain, in the tab's own colour)
 //!   for the active one — a coloured glyph on the active tab's background is
 //!   unreadable. forestui then only ever changes those two window options.
-//! - **Title line.** `pane-border-status top` with a format of the same icon
-//!   followed by Claude's own pane title, verbatim.
 //! - **Outer tab.** A session option `@forestui_outer` carries the prefix the
 //!   outer terminal's title shows, through `set-titles-string`.
 //!
@@ -38,7 +36,6 @@ pub const OUTER: &str = "@forestui_outer";
 
 /// The window options a managed window carries a value for.
 const WINDOW_FORMATS: [&str; 2] = ["window-status-format", "window-status-current-format"];
-const TITLE_LINE: [&str; 2] = ["pane-border-status", "pane-border-format"];
 
 /// Insert `reference` before the window name in a status format. The name is
 /// `#W` or `#{window_name}`; a `##` is an escaped `#` and never a name. A
@@ -100,9 +97,6 @@ pub fn glyph_value(indicator: Option<Indicator>, glyph: &str) -> String {
     }
 }
 
-/// The title line's format: the icon, then Claude's own pane title verbatim.
-pub const TITLE_LINE_FORMAT: &str = " #{@forestui_icon}#{pane_title} ";
-
 /// The outer terminal title: the prefix, then the forest's session name — a
 /// grouped session's group is the base name the user knows, not the
 /// pid-suffixed name of their terminal's session.
@@ -127,25 +121,12 @@ pub fn manage(window: &str, base: &(String, String)) -> Vec<Vec<String>> {
     ]
 }
 
-/// The argument lists that turn the title line on or off for `window`.
-pub fn title_line(window: &str, on: bool) -> Vec<Vec<String>> {
-    if on {
-        vec![
-            set_window(window, TITLE_LINE[0], "top"),
-            set_window(window, TITLE_LINE[1], TITLE_LINE_FORMAT),
-        ]
-    } else {
-        TITLE_LINE.iter().map(|o| unset_window(window, o)).collect()
-    }
-}
-
 /// The argument lists that hand `window` back to the user's own settings.
 /// `keep_unseen` is for forestui's own exit: the flag is what lets the next
 /// run show a tick the user has not looked at yet.
 pub fn unmanage(window: &str, keep_unseen: bool) -> Vec<Vec<String>> {
     let mut options: Vec<&str> = WINDOW_FORMATS
         .iter()
-        .chain(TITLE_LINE.iter())
         .copied()
         .chain([ICON, GLYPH, MANAGED])
         .collect();
@@ -267,8 +248,6 @@ mod tests {
         for option in [
             "window-status-format",
             "window-status-current-format",
-            "pane-border-status",
-            "pane-border-format",
             ICON,
             GLYPH,
             MANAGED,
@@ -282,11 +261,6 @@ mod tests {
         assert!(
             !unmanage("@3", true).contains(&unset_window("@3", UNSEEN)),
             "exit keeps the unseen flag for the next run"
-        );
-        assert_eq!(title_line("@3", false).len(), 2);
-        assert_eq!(
-            title_line("@3", true)[1],
-            set_window("@3", "pane-border-format", TITLE_LINE_FORMAT)
         );
         assert_eq!(set_or_unset("@3", ICON, ""), unset_window("@3", ICON));
     }

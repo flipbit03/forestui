@@ -16,8 +16,8 @@ forestui brings Git worktree management to the terminal with a TUI built on
 - **Claude Code Integration**: Track and resume Claude Code sessions per worktree
 - **Agent Status**: Every Claude tab shows what its agent is doing — a
   spinner while it works, `!`/`?` when it needs you, `✓`/`✗` when it finished
-  while you were elsewhere — in the tmux tab, a title line on the pane, the
-  sidebar, and your terminal's own tab title
+  while you were elsewhere — in the tmux tab, the sidebar, the session card,
+  and your terminal's own tab title
 - **Session Management**: See which sessions are live in a tmux window,
   rename, pin, and delete sessions, and read each conversation's branch,
   token totals, and estimated cost off its card
@@ -137,9 +137,8 @@ forestui shows it everywhere at once:
 | `✗` | ended on an API error while you were not looking; clears when you look |
 
 The icon sits in front of the name in the tmux tab (coloured on inactive tabs,
-in the tab's own colour on the active one), on a title line at the top of the
-Claude pane (`── ◐ ✳ yolo:forestui ──`, followed by Claude's own pane title),
-in front of the worktree in the sidebar, and on the session card. Your
+in the tab's own colour on the active one), in front of the worktree in the
+sidebar, and on the session card. Your
 terminal's own tab gets it too: the window title carries the most urgent icon,
 and Windows Terminal and Ghostty show a progress ring/bar while anything works.
 
@@ -149,12 +148,11 @@ finishes while you are in another app does.
 
 Settings → *Agent status* picks the spinner (half circle, quarter circle,
 braille, dots, line, pulse, arrows or a static dot) and its speed (300, 500,
-1000 or 1500 ms), and turns the pane title line on or off. Every glyph is plain
-single-width Unicode; no Nerd Font is needed.
+1000 or 1500 ms). Every glyph is plain single-width Unicode; no Nerd Font is
+needed.
 
 forestui only changes tmux options on the windows it opened for Claude and on
-its own session (`window-status-format` copies of yours with the icon added,
-`pane-border-status`, `set-titles`), and hands every one of them back when it
+its own session (`window-status-format` copies of yours with the icon added, `set-titles`), and hands every one of them back when it
 exits. If you reload `.tmux.conf`, the copies follow within a second.
 
 ### Remote Control

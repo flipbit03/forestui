@@ -393,8 +393,10 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   `#{@forestui_glyph}` injected before `#W`; the icon wraps itself in
   `#[push-default]`/`#[pop-default]` so the user's own style survives it. The
   copies follow the global values through `refresh-client -B` subscriptions
-  evaluated on forestui's own pane (its window is never managed). The pane
-  title line is `pane-border-status top` with the icon and `#{pane_title}`.
+  evaluated on forestui's own pane (its window is never managed). There is
+  deliberately no pane title line: under tmux Claude's pane title is only its
+  session name — the window's name again — so a line on the pane repeated the
+  tab and cost a row.
   The outer terminal gets `set-titles` (prefix in `@forestui_outer`) and OSC
   9;4 through passthrough (`allow-passthrough all` on forestui's own pane).
   Every option is diffed against what was last sent, handed back on exit

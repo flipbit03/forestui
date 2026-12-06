@@ -187,7 +187,7 @@ cat <<EOF
   Starting forestui on a private tmux server. Your own tmux is untouched.
 
   Try: select a worktree, press n (Claude) or y (YOLO), give it a prompt,
-  switch away and watch the tab, the title line and the sidebar.
+  switch away and watch the tab, the sidebar and the session card.
   Quit forestui with q, then detach (or close the tab) to clean up.
 
 EOF

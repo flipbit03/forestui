@@ -164,7 +164,7 @@ impl App {
                 // `branch_prefix`, so a changed prefix has to rebuild the rows
                 // or they keep showing the old elision until something else does.
                 self.rebuild_rows();
-                // The title line and the spinner style may have changed.
+                // The spinner style may have changed.
                 self.agents_sync();
             }
             // The picker already applied the theme live and `receive_child`
@@ -841,8 +841,8 @@ impl App {
         match window {
             Some((window_id, window_name)) => {
                 // Dress the window as a Claude window now, before the live
-                // scan can see Claude running in it: the title line and the
-                // tab format are there from its first frame.
+                // scan can see Claude running in it: its tab format is in
+                // place from the first frame.
                 self.agents_adopt_window(&window_id);
                 let verb = if resume_session_id.is_some() {
                     "Resuming"

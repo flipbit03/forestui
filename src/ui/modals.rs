@@ -803,12 +803,6 @@ fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hit
                 theme::Variant::Normal,
                 SettingsModal::FOCUS_SPEED,
             ),
-            checkbox(
-                "Title line on Claude panes",
-                modal.agent_title_line,
-                modal.focus == SettingsModal::FOCUS_TITLE_LINE,
-                SettingsModal::FOCUS_TITLE_LINE,
-            ),
         ],
         false,
     );
