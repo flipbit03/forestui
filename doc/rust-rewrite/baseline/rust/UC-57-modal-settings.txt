@@ -12,13 +12,13 @@
    │  ━━━━━━━━━──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  │
    │                                                                                                                                   │
    │  DEFAULT EDITOR                                                                                                                   │
-   │  What a worktree's Editor button opens. "(tmux)" editors open in a tmux window.                                                   │
+   │  What a worktree's Editor button opens; (tmux) editors open in a tmux window.                                                     │
    │  ┌────────────────┐                                                                                                               │
    │  │ ◂ Vim (tmux) ▸ │                                                                                                               │
    │  └────────────────┘                                                                                                               │
    │                                                                                                                                   │
    │  BRANCH PREFIX                                                                                                                    │
-   │  Put in front of a new worktree's branch name. The sidebar hides a branch that is only this prefix and the worktree's name.       │
+   │  Starts the branch name of every new worktree, as in feat/<name>.                                                                 │
    │  ┌─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐  │
    │  │feat/                                                                                                                        │  │
    │  └─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘  │

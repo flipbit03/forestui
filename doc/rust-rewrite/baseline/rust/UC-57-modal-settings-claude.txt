@@ -18,7 +18,7 @@
    │  └───────────────────────┘                                                                                                        │
    │                                                                                                                                   │
    │  REMOTE CONTROL                                                                                                                   │
-   │  Every Claude session forestui starts can be picked up from the Claude app.                                                       │
+   │  Sessions forestui starts can be picked up from the Claude app.                                                                   │
    │  ┌────────────────────────────────────────┐                                                                                       │
    │  │ [x] Start sessions with Remote Control │                                                                                       │
    │  └────────────────────────────────────────┘                                                                                       │
