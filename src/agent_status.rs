@@ -197,11 +197,17 @@ pub struct Tracker {
     /// Consecutive screen checks that found no spinner line on a session
     /// taken to be working.
     misses: HashMap<String, u8>,
+    /// Consecutive screen checks that found the spinner line on a session
+    /// taken to be finished.
+    resumes: HashMap<String, u8>,
 }
 
 /// Screen checks in a row without a spinner line before "working" is
 /// believed to be over. One miss can be a frame caught mid-redraw.
 const MISSES_TO_IDLE: u8 = 2;
+/// Screen checks in a row *with* the spinner line before a finished session
+/// is believed to be working again.
+const RESUMES_TO_WORKING: u8 = 2;
 
 impl Tracker {
     /// Fold one report. `seq` is the plugin's counter: a report already
@@ -220,6 +226,7 @@ impl Tracker {
         let first_sight = previous.is_none();
         let was = self.effective.insert(session_id.to_string(), state);
         self.misses.remove(session_id);
+        self.resumes.remove(session_id);
         match state {
             AgentState::Working | AgentState::Permission | AgentState::Question => {
                 self.unseen.remove(session_id);
@@ -250,7 +257,18 @@ impl Tracker {
     /// spinner line while streaming text, so a pane that is still being
     /// written to counts as working too. Returns whether the indicator
     /// changed.
-    pub fn screen(&mut self, session_id: &str, screen: Screen, changed: bool) -> bool {
+    ///
+    /// `settled` says the last report is old enough to trust a finished
+    /// session's screen against it: Claude fires `Stop` *before* it redraws,
+    /// so for a moment the spinner line is still up under a fresh "done" —
+    /// believing it would wipe the tick of a turn that did finish.
+    pub fn screen(
+        &mut self,
+        session_id: &str,
+        screen: Screen,
+        changed: bool,
+        settled: bool,
+    ) -> bool {
         let before = self.indicator(session_id);
         let state = self.effective.get(session_id).copied();
         match (state, screen) {
@@ -281,10 +299,20 @@ impl Tracker {
             // idle mid-turn, a blocking Stop hook sends Claude back to work.
             // Only the spinner line counts here, never a merely changing
             // pane: a finished turn's last lines are still being drawn.
-            (Some(AgentState::Idle | AgentState::Done | AgentState::Error), Screen::Working) => {
-                self.misses.remove(session_id);
-                self.unseen.remove(session_id);
-                self.effective.insert(session_id.to_string(), AgentState::Working);
+            (Some(AgentState::Idle | AgentState::Done | AgentState::Error), Screen::Working)
+                if settled =>
+            {
+                let resumes = self.resumes.entry(session_id.to_string()).or_default();
+                *resumes += 1;
+                if *resumes >= RESUMES_TO_WORKING {
+                    self.resumes.remove(session_id);
+                    self.misses.remove(session_id);
+                    self.unseen.remove(session_id);
+                    self.effective.insert(session_id.to_string(), AgentState::Working);
+                }
+            }
+            (Some(AgentState::Idle | AgentState::Done | AgentState::Error), _) => {
+                self.resumes.remove(session_id);
             }
             _ => {}
         }
@@ -320,6 +348,7 @@ impl Tracker {
         self.effective.retain(|id, _| alive(id));
         self.unseen.retain(|id, _| alive(id));
         self.misses.retain(|id, _| alive(id));
+        self.resumes.retain(|id, _| alive(id));
     }
 
     /// What a session shows right now.
@@ -633,11 +662,11 @@ mod tests {
         let mut t = Tracker::default();
         t.observe("s", AgentState::Working, 1, false);
         assert!(
-            !t.screen("s", Screen::Prompt, false),
+            !t.screen("s", Screen::Prompt, false, true),
             "one miss is not enough"
         );
         assert!(
-            t.screen("s", Screen::Prompt, false),
+            t.screen("s", Screen::Prompt, false, true),
             "two misses end the spinner (Esc)"
         );
         assert_eq!(t.indicator("s"), None);
@@ -650,31 +679,34 @@ mod tests {
 
         t.observe("s", AgentState::Permission, 3, false);
         assert!(
-            !t.screen("s", Screen::Other, false),
+            !t.screen("s", Screen::Other, false, true),
             "the dialog is still up"
         );
-        assert!(!t.screen("s", Screen::Other, false));
+        assert!(!t.screen("s", Screen::Other, false, true));
         assert_eq!(t.indicator("s"), Some(Indicator::Permission));
         assert!(
-            t.screen("s", Screen::Working, false),
+            t.screen("s", Screen::Working, false, true),
             "spinner back: approved"
         );
         assert_eq!(t.indicator("s"), Some(Indicator::Working));
         // A spinner between misses resets the count.
-        t.screen("s", Screen::Other, false);
-        t.screen("s", Screen::Working, false);
-        assert!(!t.screen("s", Screen::Other, false));
+        t.screen("s", Screen::Other, false, true);
+        t.screen("s", Screen::Working, false, true);
+        assert!(!t.screen("s", Screen::Other, false, true));
         assert_eq!(t.indicator("s"), Some(Indicator::Working));
 
         // Streaming text: no spinner line, but the pane keeps changing.
         t.observe("s", AgentState::Working, 10, false);
         for _ in 0..5 {
-            assert!(!t.screen("s", Screen::Prompt, true), "still streaming");
+            assert!(
+                !t.screen("s", Screen::Prompt, true, true),
+                "still streaming"
+            );
         }
         assert_eq!(t.indicator("s"), Some(Indicator::Working));
-        t.screen("s", Screen::Prompt, false);
+        t.screen("s", Screen::Prompt, false, true);
         assert!(
-            t.screen("s", Screen::Prompt, false),
+            t.screen("s", Screen::Prompt, false, true),
             "went still: interrupted"
         );
         assert_eq!(t.indicator("s"), None);
@@ -684,19 +716,36 @@ mod tests {
         // changing pane does not.
         t.observe("s", AgentState::Done, 11, false);
         assert!(
-            !t.screen("s", Screen::Prompt, true),
+            !t.screen("s", Screen::Prompt, true, true),
             "drawing the last lines"
         );
         assert!(
-            t.screen("s", Screen::Working, false),
+            !t.screen("s", Screen::Working, false, true),
+            "one sighting is not enough"
+        );
+        assert!(
+            t.screen("s", Screen::Working, false, true),
             "spinner line: working again"
         );
         assert_eq!(t.indicator("s"), Some(Indicator::Working));
 
+        // The race the retest caught: Stop fires before Claude redraws, so
+        // the spinner line is briefly still up under a fresh "done". Until
+        // the report has settled, that must not resume work or wipe the tick.
+        t.observe("s", AgentState::Done, 12, false);
+        assert_eq!(t.indicator("s"), Some(Indicator::Done));
+        for _ in 0..4 {
+            assert!(!t.screen("s", Screen::Working, true, false));
+        }
+        assert_eq!(t.indicator("s"), Some(Indicator::Done), "the tick survives");
+
         // Denied: the prompt is back, with no spinner and no hook.
         t.observe("s", AgentState::Question, 4, false);
-        assert!(!t.screen("s", Screen::Prompt, false));
-        assert!(t.screen("s", Screen::Prompt, false), "denied or cancelled");
+        assert!(!t.screen("s", Screen::Prompt, false, true));
+        assert!(
+            t.screen("s", Screen::Prompt, false, true),
+            "denied or cancelled"
+        );
         assert_eq!(t.indicator("s"), None);
     }
 

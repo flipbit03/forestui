@@ -96,6 +96,9 @@ const CONNECTION_PROVEN: Duration = Duration::from_secs(3);
 /// resets the report to idle mid-turn; a blocking Stop hook sends Claude
 /// back to work).
 const RECENT_REPORT: Duration = Duration::from_secs(30);
+/// How long a report must stand before a finished session's screen may
+/// overrule it (see `Tracker::screen`).
+const REPORT_SETTLE: Duration = Duration::from_secs(3);
 
 /// The engine's state, owned by [`App`].
 #[derive(Debug, Default)]
@@ -122,6 +125,9 @@ pub struct Agents {
     outer_prefix: Option<String>,
     progress: (u8, u8),
     progress_sent: Option<Instant>,
+    /// Whether forestui's own pane was given `allow-passthrough all` on the
+    /// current connection (the progress ring needs it).
+    passthrough: bool,
     /// Bytes for forestui's own terminal (the OSC 9;4 passthrough), written
     /// by the main loop after the next frame.
     terminal_out: String,
@@ -209,7 +215,6 @@ impl App {
             self.agents.reconnect_at = Some(Instant::now() + delay);
             return;
         };
-        let progress = self.progress_enabled();
         let agents = &mut self.agents;
         agents.generation = Some(generation);
         agents.connected_at = Some(Instant::now());
@@ -221,6 +226,7 @@ impl App {
         agents.outer_sessions.clear();
         agents.outer_prefix = None;
         agents.view = None;
+        agents.passthrough = false;
 
         // The user's formats, read on forestui's own pane: its window is never
         // managed, so these always show the global value — and a .tmux.conf
@@ -235,11 +241,6 @@ impl App {
             "-B",
             &format!("fui-wscf:{pane}:#{{window-status-current-format}}"),
         ]);
-        // The progress ring goes out through forestui's own pane, which is
-        // usually not the visible one — `all` lets it through regardless.
-        if progress {
-            tmux_control::send(&["set-option", "-p", "-t", &pane, "allow-passthrough", "all"]);
-        }
         self.agents_seed(&pane, generation);
         self.agents_refresh_view();
         self.scan_live_sessions();
@@ -365,8 +366,13 @@ impl App {
                         .screen_digests
                         .insert(session.clone(), digest)
                         .is_none_or(|previous| previous != digest);
+                    let settled = self
+                        .agents
+                        .report_times
+                        .get(&session)
+                        .is_none_or(|at| at.elapsed() >= REPORT_SETTLE);
                     if let Some(screen) = screen {
-                        changed |= self.agents.tracker.screen(&session, screen, moved);
+                        changed |= self.agents.tracker.screen(&session, screen, moved, settled);
                     }
                 }
                 if changed {
@@ -771,7 +777,26 @@ impl App {
             }
             self.agents.outer_prefix = Some(prefix);
         }
-        let progress = if self.progress_enabled() {
+        let enabled = self.progress_enabled();
+        // The progress ring goes out through forestui's own pane, which is
+        // usually not the visible one — `all` lets it through regardless.
+        // Switched on whenever the setting says so, mid-run included; left on
+        // until exit, where the release clears the ring before closing it.
+        if enabled
+            && !self.agents.passthrough
+            && let Some(pane) = &self.agents.own_pane
+        {
+            send(&strings(&[
+                "set-option",
+                "-p",
+                "-t",
+                pane,
+                "allow-passthrough",
+                "all",
+            ]));
+            self.agents.passthrough = true;
+        }
+        let progress = if enabled {
             ts::progress(urgent)
         } else {
             (0, 0)
@@ -826,7 +851,9 @@ impl App {
             let _ = out.write_all(ts::progress_passthrough((0, 0)).as_bytes());
             let _ = out.flush();
         }
-        if let Some(pane) = &self.agents.own_pane {
+        if self.agents.passthrough
+            && let Some(pane) = &self.agents.own_pane
+        {
             send(&strings(&[
                 "set-option",
                 "-pu",

@@ -55,6 +55,15 @@ ROOT="$(mktemp -d /tmp/fui-sweep.XXXXXX)"
 
 cleanup() {
   tu kill --name "$SESS" >/dev/null 2>&1
+  tu kill --name "$SESS-b" >/dev/null 2>&1
+  tu kill --name "$SESS-c" >/dev/null 2>&1
+  # Killing the tu clients leaves the fixture's tmux server running — and the
+  # forestui inside it, ticking away — with its socket about to be deleted.
+  # Stop it first, through tu and on this fixture's own TMUX_TMPDIR, so
+  # nothing outlives the sweep.
+  tu run --name "$SESS-kill" --env TMUX_TMPDIR="$TMUXDIR" -- tmux kill-server >/dev/null 2>&1
+  sleep 1
+  tu kill --name "$SESS-kill" >/dev/null 2>&1
   rm -rf "$TMUXDIR" "$ROOT"
 }
 trap cleanup EXIT
