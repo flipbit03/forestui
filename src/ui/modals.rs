@@ -976,12 +976,23 @@ fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hit
         let hidden = settings_page(frame, modal, sections, page_rect, hits);
         // Say so on the tab bar's rule, which is always there, when Tab
         // reaches sections the page has no room to show.
-        let hint = match hidden {
-            (true, true) => Some(" ↑↓ more — Tab "),
-            (true, false) => Some(" ↑ more — Shift+Tab "),
-            (false, true) => Some(" ↓ more — Tab "),
-            (false, false) => None,
+        // Only right of the tab labels: on a narrow box the long form would
+        // cover the selected tab's underline, so it shortens, then gives up.
+        let tabs: u16 = SettingsTab::ALL
+            .iter()
+            .map(|tab| tab.label().chars().count() as u16 + 3)
+            .sum();
+        let room = page_rect.width.saturating_sub(tabs + 1);
+        let forms: &[&str] = match hidden {
+            (true, true) => &[" ↑↓ more — Tab ", " ↑↓ "],
+            (true, false) => &[" ↑ more — Shift+Tab ", " ↑ "],
+            (false, true) => &[" ↓ more — Tab ", " ↓ "],
+            (false, false) => &[],
         };
+        let hint = forms
+            .iter()
+            .copied()
+            .find(|form| form.chars().count() as u16 <= room);
         if let Some(hint) = hint {
             let width = hint.chars().count() as u16;
             let rule = Rect {
@@ -1055,17 +1066,27 @@ fn settings_page(
     let mut page = Column::new(area);
     for (index, section) in sections.into_iter().enumerate().skip(first) {
         let gap = u16::from(index > first && density.gaps);
-        if page.remaining() < gap + section.rows(density) {
+        // The focused section on its own is taller than the page: keep its
+        // header and control, and lose its text, rather than draw nothing.
+        let bare = index == first && page.remaining() < section.rows(density);
+        let rows = if bare {
+            1 + BUTTON_HEIGHT
+        } else {
+            gap + section.rows(density)
+        };
+        if page.remaining() < rows {
             break;
         }
         if gap > 0 {
             page.gap();
         }
         page.line(frame, widgets::section(section.title));
-        for line in section.info {
-            page.text(frame, line, theme::muted());
+        if !bare {
+            for line in section.info {
+                page.text(frame, line, theme::muted());
+            }
         }
-        if density.help {
+        if density.help && !bare {
             for line in section.help {
                 page.text(frame, line, theme::muted());
             }
@@ -2017,7 +2038,15 @@ mod tests {
     /// go first, then the page scrolls by whole sections. Save and Cancel stay.
     #[test]
     fn settings_pages_degrade_without_overlap_on_short_terminals() {
-        for (width, height) in [(80, 22), (80, 24), (80, 30), (120, 31), (160, 40)] {
+        for (width, height) in [
+            (60, 20),
+            (80, 18),
+            (80, 22),
+            (80, 24),
+            (80, 30),
+            (120, 31),
+            (160, 40),
+        ] {
             for tab in SettingsTab::ALL {
                 let mut probe = SettingsModal::new(&Settings::default());
                 probe.select_tab(tab);
@@ -2039,6 +2068,13 @@ mod tests {
                     assert!(
                         hits.iter().any(|(_, i, _)| *i == focus),
                         "{at}: the focused control is not on screen:\n{screen}"
+                    );
+                    // The selected tab's underline is never covered by
+                    // the "more" hint.
+                    assert_eq!(
+                        screen.chars().filter(|c| *c == '━').count(),
+                        tab.label().chars().count() + 2,
+                        "{at}: the tab underline is broken:\n{screen}"
                     );
                     for index in [SettingsModal::FOCUS_SAVE, SettingsModal::FOCUS_CANCEL] {
                         assert!(hits.iter().any(|(_, i, _)| *i == index), "{at}:\n{screen}");
