@@ -432,7 +432,12 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   `#{@forestui_glyph}` injected before `#W`; the icon wraps itself in
   `#[push-default]`/`#[pop-default]` so the user's own style survives it. The
   copies follow the global values through `refresh-client -B` subscriptions
-  evaluated on forestui's own pane (its window is never managed). There is
+  evaluated on forestui's own pane. Its window is **never managed**, even when
+  a stamp or heartbeat places a Claude session there — a formatted own window
+  would be read back as the user's format and every sync would inject one
+  more icon, in its tab and every Claude tab alike (v2.11.1 shipped exactly
+  that). A read-back value is also stripped of `#{@forestui_icon}` /
+  `#{@forestui_glyph}` before use, so no path can stack them. There is
   deliberately no pane title line: under tmux Claude's pane title is only its
   session name — the window's name again — so a line on the pane repeated the
   tab and cost a row.
