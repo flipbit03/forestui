@@ -174,6 +174,11 @@ objects and no CSS. Three consequences shape the code:
    That gate is what stops a moving mouse repainting the app continuously;
    removing it brings back the flicker that motion reporting was first disabled
    for.
+   The hover is also re-resolved after every frame (`App::refresh_hover`,
+   from the last pointer position): a keyboard action can move a different
+   control under a pointer that has not moved — Tab scrolling a Settings page
+   — and the highlight must follow the cell, not the control that used to be
+   there.
 
 Controls are drawn as three-row bordered boxes from one builder in
 `ui/widgets.rs`: `button_box`/`button_box_width` for modal buttons (Textual's

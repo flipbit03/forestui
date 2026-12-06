@@ -191,6 +191,9 @@ pub struct App {
     pub hits: Vec<Hit>,
     /// What the pointer is currently over, so controls can light up under it.
     pub hovered: Option<HitTarget>,
+    /// Where the pointer last reported, so the hover can be re-resolved when
+    /// the layout moves under a still pointer.
+    pub pointer: Option<(u16, u16)>,
     /// Set by anything that changes what the next frame looks like. Pointer
     /// motion that does not change `hovered` leaves it alone, which is what
     /// keeps a moving mouse from repainting the app on every report.
@@ -293,6 +296,7 @@ impl App {
             quit_pending: false,
             hits: Vec::new(),
             hovered: None,
+            pointer: None,
             redraw: true,
             sidebar_rect: ratatui::layout::Rect::default(),
             detail_rect: ratatui::layout::Rect::default(),
@@ -3366,6 +3370,35 @@ mod tests {
                 "thumb top {top} did not survive"
             );
         }
+    }
+
+    /// A layout that moves under a still pointer — Tab scrolling a page —
+    /// takes the hover with it: it follows the cell, not the control that
+    /// used to be there, and only a change asks for a frame.
+    #[tokio::test]
+    async fn hover_follows_the_layout_under_a_still_pointer() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+        let (_dir, mut app) = app_with_fixture();
+        app.push_hit(rect(0, 0, 10, 1), HitTarget::SidebarRow(0));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 2,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.hovered, Some(HitTarget::SidebarRow(0)));
+
+        // The next frame puts a different row under the pointer.
+        app.clear_hits();
+        app.push_hit(rect(0, 0, 10, 1), HitTarget::SidebarRow(1));
+        app.redraw = false;
+        app.refresh_hover();
+        assert_eq!(app.hovered, Some(HitTarget::SidebarRow(1)));
+        assert!(app.redraw, "the new highlight needs a frame");
+
+        app.redraw = false;
+        app.refresh_hover();
+        assert!(!app.redraw, "an unchanged hover must not repaint");
     }
 
     /// Hover is what makes a control look clickable; it also must not repaint
