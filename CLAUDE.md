@@ -676,16 +676,23 @@ everything; if another terminal is still attached it says so and prints the
 
 Suggest it whenever a change needs judging by eye or by feel — layout, colours,
 timing, anything involving Claude — and the user wants to try it themselves.
-It is also the harness for real-Claude acceptance runs under `tu`; when
-driving it from a tool:
 
-- strip every `CLAUDE_*` variable first (a surrounding Claude session leaks
-  its session id, and a child Claude adopts the parent's title);
-- the first prompt in its fresh Claude config can be swallowed by first-run
-  notices — send a warm-up prompt;
-- `tu kill` sends SIGKILL, so the script's own cleanup never runs: clean up
-  with `--cleanup <dir>` for **the directory that run printed** — never a glob
-  of `/tmp/fui-sandbox.*`, the user may be testing in another one.
+**It is also how *you* test against a real Claude.** Every real-Claude
+acceptance run of the agent status (issue #65) was this script driven inside a
+`tu` session — the stubbed fixtures cannot show hook timing, dialogs or the
+spinner line. The `test-forestui` skill has the full recipe ("Real Claude
+sessions"); the rules that keep it away from the user's live forestui:
+
+- launch it inside `tu`, never from your own shell, and **strip every
+  `CLAUDE_*` variable** first — this session's own would leak into the
+  sandbox's Claude;
+- extra terminals join it with `tu run --env TMUX_TMPDIR=<sandbox>/tmux
+  --env HOME=<sandbox>/home …`; any tmux command is typed *inside* such a tu
+  session, never run from Bash;
+- record the sandbox path the run prints and clean up with
+  `scripts/sandbox.sh --cleanup <that path>` (`tu kill` is SIGKILL, so the
+  script's own cleanup does not run) — **never a glob of
+  `/tmp/fui-sandbox.*`**: the user may be testing in another one.
 
 **Visual/behavioural verification:** forestui is a TUI app — lint, typecheck and
 unit tests alone cannot catch visual bugs, wrong window names, broken
