@@ -103,6 +103,10 @@ const RECENT_REPORT: Duration = Duration::from_secs(30);
 /// overrule it (see `Tracker::screen`).
 const REPORT_SETTLE: Duration = Duration::from_secs(3);
 
+/// What one window should show: its most urgent indicator, and the unseen
+/// flag to persist with the session it belongs to.
+type Desired = (Option<Indicator>, Option<(Indicator, String)>);
+
 /// The engine's state, owned by [`App`].
 #[derive(Debug, Default)]
 pub struct Agents {
@@ -121,6 +125,12 @@ pub struct Agents {
     /// forestui's own pane — the control connection's attach target and the
     /// pane whose subscriptions read the user's global formats.
     own_pane: Option<String>,
+    /// The window holding forestui's own pane. It is never given icons, even
+    /// when a Claude session runs in one of its panes: it is not an agent's
+    /// tab, and it is the window the format subscriptions are evaluated on —
+    /// formatting it would feed the injected copy back in as the user's
+    /// format, adding one more icon on every round.
+    own_window: Option<String>,
     view: Option<TmuxView>,
     /// The user's global `window-status-format` and
     /// `window-status-current-format`, as the subscriptions last read them.
@@ -229,6 +239,10 @@ impl App {
         agents.connected_at = Some(Instant::now());
         agents.reconnect_at = None;
         agents.own_pane = Some(pane.clone());
+        agents.own_window =
+            tmux_control::run(&["display-message", "-p", "-t", &pane, "#{window_id}"])
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty());
         // A new connection knows nothing of what the old one set; resending
         // everything is cheap and idempotent.
         agents.applied.clear();
@@ -413,7 +427,10 @@ impl App {
             Notice::WindowsChanged => self.scan_live_sessions(),
             Notice::ClientsChanged => self.agents_refresh_view(),
             Notice::Subscription { name, value } => {
-                let value = tmux_control::unescape_option(&value);
+                // An icon reference already in the value is forestui's own
+                // copy read back (a window a crashed run left formatted) —
+                // keeping it would inject a second one on top.
+                let value = ts::strip_injected(&tmux_control::unescape_option(&value));
                 let slot = match name.as_str() {
                     "fui-wsf" => &mut self.agents.base_formats.0,
                     "fui-wscf" => &mut self.agents.base_formats.1,
@@ -712,6 +729,45 @@ impl App {
             .collect();
     }
 
+    /// What each Claude window on forestui's tmux should show, and every
+    /// session's indicator for the outer summary — per session, not per
+    /// window, so two states sharing a window both rotate. forestui's own
+    /// window is left out of the first: a session in one of its panes still
+    /// counts towards the summary, but the tab stays the user's.
+    fn agents_desired(&mut self) -> (HashMap<String, Desired>, Vec<Indicator>) {
+        let mut desired: HashMap<String, Desired> = HashMap::new();
+        let mut everywhere: Vec<Indicator> = Vec::new();
+        let own = self.agents.own_window.as_deref();
+        for live in self.live_sessions.values() {
+            let LivePlace::Window { window_id, .. } = &live.place else {
+                continue;
+            };
+            let indicator = self.agents.tracker.indicator(&live.session_id);
+            everywhere.extend(indicator);
+            if own == Some(window_id.as_str()) {
+                continue;
+            }
+            let unseen = self
+                .agents
+                .tracker
+                .unseen(&live.session_id)
+                .map(|flag| (flag, live.session_id.clone()));
+            let want = desired.entry(window_id.clone()).or_default();
+            want.0 = Indicator::most_urgent(want.0.into_iter().chain(indicator));
+            want.1 = want.1.take().or(unseen);
+        }
+        // Just-opened windows the scan has not confirmed yet.
+        self.agents.pending.retain(|window, opened| {
+            !desired.contains_key(window)
+                && own != Some(window.as_str())
+                && opened.elapsed() < PENDING_GRACE
+        });
+        for window in self.agents.pending.keys() {
+            desired.entry(window.clone()).or_default();
+        }
+        (desired, everywhere)
+    }
+
     /// Bring tmux in line with the current picture: icons, formats, title
     /// unseen flags, the outer title and the progress ring. Only what
     /// differs from what tmux was last told is sent.
@@ -722,34 +778,7 @@ impl App {
         let spinner = spinner(&self.settings.agent_spinner);
         let frame = self.agents.frame;
 
-        // What each Claude window on forestui's tmux should show.
-        type Unseen = Option<(Indicator, String)>;
-        let mut desired: HashMap<String, (Option<Indicator>, Unseen)> = HashMap::new();
-        // Every session's indicator, for the outer summary: per session, not
-        // per window, so two states sharing a window both rotate.
-        let mut everywhere: Vec<Indicator> = Vec::new();
-        for live in self.live_sessions.values() {
-            let LivePlace::Window { window_id, .. } = &live.place else {
-                continue;
-            };
-            let indicator = self.agents.tracker.indicator(&live.session_id);
-            let unseen = self
-                .agents
-                .tracker
-                .unseen(&live.session_id)
-                .map(|flag| (flag, live.session_id.clone()));
-            everywhere.extend(indicator);
-            let want = desired.entry(window_id.clone()).or_default();
-            want.0 = Indicator::most_urgent(want.0.into_iter().chain(indicator));
-            want.1 = want.1.take().or(unseen);
-        }
-        // Just-opened windows the scan has not confirmed yet.
-        self.agents.pending.retain(|window, opened| {
-            !desired.contains_key(window) && opened.elapsed() < PENDING_GRACE
-        });
-        for window in self.agents.pending.keys() {
-            desired.entry(window.clone()).or_default();
-        }
+        let (desired, everywhere) = self.agents_desired();
 
         let base = match &self.agents.base_formats {
             (Some(a), Some(b)) => Some((a.clone(), b.clone())),
@@ -1139,6 +1168,41 @@ mod tests {
         let row = app.state.repositories()[0].id;
         app.agents.owners.insert("far".into(), row);
         assert!(app.agents_spinner_visible());
+    }
+
+    /// forestui's own window never gets icons, even holding a Claude
+    /// session or a just-opened entry: its tab is not an agent's, and its
+    /// formats are what the subscriptions read the user's from. The session
+    /// still counts towards the outer summary.
+    #[tokio::test]
+    async fn forestui_own_window_is_never_managed() {
+        use crate::agent_status::AgentState;
+        use crate::services::live::LiveSession;
+        let (_dir, mut app) = crate::app::test_support::app_with_fixture();
+        app.agents.own_window = Some("@1".into());
+        for (id, window) in [("in-own", "@1"), ("in-tab", "@2")] {
+            app.live_sessions.insert(
+                id.into(),
+                LiveSession::new(
+                    id,
+                    LivePlace::Window {
+                        window_id: window.into(),
+                        window_name: window.into(),
+                    },
+                ),
+            );
+            app.agents
+                .tracker
+                .observe(id, AgentState::Working, 1, false);
+        }
+        app.agents.pending.insert("@1".into(), Instant::now());
+        app.agents.pending.insert("@3".into(), Instant::now());
+
+        let (desired, everywhere) = app.agents_desired();
+        let mut windows: Vec<&str> = desired.keys().map(String::as_str).collect();
+        windows.sort_unstable();
+        assert_eq!(windows, ["@2", "@3"]);
+        assert_eq!(everywhere.len(), 2, "both sessions feed the summary");
     }
 
     #[test]

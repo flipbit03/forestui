@@ -74,6 +74,14 @@ pub fn inject(format: &str, reference: &str) -> String {
     format!("{reference}{format}")
 }
 
+/// `format` without forestui's icon references: the user's own format, from
+/// one read back off a window forestui formatted.
+pub fn strip_injected(format: &str) -> String {
+    format
+        .replace(&format!("#{{{ICON}}}"), "")
+        .replace(&format!("#{{{GLYPH}}}"), "")
+}
+
 /// Whether a `#{…}` starting at the front of `rest` is the window name,
 /// possibly behind modifiers: `#{window_name}`, `#{=20:window_name}`,
 /// `#{T:window_name}`.
@@ -335,6 +343,21 @@ mod tests {
             "exit keeps the unseen flag for the next run"
         );
         assert_eq!(set_or_unset("@3", ICON, ""), unset_window("@3", ICON));
+    }
+
+    /// A format read back off a window forestui formatted is the user's own
+    /// again once stripped, so formatting from it adds one icon, not another.
+    #[test]
+    fn a_format_read_back_does_not_gain_a_second_icon() {
+        let user = " #I:#W ";
+        let injected = inject(user, "#{@forestui_icon}");
+        assert_eq!(injected, " #I:#{@forestui_icon}#W ");
+        assert_eq!(strip_injected(&injected), user);
+        assert_eq!(strip_injected(&inject(user, "#{@forestui_glyph}")), user);
+        assert_eq!(
+            inject(&strip_injected(&injected), "#{@forestui_icon}"),
+            injected
+        );
     }
 
     #[test]

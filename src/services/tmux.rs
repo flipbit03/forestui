@@ -400,7 +400,10 @@ fn parse_claude_windows(out: &str) -> Vec<ClaudeWindow> {
         windows.push(ClaudeWindow {
             window_id: id.to_string(),
             window_name: name.to_string(),
-            running: !SHELLS.contains(&command),
+            // forestui itself is not Claude either: a stamp left on the
+            // window it now runs in (Claude ran there first) must not make
+            // forestui's own tab an agent's.
+            running: !SHELLS.contains(&command) && command != "forestui",
             session_id: session_id.to_string(),
         });
     }
@@ -1279,9 +1282,14 @@ mod tests {
         let out = "@1\tnode\tsess-a\tclaude:wt\n\
                    @2\tzsh\tsess-b\tyolo:other\n\
                    @3\tvim\t\tedit:wt\n\
+                   @4\tforestui\tsess-c\tforestui\n\
                    garbage-line\n";
         let windows = parse_claude_windows(out);
-        assert_eq!(windows.len(), 2, "unstamped windows are not Claude's");
+        assert_eq!(windows.len(), 3, "unstamped windows are not Claude's");
+        assert!(
+            !windows[2].running,
+            "forestui in a stamped window is not Claude"
+        );
         assert_eq!(windows[0].session_id, "sess-a");
         assert!(windows[0].running);
         assert_eq!(windows[0].window_name, "claude:wt");
