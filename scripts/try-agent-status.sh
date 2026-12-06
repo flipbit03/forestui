@@ -30,6 +30,9 @@
 # do not show up on your phone.
 
 set -euo pipefail
+# A failing step must say so: a silent exit right after "Building" is what a
+# terminal without any Claude variables used to get.
+trap 'echo "try-agent-status: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 KEEP=0
 MODEL=""
@@ -169,7 +172,7 @@ sandbox_env=(
   # Shell config pointers would lead the sandbox's shells back into your own
   # dotfiles (ZDOTDIR), and Oh My Zsh with them.
   -u ZDOTDIR -u ZSH -u ZSH_CUSTOM
-  $(env | grep -o '^\(CLAUDE[A-Z_]*\|AI_AGENT\)=' | sed 's/=$//; s/^/-u /')
+  $(env | grep -o '^\(CLAUDE[A-Z_]*\|AI_AGENT\)=' | sed 's/=$//; s/^/-u /' || true)
   HOME="$SBHOME"
   CLAUDE_CONFIG_DIR="$CLAUDE_DIR"
   TMUX_TMPDIR="$SOCKDIR"
