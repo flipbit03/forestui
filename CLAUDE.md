@@ -742,6 +742,15 @@ sessions"); the rules that keep it away from the user's live forestui:
   script's own cleanup does not run) — **never a glob of
   `/tmp/fui-sandbox.*`**: the user may be testing in another one.
 
+**README screenshot:** `scripts/readme-screenshot.sh` regenerates
+`doc/screenshot_small.png`. It stages a fixed scene — generic repositories and
+worktrees, earlier sessions on the cards, and a stub `claude` per window that
+writes the heartbeat and transcript a real session would and then holds one
+agent state each (working, permission, question, finished and failed while
+out of sight) — on a private tmux server under `tu`, with a neutral tmux theme
+(no hostname, no clock) and DejaVu Sans Mono for the glyphs, then removes all
+of it. Run it after a visible UI change and commit the PNG with the change.
+
 **Visual/behavioural verification:** forestui is a TUI app — lint, typecheck and
 unit tests alone cannot catch visual bugs, wrong window names, broken
 interactions, or UI regressions. Use the `test-forestui` skill to drive forestui
