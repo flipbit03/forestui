@@ -80,6 +80,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         modals::draw(frame, app, area);
     }
+    // The hits are this frame's now: what the pointer is over may have moved
+    // under it without a motion report.
+    app.refresh_hover();
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {

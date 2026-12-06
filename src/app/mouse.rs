@@ -168,8 +168,42 @@ impl App {
             .map(|hit| hit.target)
     }
 
+    /// What the pointer at a cell may light up.
+    fn hover_target(&self, column: u16, row: u16) -> Option<HitTarget> {
+        let target = self.hit_at(column, row);
+        // Under a modal only its own controls may light up. The pane hits are
+        // still recorded, and over the theme picker the panes are even
+        // *visible* (they are the preview) — a glowing button that swallows
+        // its clicks would advertise a lie.
+        match target {
+            Some(HitTarget::ModalControl { .. }) | None => target,
+            Some(_) if !self.modals.is_empty() => None,
+            Some(_) => target,
+        }
+    }
+
+    fn set_hovered(&mut self, target: Option<HitTarget>) {
+        if target != self.hovered {
+            self.hovered = target;
+            self.redraw = true;
+        }
+    }
+
+    /// Re-resolve the hover against the frame just drawn. A keyboard action
+    /// can move what sits under a pointer that has not moved — Tab scrolling a
+    /// Settings page, a list growing — and the highlight has to follow the
+    /// cell, not the control that used to be there. Changing it asks for one
+    /// more frame; an unchanged hover costs nothing.
+    pub fn refresh_hover(&mut self) {
+        if let Some((column, row)) = self.pointer {
+            self.set_hovered(self.hover_target(column, row));
+        }
+    }
+
     pub fn handle_mouse(&mut self, mouse: ratatui::crossterm::event::MouseEvent) {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+
+        self.pointer = Some((mouse.column, mouse.row));
 
         // A modal owns the pointer, not just the click. The panes behind it are
         // still drawn — and so still hit-testable — so without this the wheel
@@ -205,20 +239,7 @@ impl App {
             // Hover. The pointer crossing cells inside one control changes
             // nothing on screen, so only a change of target costs a repaint.
             MouseEventKind::Moved => {
-                let target = self.hit_at(mouse.column, mouse.row);
-                // Under a modal only its own controls may light up. The pane
-                // hits are still recorded, and over the theme picker the panes
-                // are even *visible* (they are the preview) — a glowing button
-                // that swallows its clicks would advertise a lie.
-                let target = match target {
-                    Some(HitTarget::ModalControl { .. }) | None => target,
-                    Some(_) if modal_open => None,
-                    Some(_) => target,
-                };
-                if target != self.hovered {
-                    self.hovered = target;
-                    self.redraw = true;
-                }
+                self.set_hovered(self.hover_target(mouse.column, mouse.row));
                 return;
             }
             // Dragging the scrollbar. The pointer routinely leaves the track

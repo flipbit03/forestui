@@ -971,7 +971,19 @@ fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hit
     // On a terminal too short for the whole dialog the page gives up rows,
     // never Save and Cancel.
     let rows = tallest.min(column.remaining().saturating_sub(BUTTON_HEIGHT + 1));
-    if let Some(page_rect) = column.take(rows) {
+    // Told to the dialog, so a page with no room for any section takes its
+    // controls out of the focus ring until the terminal grows.
+    modal.page_rows.set(rows);
+    if rows > 0 && rows < SettingsModal::MIN_PAGE_ROWS {
+        column.text(
+            frame,
+            "Make the terminal taller to see this page.",
+            theme::muted(),
+        );
+        for _ in 1..rows {
+            column.gap();
+        }
+    } else if let Some(page_rect) = column.take(rows) {
         let sections = settings_sections(modal, modal.tab, width);
         let hidden = settings_page(frame, modal, sections, page_rect, hits);
         // Say so on the tab bar's rule, which is always there, when Tab
@@ -2150,6 +2162,26 @@ mod tests {
         assert!(wrapped.set_focus(SettingsModal::FOCUS_SAVE));
         let (_, hits) = render_with_hits(&wrapped, 80, 24);
         assert_eq!(place(&hits, SettingsModal::FOCUS_MANAGE), manage);
+    }
+
+    /// A terminal too short for any section says so, and the dialog learns
+    /// the page is out of reach — so Tab skips it — while Save and Cancel stay.
+    #[test]
+    fn settings_a_page_with_no_room_says_so() {
+        let modal = Modal::Settings(Box::new(SettingsModal::new(&Settings::default())));
+        let (screen, hits) = render_with_hits(&modal, 80, 16);
+        let Modal::Settings(m) = &modal else {
+            unreachable!()
+        };
+        assert!(!m.page_reachable(), "{screen}");
+        assert!(screen.contains("Make the terminal taller"), "{screen}");
+        assert!(
+            m.ring().iter().all(|i| hits.iter().any(|(_, h, _)| h == i)),
+            "{screen}"
+        );
+        // Tall enough again, and the page is back.
+        let (screen, _) = render_with_hits(&modal, 80, 30);
+        assert!(m.page_reachable(), "{screen}");
     }
 
     /// Help lines wrap at the box's width rather than being cut off.

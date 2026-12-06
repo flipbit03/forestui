@@ -970,6 +970,11 @@ pub struct SettingsModal {
     /// the window just enough to show the focused section, and leaves it
     /// alone otherwise.
     pub scroll: std::cell::Cell<usize>,
+    /// Rows the renderer last had for the page. Below
+    /// [`SettingsModal::MIN_PAGE_ROWS`] no section fits, so the page's
+    /// controls leave the focus ring rather than take keys while unseen.
+    /// Unknown until the first frame, and then reachable.
+    pub page_rows: std::cell::Cell<u16>,
     /// One of the `FOCUS_*` constants; see [`SettingsModal`]. Always one the
     /// current page's [`SettingsModal::ring`] holds.
     pub focus: usize,
@@ -1017,6 +1022,7 @@ impl SettingsModal {
             integration_status: crate::services::claude_plugin::status(),
             tab: SettingsTab::General,
             scroll: std::cell::Cell::new(0),
+            page_rows: std::cell::Cell::new(u16::MAX),
             // On the tab bar, where Left/Right already switch pages — the
             // first thing the dialog teaches is that it has more than one.
             focus: Self::FOCUS_TABS,
@@ -1026,10 +1032,23 @@ impl SettingsModal {
     /// The focus ring of the current page: the tab bar, the page's
     /// controls, then Save and Cancel.
     pub fn ring(&self) -> Vec<usize> {
+        let page: &[usize] = if self.page_reachable() {
+            self.tab.controls()
+        } else {
+            &[]
+        };
         std::iter::once(Self::FOCUS_TABS)
-            .chain(self.tab.controls().iter().copied())
+            .chain(page.iter().copied())
             .chain([Self::FOCUS_SAVE, Self::FOCUS_CANCEL])
             .collect()
+    }
+
+    /// The fewest rows that show any section: its header and its control.
+    pub const MIN_PAGE_ROWS: u16 = 1 + crate::ui::widgets::BUTTON_HEIGHT;
+
+    /// Whether the page has room to show the focused section — any section.
+    pub fn page_reachable(&self) -> bool {
+        self.page_rows.get() >= Self::MIN_PAGE_ROWS
     }
 
     /// Show `tab`, with the focus on the tab bar: whatever was focused before
@@ -1082,6 +1101,12 @@ impl SettingsModal {
     fn handle_key(&mut self, key: KeyEvent) -> ModalOutcome {
         if is_escape(key) {
             return self.close_without_saving();
+        }
+        // The terminal shrank under a focused control: it is not on screen,
+        // so it must not take the key — the branch-prefix input would edit
+        // text nobody can see. Back to the tab bar.
+        if !self.ring().contains(&self.focus) {
+            self.focus = Self::FOCUS_TABS;
         }
         // Ctrl+Left/Right turn the page from anywhere, the branch-prefix
         // input included — it has no use for them, and checking first means
@@ -1139,7 +1164,9 @@ impl SettingsModal {
         match (self.focus, key.code) {
             // Into the page, rather than saving from the tab bar.
             (Self::FOCUS_TABS, KeyCode::Enter) => {
-                self.focus = self.tab.controls()[0];
+                if self.page_reachable() {
+                    self.focus = self.tab.controls()[0];
+                }
                 ModalOutcome::None
             }
             // Enter toggles rather than saves: it is what a click sends, and a
@@ -2262,6 +2289,46 @@ mod tests {
         assert!(!reopened.title_hostname, "the dialog shows what was stored");
     }
 
+    /// With no room for any section, the page's controls leave the focus
+    /// ring, and a control focused before the terminal shrank gives the key
+    /// to the tab bar instead of taking it unseen.
+    #[test]
+    fn settings_an_unseen_page_takes_no_keys() {
+        let mut modal = SettingsModal::new(&Settings::default());
+        modal.focus = SettingsModal::FOCUS_PREFIX;
+        let before = modal.branch_prefix.value().to_string();
+        modal.page_rows.set(SettingsModal::MIN_PAGE_ROWS - 1);
+        assert_eq!(
+            modal.ring(),
+            vec![
+                SettingsModal::FOCUS_TABS,
+                SettingsModal::FOCUS_SAVE,
+                SettingsModal::FOCUS_CANCEL
+            ]
+        );
+        modal.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(
+            modal.branch_prefix.value(),
+            before,
+            "typed into an unseen input"
+        );
+        assert_eq!(modal.focus, SettingsModal::FOCUS_TABS);
+        // Enter on the tab bar has nowhere to go.
+        assert!(matches!(
+            modal.handle_key(key(KeyCode::Enter)),
+            ModalOutcome::None
+        ));
+        assert_eq!(modal.focus, SettingsModal::FOCUS_TABS);
+        modal.handle_key(key(KeyCode::Tab));
+        assert_eq!(modal.focus, SettingsModal::FOCUS_SAVE);
+        // A click on a page control is refused too.
+        assert!(!modal.focus_control(SettingsModal::FOCUS_EDITOR));
+
+        // Room again: the page is back in the ring.
+        modal.page_rows.set(SettingsModal::MIN_PAGE_ROWS);
+        assert!(modal.focus_control(SettingsModal::FOCUS_PREFIX));
+    }
+
     /// Only the Appearance page animates, so only it asks for repaints.
     #[test]
     fn settings_ticks_only_where_the_spinner_shows() {
@@ -2304,6 +2371,7 @@ mod tests {
         let mut modal = SettingsModal::new(&Settings::default());
         assert!(modal.remote_control, "on unless the user turns it off");
 
+        modal.select_tab(SettingsTab::Claude);
         modal.focus = SettingsModal::FOCUS_REMOTE_CONTROL;
         assert!(matches!(
             modal.handle_key(key(KeyCode::Char(' '))),
