@@ -150,7 +150,7 @@ pub const SPINNERS: &[Spinner] = &[
 ];
 
 /// How long each spinner frame stays up, as Settings offers it.
-pub const SPEEDS_MS: &[u64] = &[300, 500, 1000, 1500];
+pub const SPEEDS_MS: &[u64] = &[100, 200, 300, 500, 1000, 1500];
 
 pub const DEFAULT_SPINNER: &str = "half-circle";
 pub const DEFAULT_SPEED_MS: u64 = 500;
@@ -573,7 +573,10 @@ mod tests {
         assert_eq!(spinner("nope").slug, DEFAULT_SPINNER);
         assert_eq!(spinner("braille").slug, "braille");
         assert_eq!(speed(500), 500);
-        assert_eq!(speed(0), 300);
+        assert_eq!(speed(0), 100);
+        assert_eq!(speed(200), 200);
+        assert_eq!(speed(250), 200);
+        assert_eq!(speed(300), 300);
         assert_eq!(speed(99_999), 1500);
         assert_eq!(speed(1100), 1000);
     }

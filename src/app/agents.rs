@@ -32,6 +32,8 @@ use crate::services::tmux_status as ts;
 /// Background results and tmux events for the engine.
 #[derive(Debug)]
 pub enum AgentEvent {
+    /// The engine's own 50ms clock (see `event::start`).
+    Tick,
     /// Something tmux pushed over the control connection.
     Tmux(Notice),
     /// Who is looking at what, freshly read.
@@ -275,6 +277,7 @@ impl App {
     /// Fold one engine event.
     pub(super) fn agents_event(&mut self, event: AgentEvent) {
         match event {
+            AgentEvent::Tick => self.agents_tick(),
             AgentEvent::Tmux(notice) => self.agents_notice(notice),
             AgentEvent::View(view) => {
                 self.agents.view_in_flight = false;

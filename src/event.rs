@@ -219,13 +219,25 @@ pub fn start() -> (EventTx, UnboundedReceiver<AppEvent>) {
         }
     });
 
-    // Tick: drives spinners and notification expiry.
+    // Tick: drives spinners and notification expiry, every 100ms. The agent
+    // engine gets its own tick twice as often: its fastest spinner turns
+    // every 100ms, and a clock sampled no faster than the frames it shows
+    // skips or repeats one whenever the two drift. Everything else keeps its
+    // 100ms beat.
     let tick_tx = tx.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        let mut interval = tokio::time::interval(Duration::from_millis(50));
+        let mut beat = false;
         loop {
             interval.tick().await;
-            if tick_tx.send(AppEvent::Tick).is_err() {
+            if tick_tx
+                .send(AppEvent::Agents(crate::app::agents::AgentEvent::Tick))
+                .is_err()
+            {
+                break;
+            }
+            beat = !beat;
+            if beat && tick_tx.send(AppEvent::Tick).is_err() {
                 break;
             }
         }

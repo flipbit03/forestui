@@ -971,8 +971,6 @@ impl App {
             self.redraw = true;
         }
 
-        self.agents_tick();
-
         let before = self.notifications.len();
         self.expire_notifications();
         if self.notifications.len() != before {

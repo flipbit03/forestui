@@ -147,8 +147,8 @@ a turn that finishes on the window in front of you leaves no `✓`, but one that
 finishes while you are in another app does.
 
 Settings → *Agent status* picks the spinner (half circle, quarter circle,
-braille, dots, line, pulse, arrows or a static dot) and its speed (300, 500,
-1000 or 1500 ms). Every glyph is plain single-width Unicode; no Nerd Font is
+braille, dots, line, pulse, arrows or a static dot) and its speed (100, 200,
+300, 500, 1000 or 1500 ms; 500 by default). Every glyph is plain single-width Unicode; no Nerd Font is
 needed.
 
 forestui only changes tmux options on the windows it opened for Claude and on

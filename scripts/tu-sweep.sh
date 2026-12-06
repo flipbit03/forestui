@@ -255,6 +255,9 @@ text = re.sub(
 # rule below, whose pattern would otherwise swallow the timestamp as a pid.
 # (This whole program lives in a single-quoted shell string: no apostrophes.)
 text = re.sub(r"dev-\d{4}", "dev-<hhmm>", text)
+# The Settings dialog animates the chosen agent spinner in place, so which
+# frame a capture lands on is chance. Pin it to the first one.
+text = re.sub(r"[◐◓◑◒] Half circle", "◐ Half circle", text)
 # Grouped sessions are named "forestui-<forest>-<pid>". Before the sha rule:
 # a 7-digit pid is also seven hex characters, and whichever rule ran first
 # used to decide whether the frame said <pid> or <sha> — a coin flip per run
