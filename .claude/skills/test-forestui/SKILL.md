@@ -1,6 +1,6 @@
 ---
 name: test-forestui
-description: Use tu to visually drive and test forestui in headless terminals. Invoke PROACTIVELY when fixing behavioral/visual bugs or developing new features — don't wait to be asked. Lint and typecheck can't catch UI regressions, wrong window names, or broken interactions. ALSO load this before running ANY tmux command for ANY reason — including work that is not testing at all: exploring how a tmux option, hook or format behaves, reproducing something from the tmux docs, checking what a command does, or a one-off spike. The isolation recipe lives here, and a bare tmux command reaches the user's own live forestui session.
+description: Use tu to visually drive and test forestui in headless terminals — with stubbed tools, or with REAL Claude sessions through scripts/sandbox.sh. Invoke PROACTIVELY when fixing behavioral/visual bugs or developing new features — don't wait to be asked. Lint and typecheck can't catch UI regressions, wrong window names, or broken interactions. ALSO load this before running ANY tmux command for ANY reason — including work that is not testing at all: exploring how a tmux option, hook or format behaves, reproducing something from the tmux docs, checking what a command does, or a one-off spike. The isolation recipe lives here, and a bare tmux command reaches the user's own live forestui session.
 allowed-tools: Bash, Read
 argument-hint: "[what to test or verify]"
 ---
@@ -177,6 +177,79 @@ rm -rf $FUI_TEST_DIR
 - If something looks wrong, screenshot FIRST before retrying
 - The active tmux window isn't visually distinct in plain text screenshots,
   but the first line of content tells you what's displayed
+
+## Real Claude sessions: drive `scripts/sandbox.sh` under tu
+
+The recipe above stubs `claude`. When the change depends on what a *real*
+Claude does — hook timing, permission/question dialogs, the spinner line,
+transcripts, `/rename`, anything in the agent status — drive the repo's
+hands-on sandbox instead. It is the same script the user runs by hand, and it
+isolates everything: its own tmux server, `HOME` and Claude config (only the
+user's login is copied in), a throwaway forest, the user's `~/.tmux.conf`.
+The user's live tmux, their running forestui and their `~/.claude` are never
+reachable from it.
+
+**Launch** — strip every `CLAUDE_*` variable first: this session's own
+(`CLAUDE_CODE_SESSION_ID`, the messaging socket, …) would leak into the
+sandbox's Claude, which then adopts *this* conversation's title and can talk
+to this session.
+
+```bash
+cd <worktree>
+tu run --name sbx --size 160x45 --cwd "$PWD" -- env -u TMUX -u TMUX_PANE bash -c \
+  'for v in $(env | grep -o "^\(CLAUDE[A-Z_]*\|AI_AGENT\)="); do unset ${v%=}; done;
+   exec bash scripts/sandbox.sh'          # or: scripts/sandbox.sh --repo <path>
+tu wait --name sbx --text "MAIN REPOSITORY|failed at line" --timeout 240000
+# Remember THIS run's sandbox — every later step and the cleanup use it.
+SBX=$(tu scrollback --name sbx | grep -o "/tmp/fui-sandbox\.[A-Za-z0-9]*" | head -1)
+```
+
+**Inside it:**
+
+- The **prefix is the user's** (their `~/.tmux.conf` is copied in) — read it
+  as the bootstrap step says; for Cadu it is `Ctrl+A`, not the fixtures'
+  `Ctrl+B`. Their `base-index` applies too.
+- The **first prompt** in the sandbox's fresh Claude config is often eaten by
+  first-run notices (and can even restart the session under a new id): send a
+  warm-up prompt and wait before the one you are testing.
+- The user's Claude config may carry **vim mode**: the first `Escape` only
+  leaves insert mode; interrupting a turn takes a second one, and typing
+  after an interrupt needs `i` first.
+- Claude starts in the user's default **permission mode** (often auto, which
+  shows no permission dialogs); `Shift+Tab` cycles to manual. Bash inside the
+  project often runs without asking — use a path outside it (`mkdir -p
+  /tmp/x`) to force a dialog.
+- Keep turns cheap: ask for short replies; long essays only when you need a
+  turn that streams for a while.
+- **State on disk** (read-only, never edit): heartbeats in
+  `$SBX/home/.config/forestui/live/*.json`, settings in
+  `$SBX/home/.config/forestui/settings.json`, transcripts under
+  `$SBX/home/.claude/projects/`.
+- **More terminals** on the same sandbox (grouped sessions, `tmux attach -d`,
+  recording raw output) — point another tu session at its tmux dir:
+  ```bash
+  tu run --name sbx2 --size 160x45 --env TMUX_TMPDIR=$SBX/tmux --env HOME=$SBX/home \
+    --env CLAUDE_CONFIG_DIR=$SBX/home/.claude -- env -u TMUX -u TMUX_PANE bash --norc --noprofile
+  tu type --name sbx2 "<path-to-built>/forestui --no-self-update $SBX/forest"   # joins as a grouped session
+  # or: tu type --name sbx2 "tmux attach -d -t <session>"   (a tmux command typed *inside* tu, on the sandbox server)
+  # or: tu type --name sbx2 "script -qfc 'tmux attach -t <session>' $SBX/raw.bin"  (raw bytes the outer terminal gets: titles, OSC 9;4)
+  ```
+  Detaching the first terminal ends `sandbox.sh` there; with another terminal
+  still attached it keeps the sandbox alive and prints the cleanup command.
+- **Screenshots** for humans: tu's bundled font lacks `◐◓◑◒` and braille —
+  pass `--font /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf` (circles;
+  braille still missing) or trust the text frame.
+
+**Cleanup — this run's sandbox only.** `tu kill` sends SIGKILL, so the
+script's own cleanup never runs. Remove the sandbox by the path you recorded:
+
+```bash
+tu kill --name sbx; tu kill --name sbx2 2>/dev/null
+bash scripts/sandbox.sh --cleanup "$SBX"
+```
+
+**Never** loop over `/tmp/fui-sandbox.*`: the user may be testing by hand in
+one right now — a glob cleanup once killed theirs mid-review.
 
 ## Multi-terminal testing
 

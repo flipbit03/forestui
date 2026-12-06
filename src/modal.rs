@@ -169,6 +169,11 @@ pub enum ModalResult {
     /// carries it into the settings it will save. `&'static` because every
     /// slug lives in `theme::THEMES` — a non-theme value is unrepresentable.
     ThemeChosen(&'static str),
+    /// The spinner-style picker committed a slug from `agent_status::SPINNERS`.
+    SpinnerChosen(&'static str),
+    /// The spinner-speed picker committed a frame duration from
+    /// `agent_status::SPEEDS_MS`.
+    SpinnerSpeedChosen(u64),
     Confirmed(ConfirmAction),
     /// The rename-session dialog committed a name. `live_window_id` decides
     /// the mechanism: a live session is renamed through its tmux window (the
@@ -191,6 +196,7 @@ pub enum Modal {
     CustomButtons(CustomButtonsModal),
     EditButton(Box<EditButtonModal>),
     ThemePicker(ThemePickerModal),
+    AgentPicker(AgentPickerModal),
     ClaudeIntegration(ClaudeIntegrationModal),
     Confirm(ConfirmModal),
     RenameSession(RenameSessionModal),
@@ -214,6 +220,7 @@ impl Modal {
             Modal::CustomButtons(m) => m.handle_key(key),
             Modal::EditButton(m) => m.handle_key(key),
             Modal::ThemePicker(m) => m.handle_key(key),
+            Modal::AgentPicker(m) => m.handle_key(key),
             Modal::ClaudeIntegration(m) => m.handle_key(key),
             Modal::Confirm(m) => m.handle_key(key),
             Modal::RenameSession(m) => m.handle_key(key),
@@ -228,6 +235,12 @@ impl Modal {
             }
             (Modal::Settings(parent), ModalResult::ThemeChosen(slug)) => {
                 parent.theme_slug = slug;
+            }
+            (Modal::Settings(parent), ModalResult::SpinnerChosen(slug)) => {
+                parent.agent_spinner = slug;
+            }
+            (Modal::Settings(parent), ModalResult::SpinnerSpeedChosen(ms)) => {
+                parent.agent_spinner_ms = *ms;
             }
             (Modal::CustomButtons(parent), ModalResult::CustomButtonSaved(button)) => {
                 parent.apply_edit((**button).clone());
@@ -248,6 +261,7 @@ impl Modal {
             Modal::Settings(m) => m.focus = index.min(SettingsModal::FIELDS - 1),
             Modal::EditButton(m) => m.focus = index.min(EditButtonModal::FIELDS - 1),
             Modal::ThemePicker(m) => m.select(index),
+            Modal::AgentPicker(m) => m.select(index),
             Modal::ClaudeIntegration(m) => m.set_focus(index),
             Modal::CustomButtons(m) => {
                 if !m.buttons.is_empty() {
@@ -280,6 +294,7 @@ impl Modal {
                 m.selected = row.min(m.buttons.len() - 1);
             }
             Modal::ThemePicker(m) => m.select(row),
+            Modal::AgentPicker(m) => m.select(row),
             _ => {}
         }
     }
@@ -293,7 +308,10 @@ impl Modal {
             m.spinner_index = (m.spinner_index + 1) % SPINNER.len();
             return true;
         }
-        false
+        // The Settings dialog previews the chosen spinner and the pickers
+        // animate every candidate; their frames come from the clock, so a
+        // repaint is all they need. Only while one of them is open.
+        matches!(self, Modal::AgentPicker(_) | Modal::Settings(_))
     }
 }
 
@@ -855,6 +873,12 @@ pub struct SettingsModal {
     pub custom_buttons: Vec<CustomClaudeButton>,
     /// Start Claude sessions with `--remote-control`.
     pub remote_control: bool,
+    /// Spinner style slug, from `agent_status::SPINNERS`.
+    pub agent_spinner: &'static str,
+    /// Spinner frame duration, from `agent_status::SPEEDS_MS`.
+    pub agent_spinner_ms: u64,
+    /// OSC 9;4 progress in the outer terminal's tab: `None` is auto.
+    pub agent_terminal_progress: Option<bool>,
     /// Snapshot, not a live read. The renderer runs on every frame, and asking
     /// on each one meant three file reads and three digests per repaint — I/O
     /// in a draw path, which stutters visibly on a slow or networked home.
@@ -870,11 +894,14 @@ impl SettingsModal {
     pub const FOCUS_EDITOR: usize = 0;
     pub const FOCUS_PREFIX: usize = 1;
     pub const FOCUS_THEME: usize = 2;
-    pub const FOCUS_MANAGE: usize = 3;
-    pub const FOCUS_INTEGRATION: usize = 4;
-    pub const FOCUS_REMOTE_CONTROL: usize = 5;
-    pub const FOCUS_SAVE: usize = 6;
-    pub const FOCUS_CANCEL: usize = 7;
+    pub const FOCUS_SPINNER: usize = 3;
+    pub const FOCUS_SPEED: usize = 4;
+    pub const FOCUS_PROGRESS: usize = 5;
+    pub const FOCUS_MANAGE: usize = 6;
+    pub const FOCUS_INTEGRATION: usize = 7;
+    pub const FOCUS_REMOTE_CONTROL: usize = 8;
+    pub const FOCUS_SAVE: usize = 9;
+    pub const FOCUS_CANCEL: usize = 10;
     pub const FIELDS: usize = Self::FOCUS_CANCEL + 1;
 
     pub fn new(settings: &Settings) -> Self {
@@ -893,6 +920,9 @@ impl SettingsModal {
             branch_prefix: TextInput::new(settings.branch_prefix.clone()).with_placeholder("feat/"),
             custom_buttons: settings.custom_buttons.clone(),
             remote_control: settings.remote_control,
+            agent_spinner: crate::agent_status::spinner(&settings.agent_spinner).slug,
+            agent_spinner_ms: crate::agent_status::speed(settings.agent_spinner_ms),
+            agent_terminal_progress: settings.agent_terminal_progress,
             integration_status: crate::services::claude_plugin::status(),
             focus: Self::FOCUS_EDITOR,
         }
@@ -913,6 +943,9 @@ impl SettingsModal {
             theme_name: self.theme_slug.to_string(),
             custom_buttons: self.custom_buttons.clone(),
             remote_control: self.remote_control,
+            agent_spinner: self.agent_spinner.to_string(),
+            agent_spinner_ms: self.agent_spinner_ms,
+            agent_terminal_progress: self.agent_terminal_progress,
         }
     }
 
@@ -940,6 +973,23 @@ impl SettingsModal {
                 self.editor_index = (self.editor_index + 1) % EDITORS.len();
                 return ModalOutcome::None;
             }
+            // Auto → On → Off, and back the other way.
+            (Self::FOCUS_PROGRESS, KeyCode::Right) => {
+                self.agent_terminal_progress = match self.agent_terminal_progress {
+                    None => Some(true),
+                    Some(true) => Some(false),
+                    Some(false) => None,
+                };
+                return ModalOutcome::None;
+            }
+            (Self::FOCUS_PROGRESS, KeyCode::Left) => {
+                self.agent_terminal_progress = match self.agent_terminal_progress {
+                    None => Some(false),
+                    Some(false) => Some(true),
+                    Some(true) => None,
+                };
+                return ModalOutcome::None;
+            }
             _ => {}
         }
 
@@ -953,6 +1003,18 @@ impl SettingsModal {
             (Self::FOCUS_REMOTE_CONTROL, KeyCode::Enter | KeyCode::Char(' ')) => {
                 self.remote_control = !self.remote_control;
                 ModalOutcome::None
+            }
+            (Self::FOCUS_SPINNER, KeyCode::Enter) => {
+                ModalOutcome::Push(Box::new(Modal::AgentPicker(AgentPickerModal::styles(
+                    self.agent_spinner,
+                    self.agent_spinner_ms,
+                ))))
+            }
+            (Self::FOCUS_SPEED, KeyCode::Enter) => {
+                ModalOutcome::Push(Box::new(Modal::AgentPicker(AgentPickerModal::speeds(
+                    self.agent_spinner,
+                    self.agent_spinner_ms,
+                ))))
             }
             (Self::FOCUS_THEME, KeyCode::Enter) => {
                 ModalOutcome::Push(Box::new(Modal::ThemePicker(ThemePickerModal::new())))
@@ -969,6 +1031,95 @@ impl SettingsModal {
             }
             _ => ModalOutcome::None,
         }
+    }
+}
+
+// ------------------------------------------------------------- Agent pickers
+
+/// What an [`AgentPickerModal`] chooses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentPickerKind {
+    /// Every spinner style, each animating at the current speed.
+    Style,
+    /// Every speed, each animating the current style.
+    Speed,
+}
+
+/// A list of spinner styles or speeds where every row animates, so the
+/// choice is made by watching rather than imagining. Enter commits to the
+/// Settings dialog underneath, which still has to be saved.
+#[derive(Debug)]
+pub struct AgentPickerModal {
+    pub kind: AgentPickerKind,
+    /// Highlighted row.
+    pub index: usize,
+    /// The style and speed the dialog opened with: the row animations use
+    /// whichever of the two this picker is not choosing.
+    pub spinner: &'static str,
+    pub speed_ms: u64,
+}
+
+impl AgentPickerModal {
+    pub fn styles(spinner: &'static str, speed_ms: u64) -> Self {
+        let index = crate::agent_status::SPINNERS
+            .iter()
+            .position(|s| s.slug == spinner)
+            .unwrap_or(0);
+        Self {
+            kind: AgentPickerKind::Style,
+            index,
+            spinner,
+            speed_ms,
+        }
+    }
+
+    pub fn speeds(spinner: &'static str, speed_ms: u64) -> Self {
+        let index = crate::agent_status::SPEEDS_MS
+            .iter()
+            .position(|ms| *ms == speed_ms)
+            .unwrap_or(0);
+        Self {
+            kind: AgentPickerKind::Speed,
+            index,
+            spinner,
+            speed_ms,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self.kind {
+            AgentPickerKind::Style => crate::agent_status::SPINNERS.len(),
+            AgentPickerKind::Speed => crate::agent_status::SPEEDS_MS.len(),
+        }
+    }
+
+    pub fn select(&mut self, index: usize) {
+        self.index = index.min(self.len() - 1);
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> ModalOutcome {
+        if is_escape(key) {
+            return ModalOutcome::Close;
+        }
+        let len = self.len();
+        match key.code {
+            KeyCode::Up | KeyCode::BackTab => self.index = wrap_dec(self.index, len),
+            KeyCode::Down | KeyCode::Tab => self.index = (self.index + 1) % len,
+            KeyCode::Home => self.index = 0,
+            KeyCode::End => self.index = len - 1,
+            KeyCode::Enter => {
+                return ModalOutcome::Submit(match self.kind {
+                    AgentPickerKind::Style => {
+                        ModalResult::SpinnerChosen(crate::agent_status::SPINNERS[self.index].slug)
+                    }
+                    AgentPickerKind::Speed => {
+                        ModalResult::SpinnerSpeedChosen(crate::agent_status::SPEEDS_MS[self.index])
+                    }
+                });
+            }
+            _ => {}
+        }
+        ModalOutcome::None
     }
 }
 
@@ -1330,7 +1481,7 @@ impl ClaudeIntegrationModal {
             Status::NotInstalled => IntegrationAction::Install,
             Status::Installed => IntegrationAction::Reinstall,
             Status::Outdated { .. } => IntegrationAction::Upgrade,
-            Status::Drifted(_) => IntegrationAction::Overwrite,
+            Status::Drifted(_) | Status::Newer { .. } => IntegrationAction::Overwrite,
         }];
         if !matches!(self.status, Status::NotInstalled) {
             actions.push(IntegrationAction::Uninstall);

@@ -7,6 +7,7 @@
 //! contains.
 
 mod actions;
+pub mod agents;
 pub mod detail;
 mod keys;
 mod mouse;
@@ -163,6 +164,12 @@ pub struct App {
     pub live_sessions: std::collections::HashMap<String, crate::services::live::LiveSession>,
     /// One live scan at a time — it shells out to tmux once per sweep.
     live_scan_in_flight: bool,
+    /// What to call forestui's own tmux window, applied once the tmux
+    /// connection is up.
+    pub own_window_name: Option<String>,
+    /// The agent status engine: what every Claude session is doing, and what
+    /// tmux and the panes show for it (see `app/agents.rs`).
+    pub agents: agents::Agents,
     /// Per-repository worktree mutation counter; see
     /// [`AppEvent::WorktreesScanned`]. Missing means 0 — repositories only
     /// enter the map once something about their worktrees changes.
@@ -297,6 +304,8 @@ impl App {
             self_update: true,
             input_modes: crate::terminal::InputModes::default(),
             focus_events_owned: false,
+            agents: agents::Agents::default(),
+            own_window_name: None,
             drawn_items: Vec::new(),
             name_input: TextInput::new(""),
             branch_input: TextInput::new(""),
@@ -341,15 +350,24 @@ impl App {
     /// the same gap every tmux command has and not one a signal handler can
     /// close (spawning a process from one is not async-signal-safe).
     pub fn release_tmux_options(&mut self) {
+        // Every call from here on waits briefly: exit must not hang on a
+        // tmux that stopped answering.
+        crate::services::tmux_control::shutting_down();
         if std::mem::take(&mut self.focus_events_owned) {
             tmux::disable_focus_events();
         }
+        self.agents_release();
     }
 
     // ------------------------------------------------------------------ startup
 
     /// Work kicked off once the terminal is up.
     pub fn on_start(&mut self) {
+        // First: every tmux call below travels over this connection.
+        self.agents_start();
+        if let Some(name) = self.own_window_name.take() {
+            tmux::rename_window(&name);
+        }
         if self.input_modes.focus {
             match tmux::ensure_focus_events() {
                 tmux::FocusEvents::Ours => self.focus_events_owned = true,
@@ -718,6 +736,11 @@ impl App {
         if self.sidebar_index >= self.rows.len() {
             self.sidebar_index = self.rows.len().saturating_sub(1);
         }
+        // A repository or worktree that came or went changes which row each
+        // live session belongs to.
+        if !self.live_sessions.is_empty() {
+            self.agents_index_owners();
+        }
     }
 
     /// Move the sidebar cursor onto whatever is currently selected.
@@ -1031,6 +1054,7 @@ impl App {
                     | AppEvent::WorktreesScanned { .. }
                     | AppEvent::Sessions { .. }
                     | AppEvent::LiveSessions { .. }
+                    | AppEvent::Agents(_)
             )
         {
             self.redraw = true;
@@ -1038,6 +1062,7 @@ impl App {
         match event {
             AppEvent::Term(term_event) => self.handle_term_event(term_event),
             AppEvent::Tick => self.on_tick(),
+            AppEvent::Agents(event) => self.agents_event(event),
             AppEvent::GhStatus(status, username) => {
                 self.gh_status = status.display(username.as_deref());
             }
@@ -1105,6 +1130,7 @@ impl App {
                     self.live_sessions = fresh;
                     self.redraw = true;
                 }
+                self.agents_fold_live();
             }
             AppEvent::SessionDeleted {
                 path,
@@ -2303,20 +2329,20 @@ mod tests {
     }
 
     fn a_live_window(session_id: &str) -> crate::services::live::LiveSession {
-        crate::services::live::LiveSession {
-            session_id: session_id.into(),
-            place: crate::services::live::LivePlace::Window {
+        crate::services::live::LiveSession::new(
+            session_id,
+            crate::services::live::LivePlace::Window {
                 window_id: "@7".into(),
                 window_name: "claude:demo:wt".into(),
             },
-        }
+        )
     }
 
     fn a_live_elsewhere(session_id: &str, pid: u32) -> crate::services::live::LiveSession {
-        crate::services::live::LiveSession {
-            session_id: session_id.into(),
-            place: crate::services::live::LivePlace::Elsewhere { pid },
-        }
+        crate::services::live::LiveSession::new(
+            session_id,
+            crate::services::live::LivePlace::Elsewhere { pid },
+        )
     }
 
     /// Resuming a session that is *running* must guard: an offer to switch

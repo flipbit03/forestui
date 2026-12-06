@@ -8,3 +8,5 @@ pub mod github;
 pub mod live;
 pub mod settings;
 pub mod tmux;
+pub mod tmux_control;
+pub mod tmux_status;

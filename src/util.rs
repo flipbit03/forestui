@@ -414,6 +414,16 @@ pub fn highlight_range(query: &str, branch: &str) -> Option<(usize, usize)> {
     Some((idx, idx + query.len()))
 }
 
+/// Milliseconds since the Unix epoch — the clock every spinner frame is
+/// derived from, so all of them agree without coordinating. A clock before
+/// 1970 reads as zero rather than failing.
+pub fn epoch_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

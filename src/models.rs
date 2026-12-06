@@ -313,6 +313,28 @@ pub struct Settings {
     /// off.
     #[serde(default = "default_true")]
     pub remote_control: bool,
+    /// Slug of the spinner style for working agents
+    /// (`agent_status::SPINNERS`). Unknown slugs fall back to the default.
+    #[serde(default = "default_agent_spinner")]
+    pub agent_spinner: String,
+    /// How long each spinner frame stays up, in milliseconds. Snapped to the
+    /// nearest speed Settings offers.
+    #[serde(default = "default_agent_spinner_ms")]
+    pub agent_spinner_ms: u64,
+    /// Show agent activity as a progress ring/bar in the outer terminal's tab
+    /// (OSC 9;4). `None` is "auto": on for terminals known to draw it
+    /// (Windows Terminal, Ghostty, ConEmu), off elsewhere — a terminal that
+    /// does not know 9;4 may show it as a notification.
+    #[serde(default)]
+    pub agent_terminal_progress: Option<bool>,
+}
+
+fn default_agent_spinner() -> String {
+    crate::agent_status::DEFAULT_SPINNER.into()
+}
+
+fn default_agent_spinner_ms() -> u64 {
+    crate::agent_status::DEFAULT_SPEED_MS
 }
 
 impl Default for Settings {
@@ -323,6 +345,9 @@ impl Default for Settings {
             theme_name: default_theme_name(),
             custom_buttons: Vec::new(),
             remote_control: true,
+            agent_spinner: default_agent_spinner(),
+            agent_spinner_ms: default_agent_spinner_ms(),
+            agent_terminal_progress: None,
         }
     }
 }

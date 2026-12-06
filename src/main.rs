@@ -1,5 +1,6 @@
 //! forestui — a terminal UI for managing Git worktrees.
 
+mod agent_status;
 mod app;
 mod cli;
 mod event;
@@ -30,8 +31,9 @@ fn main() -> anyhow::Result<()> {
     cli::ensure_tmux(&args)?;
 
     // Running from source always behaves as dev mode, as the Textual build did.
+    // The rename itself waits for the app's tmux connection (`App::on_start`).
     let dev_mode = args.dev_mode || cli::VERSION == "0.0.0";
-    services::tmux::rename_window(&cli::window_name(dev_mode));
+    let own_window_name = cli::window_name(dev_mode);
 
     services::settings::set_forest_path(args.forest_path.as_deref());
 
@@ -39,7 +41,11 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
 
-    let result = runtime.block_on(run(!args.no_self_update, args.input_modes()));
+    let result = runtime.block_on(run(
+        !args.no_self_update,
+        args.input_modes(),
+        own_window_name,
+    ));
 
     if let Err(error) = &result {
         report_crash(error);
@@ -119,11 +125,16 @@ fn run_claude_plugin_action(action: cli::ClaudePluginAction) -> anyhow::Result<(
     result.map_err(|e| anyhow::anyhow!(e))
 }
 
-async fn run(self_update: bool, modes: terminal::InputModes) -> anyhow::Result<()> {
+async fn run(
+    self_update: bool,
+    modes: terminal::InputModes,
+    own_window_name: String,
+) -> anyhow::Result<()> {
     let (tx, mut rx) = event::start();
     let mut app = App::new(tx, cli::VERSION.to_string());
     app.self_update = self_update;
     app.input_modes = modes;
+    app.own_window_name = Some(own_window_name);
 
     // Armed before `ratatui::init()` enables raw mode, so the settings the
     // handler restores are the ones the user's shell had.
@@ -141,6 +152,15 @@ async fn run(self_update: bool, modes: terminal::InputModes) -> anyhow::Result<(
             app.redraw = false;
             if let Err(error) = ui_terminal.draw(|frame| ui::draw(frame, &mut app)) {
                 break Err(anyhow::Error::from(error));
+            }
+            // Escape sequences for the outer terminal (the OSC 9;4 progress
+            // ring) go out between frames, never inside one.
+            let out = app.agents.take_terminal_output();
+            if !out.is_empty() {
+                use std::io::Write;
+                let mut stdout = std::io::stdout();
+                let _ = stdout.write_all(out.as_bytes());
+                let _ = stdout.flush();
             }
         }
         let Some(event) = rx.recv().await else {

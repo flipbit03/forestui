@@ -164,13 +164,17 @@ impl App {
                 // `branch_prefix`, so a changed prefix has to rebuild the rows
                 // or they keep showing the old elision until something else does.
                 self.rebuild_rows();
+                // The spinner style may have changed.
+                self.agents_sync();
             }
             // The picker already applied the theme live and `receive_child`
             // carried the slug into the Settings dialog; persisting waits for
             // Save.
             ModalResult::CustomButtonsSaved(_)
             | ModalResult::CustomButtonSaved(_)
-            | ModalResult::ThemeChosen(_) => {}
+            | ModalResult::ThemeChosen(_)
+            | ModalResult::SpinnerChosen(_)
+            | ModalResult::SpinnerSpeedChosen(_) => {}
             ModalResult::Confirmed(action) => self.apply_confirmed(action),
             ModalResult::SessionRenamed {
                 path,
@@ -835,7 +839,11 @@ impl App {
         );
 
         match window {
-            Some(window_name) => {
+            Some((window_id, window_name)) => {
+                // Dress the window as a Claude window now, before the live
+                // scan can see Claude running in it: its tab format is in
+                // place from the first frame.
+                self.agents_adopt_window(&window_id);
                 let verb = if resume_session_id.is_some() {
                     "Resuming"
                 } else {

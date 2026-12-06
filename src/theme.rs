@@ -509,3 +509,26 @@ mod tests {
         }
     }
 }
+
+/// Agent icon colours in the tmux status bar and pane title lines. These are
+/// tmux colour names, not palette entries: the bar is drawn on the user's
+/// tmux background, not on forestui's theme, so the colours are chosen to
+/// read on the dark bars tmux themes overwhelmingly use and are the same
+/// whichever forestui theme is active.
+pub const TMUX_WORKING: &str = "colour220";
+pub const TMUX_ATTENTION: &str = "colour203";
+pub const TMUX_DONE: &str = "colour114";
+
+/// The colour an agent indicator is drawn in inside forestui's own panes —
+/// the theme's warning for work in progress, destructive for anything
+/// waiting on the user or failed, success for a finished turn.
+pub fn agent(indicator: crate::agent_status::Indicator) -> Style {
+    use crate::agent_status::Indicator;
+    let t = active();
+    let colour = match indicator {
+        Indicator::Working => t.warning,
+        Indicator::Permission | Indicator::Question | Indicator::Error => t.destructive,
+        Indicator::Done => t.success,
+    };
+    Style::default().fg(colour)
+}

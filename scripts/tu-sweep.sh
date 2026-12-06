@@ -55,6 +55,19 @@ ROOT="$(mktemp -d /tmp/fui-sweep.XXXXXX)"
 
 cleanup() {
   tu kill --name "$SESS" >/dev/null 2>&1
+  tu kill --name "$SESS-b" >/dev/null 2>&1
+  tu kill --name "$SESS-c" >/dev/null 2>&1
+  # Killing the tu clients leaves the fixture's tmux server running — and the
+  # forestui inside it, ticking away — with its socket about to be deleted.
+  # Stop it first, through tu and on this fixture's own TMUX_TMPDIR, so
+  # nothing outlives the sweep.
+  # The socket is named outright and TMUX/TMUX_PANE are stripped: tmux reads
+  # $TMUX before TMUX_TMPDIR, so a tu daemon started from inside tmux would
+  # otherwise aim kill-server at the developer's own live server.
+  tu run --name "$SESS-kill" -- env -u TMUX -u TMUX_PANE \
+    tmux -S "$TMUXDIR/tmux-$(id -u)/default" kill-server >/dev/null 2>&1
+  sleep 1
+  tu kill --name "$SESS-kill" >/dev/null 2>&1
   rm -rf "$TMUXDIR" "$ROOT"
 }
 trap cleanup EXIT
@@ -255,6 +268,9 @@ text = re.sub(
 # rule below, whose pattern would otherwise swallow the timestamp as a pid.
 # (This whole program lives in a single-quoted shell string: no apostrophes.)
 text = re.sub(r"dev-\d{4}", "dev-<hhmm>", text)
+# The Settings dialog animates the chosen agent spinner in place, so which
+# frame a capture lands on is chance. Pin it to the first one.
+text = re.sub(r"[◐◓◑◒] Half circle", "◐ Half circle", text)
 # Grouped sessions are named "forestui-<forest>-<pid>". Before the sha rule:
 # a 7-digit pid is also seven hex characters, and whichever rule ran first
 # used to decide whether the frame said <pid> or <sha> — a coin flip per run
