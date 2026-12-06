@@ -424,6 +424,33 @@ pub fn epoch_ms() -> u128 {
         .unwrap_or(0)
 }
 
+/// This machine's name up to its first dot — what tmux's `#{host_short}`
+/// shows, for text that describes the title before tmux draws it. `None`
+/// when the system will not say.
+pub fn short_hostname() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: the buffer is valid for its whole length, and gethostname
+        // writes at most that many bytes.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        short_host(&String::from_utf8_lossy(&buf[..end]))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn short_host(name: &str) -> Option<String> {
+    let short = name.split('.').next().unwrap_or_default().trim();
+    (!short.is_empty()).then(|| short.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,5 +615,16 @@ mod tests {
     fn truncate_appends_ellipsis() {
         assert_eq!(truncate("abcdef", 3), "abc...");
         assert_eq!(truncate("ab", 3), "ab");
+    }
+
+    #[test]
+    fn short_host_stops_at_the_first_dot() {
+        assert_eq!(short_host("box.example.com").as_deref(), Some("box"));
+        assert_eq!(
+            short_host("WORKSTATION-1").as_deref(),
+            Some("WORKSTATION-1")
+        );
+        assert_eq!(short_host(""), None);
+        assert_eq!(short_host(".local"), None);
     }
 }

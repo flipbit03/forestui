@@ -140,9 +140,18 @@ pub fn glyph_value(indicator: Option<Indicator>, glyph: &str) -> String {
 
 /// The outer terminal title: the prefix, then the forest's session name — a
 /// grouped session's group is the base name the user knows, not the
-/// pid-suffixed name of their terminal's session.
-pub const OUTER_TITLE_FORMAT: &str =
-    "#{@forestui_outer}#{?session_grouped,#{session_group},#{session_name}}";
+/// pid-suffixed name of their terminal's session — and, when `hostname` is
+/// set, the machine's short name. tmux expands `#{host_short}` itself, so it
+/// names the machine running tmux, which over SSH is the remote one; forestui
+/// only ever animates the prefix.
+pub fn outer_title_format(hostname: bool) -> String {
+    let base = "#{@forestui_outer}#{?session_grouped,#{session_group},#{session_name}}";
+    if hostname {
+        format!("{base} (#{{host_short}})")
+    } else {
+        base.to_string()
+    }
+}
 
 /// The argument lists that make `window` carry forestui's formats, built from
 /// the user's own global formats.
@@ -221,11 +230,11 @@ pub fn unseen_from_value(value: &str) -> Option<(Indicator, &str)> {
 }
 
 /// The ConEmu progress state (OSC 9;4) for the outer terminal tab, from the
-/// most urgent indicator: indeterminate while anything works, the paused /
-/// warning look while something waits on the user, error on an error, and
-/// cleared otherwise. `(state, progress)`.
-pub fn progress(most_urgent: Option<Indicator>) -> (u8, u8) {
-    match most_urgent {
+/// indicator the ring is on (`agent_status::ring_shown`): indeterminate for
+/// working, the paused / warning look while something waits on the user,
+/// error on an error, and cleared otherwise. `(state, progress)`.
+pub fn progress(shown: Option<Indicator>) -> (u8, u8) {
+    match shown {
         Some(Indicator::Permission | Indicator::Question) => (4, 100),
         Some(Indicator::Error) => (2, 100),
         Some(Indicator::Working) => (3, 0),
@@ -329,8 +338,9 @@ mod tests {
     }
 
     #[test]
-    fn progress_maps_the_most_urgent_state() {
+    fn progress_maps_the_ring_state() {
         assert_eq!(progress(None), (0, 0));
+        assert_eq!(progress(Some(Indicator::Permission)), (4, 100));
         assert_eq!(progress(Some(Indicator::Done)), (0, 0));
         assert_eq!(progress(Some(Indicator::Working)), (3, 0));
         assert_eq!(progress(Some(Indicator::Question)), (4, 100));
@@ -349,5 +359,17 @@ mod tests {
         );
         assert_eq!(unseen_from_value("done"), None, "no session, no flag");
         assert_eq!(unseen_from_value(""), None);
+    }
+
+    #[test]
+    fn the_outer_title_names_the_host_only_when_asked() {
+        assert_eq!(
+            outer_title_format(true),
+            "#{@forestui_outer}#{?session_grouped,#{session_group},#{session_name}} (#{host_short})"
+        );
+        assert_eq!(
+            outer_title_format(false),
+            "#{@forestui_outer}#{?session_grouped,#{session_group},#{session_name}}"
+        );
     }
 }

@@ -23,7 +23,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::App;
-use crate::agent_status::{Indicator, Screen, Tracker, classify, frame_at, speed, spinner};
+use crate::agent_status::{
+    Indicator, Screen, Tracker, classify, frame_at, ring_shown, rotation_slot, shown, speed,
+    spinner,
+};
 use crate::event::AppEvent;
 use crate::services::live::LivePlace;
 use crate::services::tmux_control::{self, Notice};
@@ -106,6 +109,9 @@ pub struct Agents {
     pub tracker: Tracker,
     /// The spinner frame last drawn.
     pub frame: usize,
+    /// The rotation slot last drawn: which indicator every rotating summary
+    /// (outer title, sidebar rows, progress ring) is on.
+    pub slot: usize,
     generation: Option<u64>,
     connected_at: Option<Instant>,
     reconnect_at: Option<Instant>,
@@ -123,6 +129,9 @@ pub struct Agents {
     /// Sessions told to put `@forestui_outer` into the outer terminal title.
     outer_sessions: HashSet<String>,
     outer_prefix: Option<String>,
+    /// The `set-titles-string` those sessions were last given — it changes
+    /// with the hostname setting.
+    outer_format: Option<String>,
     progress: (u8, u8),
     progress_sent: Option<Instant>,
     /// Whether forestui's own pane was given `allow-passthrough all` on the
@@ -225,6 +234,7 @@ impl App {
         agents.applied.clear();
         agents.outer_sessions.clear();
         agents.outer_prefix = None;
+        agents.outer_format = None;
         agents.view = None;
         agents.passthrough = false;
 
@@ -531,16 +541,25 @@ impl App {
             }
         }
 
-        let frame = frame_at(
-            crate::util::epoch_ms(),
-            speed(self.settings.agent_spinner_ms),
-        );
+        let now = crate::util::epoch_ms();
+        let frame = frame_at(now, speed(self.settings.agent_spinner_ms));
+        // A rotating summary moves on once a second whether or not anything
+        // works — `!` ⇄ `✓` has no spinner to carry it.
+        let slot = rotation_slot(now);
+        let mut changed = false;
+        if slot != self.agents.slot {
+            self.agents.slot = slot;
+            changed = self.agents_rotating();
+        }
         if frame != self.agents.frame {
             self.agents.frame = frame;
-            if self.agents.tracker.any_working() {
-                self.agents_sync();
-                self.redraw = true;
-            }
+            // A working session's own tmux tab animates in every slot, so a
+            // frame is due whenever anything works.
+            changed |= self.agents.tracker.any_working();
+        }
+        if changed {
+            self.agents_sync();
+            self.redraw = true;
         }
 
         let due =
@@ -563,6 +582,17 @@ impl App {
         {
             self.agents_send_progress(self.agents.progress);
         }
+    }
+
+    /// Whether any summary has more than one state to rotate through. A
+    /// summary covers a subset of the live sessions, so fewer than two
+    /// distinct states among them all means nothing rotates anywhere.
+    fn agents_rotating(&self) -> bool {
+        let all = self
+            .live_sessions
+            .values()
+            .filter_map(|live| self.agents.tracker.indicator(&live.session_id));
+        Indicator::rotation(all).len() > 1
     }
 
     fn agents_check_screens(&mut self) {
@@ -622,9 +652,10 @@ impl App {
         Some((indicator, indicator.glyph(spinner, self.agents.frame)))
     }
 
-    /// The most urgent indicator among the sessions that belong to any of
-    /// `rows` (repository and worktree ids) — one row, or a collapsed
-    /// repository with everything under it.
+    /// The indicator the sessions that belong to any of `rows` (repository
+    /// and worktree ids) show right now — one row, or a collapsed repository
+    /// with everything under it. Several different states rotate, in phase
+    /// with the outer title.
     pub fn agent_glyph_for_rows(&self, rows: &[uuid::Uuid]) -> Option<(Indicator, &'static str)> {
         let indicators = self
             .agents
@@ -632,7 +663,7 @@ impl App {
             .iter()
             .filter(|(_, owner)| rows.contains(owner))
             .filter_map(|(session, _)| self.agents.tracker.indicator(session));
-        let indicator = Indicator::most_urgent(indicators)?;
+        let indicator = shown(&Indicator::rotation(indicators), self.agents.slot)?;
         let spinner = spinner(&self.settings.agent_spinner);
         Some((indicator, indicator.glyph(spinner, self.agents.frame)))
     }
@@ -675,6 +706,9 @@ impl App {
         // What each Claude window on forestui's tmux should show.
         type Unseen = Option<(Indicator, String)>;
         let mut desired: HashMap<String, (Option<Indicator>, Unseen)> = HashMap::new();
+        // Every session's indicator, for the outer summary: per session, not
+        // per window, so two states sharing a window both rotate.
+        let mut everywhere: Vec<Indicator> = Vec::new();
         for live in self.live_sessions.values() {
             let LivePlace::Window { window_id, .. } = &live.place else {
                 continue;
@@ -685,6 +719,7 @@ impl App {
                 .tracker
                 .unseen(&live.session_id)
                 .map(|flag| (flag, live.session_id.clone()));
+            everywhere.extend(indicator);
             let slot = desired.entry(window_id.clone()).or_default();
             slot.0 = Indicator::most_urgent(slot.0.into_iter().chain(indicator));
             slot.1 = slot.1.take().or(unseen);
@@ -748,25 +783,35 @@ impl App {
             }
         }
 
-        // The outer terminal: the most urgent state anywhere on this tmux.
-        let urgent = Indicator::most_urgent(desired.values().filter_map(|(i, _)| *i));
+        // The outer terminal: every state anywhere on this tmux, in turn.
+        let rotation = Indicator::rotation(everywhere);
+        let slot = self.agents.slot;
+        let format = ts::outer_title_format(self.settings.title_hostname);
         if let Some(view) = &self.agents.view {
             for session in &view.group {
                 if self.agents.outer_sessions.insert(session.clone()) {
                     send(&strings(&["set-option", "-t", session, "set-titles", "on"]));
-                    send(&strings(&[
-                        "set-option",
-                        "-t",
-                        session,
-                        "set-titles-string",
-                        ts::OUTER_TITLE_FORMAT,
-                    ]));
-                    // A session configured now needs the current prefix too.
+                    // A session configured now needs the current format and
+                    // prefix too.
+                    self.agents.outer_format = None;
                     self.agents.outer_prefix = None;
                 }
             }
         }
-        let prefix = urgent.map_or(String::new(), |i| format!("{} ", i.glyph(spinner, frame)));
+        if self.agents.outer_format.as_deref() != Some(format.as_str()) {
+            for session in &self.agents.outer_sessions {
+                send(&strings(&[
+                    "set-option",
+                    "-t",
+                    session,
+                    "set-titles-string",
+                    &format,
+                ]));
+            }
+            self.agents.outer_format = Some(format);
+        }
+        let prefix = shown(&rotation, slot)
+            .map_or(String::new(), |i| format!("{} ", i.glyph(spinner, frame)));
         if self.agents.outer_prefix.as_deref() != Some(prefix.as_str()) {
             for session in &self.agents.outer_sessions {
                 if prefix.is_empty() {
@@ -797,7 +842,7 @@ impl App {
             self.agents.passthrough = true;
         }
         let progress = if enabled {
-            ts::progress(urgent)
+            ts::progress(ring_shown(&rotation, slot))
         } else {
             (0, 0)
         };
@@ -867,6 +912,7 @@ impl App {
         let _ = tmux_control::run_within(&["display-message", "-p", "ok"], Duration::from_secs(1));
         self.agents.applied.clear();
         self.agents.outer_sessions.clear();
+        self.agents.outer_format = None;
     }
 }
 

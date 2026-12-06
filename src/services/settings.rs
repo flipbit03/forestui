@@ -90,6 +90,23 @@ mod tests {
         // A file from before the checkbox existed turns Remote Control on:
         // an update picks it up without anyone opening Settings.
         assert!(s.remote_control);
+        // Likewise the hostname in the terminal title.
+        assert!(s.title_hostname);
+    }
+
+    #[test]
+    fn title_hostname_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.json");
+        assert!(Settings::default().title_hostname, "on for a new install");
+        let s = Settings {
+            title_hostname: false,
+            ..Settings::default()
+        };
+        save_settings_to(&p, &s).unwrap();
+        let raw = std::fs::read_to_string(&p).unwrap();
+        assert!(raw.contains("\"title_hostname\": false"), "{raw}");
+        assert!(!load_settings_from(&p).title_hostname);
     }
 
     #[test]

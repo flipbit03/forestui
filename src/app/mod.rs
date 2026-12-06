@@ -3097,18 +3097,18 @@ mod tests {
         app.handle_key(key(KeyCode::Char('s')));
         assert_eq!(app.modals.len(), 1);
 
-        // Focus index 1 is the branch-prefix input. Clicking it must focus, not save.
+        // The branch-prefix input. Clicking it must focus, not save.
         app.push_hit(
             rect(0, 0, 10, 3),
             HitTarget::ModalControl {
-                index: 1,
+                index: crate::modal::SettingsModal::FOCUS_PREFIX,
                 click: ModalClick::Focus,
             },
         );
         app.handle_mouse(click(2, 1));
         assert_eq!(app.modals.len(), 1, "clicking a field closed the dialog");
 
-        // Index 0 is the editor cycle: clicking advances it, still without saving.
+        // The editor cycle: clicking advances it, still without saving.
         let before = match app.modals.last() {
             Some(Modal::Settings(m)) => m.editor_index,
             _ => panic!("settings modal expected"),
@@ -3116,7 +3116,7 @@ mod tests {
         app.push_hit(
             rect(0, 5, 20, 1),
             HitTarget::ModalControl {
-                index: 0,
+                index: crate::modal::SettingsModal::FOCUS_EDITOR,
                 click: ModalClick::Cycle(Direction::Next),
             },
         );
@@ -3135,7 +3135,7 @@ mod tests {
         app.push_hit(
             rect(0, 5, 20, 1),
             HitTarget::ModalControl {
-                index: 0,
+                index: crate::modal::SettingsModal::FOCUS_EDITOR,
                 click: ModalClick::Cycle(Direction::Previous),
             },
         );
