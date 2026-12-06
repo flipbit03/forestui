@@ -3,6 +3,7 @@ PASS UC-96     issues-rendered                                expected=yes      
 PASS UC-96     no-empty-sections                              expected=yes                          actual=yes
 PASS UC-90     mouse-enabled                                  expected=on                           actual=on
 PASS UC-90     any-motion-for-hover                           expected=yes                          actual=yes
+PASS UC-57     custom-button-count-on-claude-tab              expected=yes                          actual=yes
 PASS UC-97     claude-stub-ran                                expected=yes                          actual=yes
 PASS UC-97     window-stamped-with-its-name                   expected=claude:alpha:wt-a            actual=claude:alpha:wt-a
 PASS UC-98     shell-outlives-claude                          expected=yes                          actual=yes

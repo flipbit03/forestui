@@ -393,6 +393,20 @@ for spec in "a:UC-55:modal-add-repository:Repository Path" \
   focus_app; press Escape; sleep 1.0
 done
 
+# UC-57, Claude tab: Settings is tabbed (issue #67) and opens on General, with
+# the tab bar focused — two Rights reach the page that carries the custom-
+# button count. The frozen python baseline has no tabs, so rust only.
+if [ "$LABEL" != "python" ]; then
+  focus_app; press s
+  await "BRANCH PREFIX"; sleep 0.8
+  press Right; press Right
+  await "CUSTOM CLAUDE BUTTONS"; sleep 0.5
+  capture UC-57 modal-settings-claude
+  assert UC-57 custom-button-count-on-claude-tab "yes" \
+    "$(grep -q '1 custom button configured' "$FRAMES/UC-57-modal-settings-claude.txt" && echo yes || echo no)"
+  focus_app; press Escape; sleep 1.0
+fi
+
 for spec in "e:UC-60:window-editor:edit:alpha" \
             "t:UC-61:window-terminal:term:alpha" \
             "o:UC-62:window-files:files:alpha" \

@@ -433,12 +433,31 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   tab and cost a row.
   The outer terminal gets `set-titles` (prefix in `@forestui_outer`) and OSC
   9;4 through passthrough (`allow-passthrough all` on forestui's own pane).
+  The title template is `ts::outer_title_format`: the prefix, the forest's
+  session name and, with `title_hostname` (on by default), ` (#{host_short})`
+  — tmux expands the hostname itself, so it names the machine running tmux,
+  and forestui only ever animates the prefix. A changed setting resends the
+  template to every session (`outer_format` is diffed like the rest).
   Every option is diffed against what was last sent — starting from
   *unknown*, so a reconnect or a crashed run's frozen spinner is overwritten
   rather than assumed — handed back on exit (`unseen` excepted), and a
   crashed run's leftovers (`@forestui_managed`) are adopted and cleaned on
   the next start. Killed outright, forestui leaves its last icons in place
   until it next starts.
+- **Summaries rotate; one session's icon does not.** A place that stands for
+  several sessions — the outer title, a sidebar row with several sessions, a
+  collapsed repository — shows every *distinct* indicator in turn
+  (`Indicator::rotation`: `!` `?` `✗` `✓` spinner), `ROTATION_MS` (1s) each,
+  on a wall-clock slot (`rotation_slot`) so every surface is in step. It used
+  to show the most urgent one, and a single unseen `✓` hid every working
+  agent. A tmux tab is one window — in practice one session — and keeps
+  `most_urgent`. The OSC 9;4 ring follows the same rotation through what is
+  in progress only (`ring_shown`): a `✓` slot holds the in-progress state
+  before it, so `✓` beside a working agent is a steady spin and `✓` alone is
+  no ring. Each state is sent as itself (4 for `!`/`?`, 2 for `✗`) even though
+  Windows Terminal draws both as the same filled ring — other terminals and
+  the taskbar may not. A 1s rotation of the ring was tried by hand in Windows
+  Terminal: no stutter, and re-sending a state does not restart the spin.
 - **Outer progress is opt-in by terminal.** A terminal that does not know OSC
   9;4 may show any OSC 9 as a desktop notification, so `agent_terminal_progress`
   defaults to auto: on only when forestui's environment names Windows Terminal
@@ -450,7 +469,10 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   compared.
 - **Animation.** The frame is derived from the wall clock
   (`agent_status::frame_at`), so every surface shows the same frame; a new
-  frame is pushed only while something is working. The engine has its own
+  frame is pushed only while something is working — a working session's own
+  tab animates in every slot. A new rotation slot is pushed (and repainted)
+  only when some summary has two or more states to rotate through, which
+  includes `!` ⇄ `✓` with nothing working. The engine has its own
   50ms tick (`AgentEvent::Tick`) so a 100ms spinner never skips or repeats a
   frame; everything else keeps the 100ms `Tick`.
 
@@ -690,7 +712,13 @@ able to produce a torn file.
 
 ### Modifying Settings
 1. Update `Settings` in `src/models.rs` (keep `#[serde(default)]`)
-2. Update `SettingsModal` in `src/modal.rs` and its rendering in `src/ui/modals.rs`
+2. Update `SettingsModal` in `src/modal.rs` and its rendering in `src/ui/modals.rs`.
+   Settings is tabbed (`SettingsTab`: General, Appearance, Claude, Terminal):
+   put the control on the tab it belongs to — add its `FOCUS_*` constant to
+   that tab's `SettingsTab::controls` and draw it in that tab's
+   `settings_<tab>` renderer, in the same order. Never share a row between
+   unrelated settings to save space; every page has `SETTINGS_PAGE_ROWS`, the
+   tallest page's height, and raising it is the honest fix.
 3. Settings are persisted to `~/.config/forestui/settings.json`
 
 ## Testing

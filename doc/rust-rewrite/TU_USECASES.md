@@ -834,20 +834,31 @@ user-visible and easy to get subtly wrong.
 2. `tu mouse click --name fui --on-text "Save"`; `sleep 2`
 3. `tu screenshot --name fui`; `cat "$FUI_HOME/.config/forestui/settings.json"`
 
-**Expected on screen:**
+**Expected on screen:** a tabbed dialog (issue #67) that opens on **General**
+with the tab bar focused:
 ```
  Settings
-DEFAULT EDITOR      [ Vim (tmux)  ▼ ]
-BRANCH PREFIX       [ feat/ ]
-THEME               [ Forest Dark… ]
-CUSTOM CLAUDE BUTTONS
-No custom buttons configured
-[ Manage Custom Buttons... ]
-CLAUDE CODE INTEGRATION
-<install status>
-[ Manage Integration... ]  [ [x] Start sessions with Remote Control ]
+ General   Appearance   Claude   Terminal
+━━━━━━━━━──────────────────────────────────
+DEFAULT EDITOR        <help line>
+[ ◂ Vim (tmux) ▸ ]
+BRANCH PREFIX         <help line>
+[ feat/ ]
 [ Save ]  [ Cancel ]
 ```
+The other pages, reached by clicking a tab, ←/→ on the tab bar, or Ctrl+←/→
+from anywhere in the dialog (the branch-prefix input included):
+- **Appearance:** `THEME` `[ Forest Dark… ]`, `SPINNER STYLE`
+  `[ ◐ Half circle… ]`, `SPINNER SPEED` `[ 500 ms… ]`
+- **Claude:** `CLAUDE CODE INTEGRATION` `<install status>`
+  `[ Manage Integration... ]`, `REMOTE CONTROL`
+  `[ [x] Start sessions with Remote Control ]`, `CUSTOM CLAUDE BUTTONS`
+  `No custom buttons configured` `[ Manage Custom Buttons... ]`
+- **Terminal:** `TERMINAL TITLE` `[ [x] Show hostname in title ]`,
+  `ACTIVITY RING (OSC 9;4)` `[ ◂ Auto ▸ ]`
+
+One Save and one Cancel serve every tab; switching tabs keeps unsaved edits,
+and the dialog is the same size on every tab.
 Editor dropdown options, in order: `VS Code, Cursor, Neovim (tmux), Vim (tmux),
 Helix (tmux), Emacs TUI (tmux), PyCharm, Sublime Text, Nano (tmux), Micro (tmux)`.
 The theme row is a button, not a cycle (Rust drift, issue #28): Enter opens a
@@ -864,7 +875,11 @@ dialog abandons an applied-but-unsaved theme. The Textual build offered
   "branch_prefix": "feat/",
   "theme_name": "forest-dark",
   "custom_buttons": [],
-  "remote_control": true
+  "remote_control": true,
+  "agent_spinner": "half-circle",
+  "agent_spinner_ms": 500,
+  "agent_terminal_progress": null,
+  "title_hostname": true
 }
 ```
 (Rust drift: the Python build's `default_terminal` and inert `theme` keys are
@@ -1319,9 +1334,11 @@ branch placeholder `feat/my-feature`.
 
 ### UC-57 — `s` opens Settings
 **Area:** Sweep | **Priority:** P0 | 🟢 EXECUTED (both builds)
-**Expected:** `DEFAULT EDITOR` = `Vim (tmux)`, `BRANCH PREFIX` = `feat/`,
-`THEME` = `Forest Dark…` (a button opening the theme picker; the frozen python
-baseline still shows the old inert `System` cycle), `1 custom button configured`.
+**Expected:** the General tab: `DEFAULT EDITOR` = `Vim (tmux)`, `BRANCH PREFIX`
+= `feat/`. A second capture, `UC-57-modal-settings-claude`, turns two tabs
+right to the Claude tab and shows `1 custom button configured` (asserted). The
+theme moved to the Appearance tab (issue #67); the frozen python baseline is a
+single page and still shows the old inert `System` cycle.
 **Fails if:** the count does not reflect `custom_buttons` in the settings file.
 
 ### UC-58 — `d` opens the delete confirmation

@@ -138,18 +138,34 @@ forestui shows it everywhere at once:
 
 The icon sits in front of the name in the tmux tab (coloured on inactive tabs,
 in the tab's own colour on the active one), in front of the worktree in the
-sidebar, and on the session card. Your
-terminal's own tab gets it too: the window title carries the most urgent icon,
-and Windows Terminal and Ghostty show a progress ring/bar while anything works.
-That progress is *Auto* by default — on only when forestui can tell it is in
-one of those terminals, because others may show it as a notification. Over SSH
-it usually cannot tell; set *Tab progress* to *On* in Settings.
+sidebar, and on the session card.
+
+Where one icon stands for several sessions — your terminal's window title, a
+sidebar row with more than one session, a collapsed repository — it does not
+pick one: it **rotates** through every different state there is, about a
+second each, in the order `!` `?` `✗` `✓` spinner, all of them in step. A
+finished session never hides one that is still working; the spinner keeps
+spinning during its turn.
+
+The window title reads `◐ forestui-forest (my-host)`: the icon, the forest,
+and the machine's short hostname — untick Settings → Terminal → *Show
+hostname in title* to leave the hostname out.
+
+Windows Terminal and Ghostty also draw an **activity ring** on the tab icon
+(OSC 9;4): it follows the title's rotation through what is *in progress* —
+spinning while something works, the paused/warning look while something
+waits on you, error on an error. A `✓` never reaches the ring: alongside a
+working agent the ring keeps spinning, and on its own it means nothing is in
+progress, so there is no ring. The ring is *Auto* by default — on only when
+forestui can tell it is in one of those terminals, because others may show it
+as a notification. Over SSH it usually cannot tell; set Settings → Terminal →
+*Activity ring* to *On*.
 
 "Looking" means the window is the active one in a terminal that has focus —
 a turn that finishes on the window in front of you leaves no `✓`, but one that
 finishes while you are in another app does.
 
-Settings → *Theme · Agent status* picks the spinner (half circle, quarter circle,
+Settings → Appearance picks the spinner (half circle, quarter circle,
 braille, dots, line, pulse, arrows or a static dot) and its speed (100, 200,
 300, 500, 1000 or 1500 ms; 500 by default). Every glyph is plain single-width Unicode; no Nerd Font is
 needed.
@@ -165,7 +181,7 @@ from a session card — starts with `--remote-control`, so it can be picked up
 from claude.ai or the Claude app without remembering to `/rc` first. The
 remote session carries the same name as the session and its tmux tab, and
 follows `/rename`. It is on by default, including for an existing install
-after an update; untick Settings → *Start sessions with Remote Control*
+after an update; untick Settings → Claude → *Start sessions with Remote Control*
 to turn it off. Windows already open keep whatever they started with.
 
 Claude Code has its own *Enable Remote Control for all sessions* in
@@ -276,7 +292,7 @@ stored globally in `~/.config/forestui/settings.json`.
 
 ### Themes
 
-Settings → Theme opens a picker over 32 named palettes — Dracula, Nord,
+Settings → Appearance → Theme opens a picker over 32 named palettes — Dracula, Nord,
 Gruvbox, Solarized, the Catppuccin and Rosé Pine and Tokyo Night families,
 GitHub, SynthWave '84, and more — with the app behind the dialog live-previewing the
 highlighted theme. Enter applies, Esc reverts, Save persists. The default,
@@ -299,11 +315,17 @@ Settings are stored in `~/.config/forestui/settings.json`:
       "command": "claude --model opus"
     }
   ],
-  "remote_control": true
+  "remote_control": true,
+  "title_hostname": true
 }
 ```
 
-Press `s` in the app to open the settings modal.
+Press `s` in the app to open Settings. It has four tabs — **General**
+(editor, branch prefix), **Appearance** (theme, spinner style and speed),
+**Claude** (the Claude Code integration, Remote Control, custom buttons) and
+**Terminal** (hostname in the title, the activity ring). Click a tab, or
+press ←/→ on the tab bar, or Ctrl+←/→ from anywhere in the dialog; one Save
+keeps the changes on every tab.
 
 Custom Claude buttons add extra entries to the CLAUDE section of the detail
 pane. Each one opens a tmux window named `<prefix>:<worktree>` running its
