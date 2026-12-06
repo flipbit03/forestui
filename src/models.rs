@@ -321,6 +321,12 @@ pub struct Settings {
     /// nearest speed Settings offers.
     #[serde(default = "default_agent_spinner_ms")]
     pub agent_spinner_ms: u64,
+    /// Show agent activity as a progress ring/bar in the outer terminal's tab
+    /// (OSC 9;4). `None` is "auto": on for terminals known to draw it
+    /// (Windows Terminal, Ghostty, ConEmu), off elsewhere — a terminal that
+    /// does not know 9;4 may show it as a notification.
+    #[serde(default)]
+    pub agent_terminal_progress: Option<bool>,
 }
 
 fn default_agent_spinner() -> String {
@@ -341,6 +347,7 @@ impl Default for Settings {
             remote_control: true,
             agent_spinner: default_agent_spinner(),
             agent_spinner_ms: default_agent_spinner_ms(),
+            agent_terminal_progress: None,
         }
     }
 }

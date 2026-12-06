@@ -36,6 +36,10 @@
 # prints the `--cleanup <dir>` command that finishes the job. `--keep` leaves
 # the directory behind for inspection.
 #
+# Your Claude login is a *copy*: a sandbox session that refreshes its token
+# refreshes the copy. If your account rotates refresh tokens, your real
+# sessions may then need one /login — run sandboxes with that in mind.
+#
 # Driving it from a tool (tu): strip any CLAUDE_* variables a surrounding
 # Claude session would leak, and clean up with `--cleanup <dir>` using the
 # directory this run printed — never a glob, another sandbox may be in use.
@@ -47,11 +51,14 @@ trap 'echo "sandbox: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 KEEP=0
 CLEANUP=""
 REPOS=()
+# Counted apart from the array: under bash 3.2 (macOS's /bin/bash) with
+# `set -u`, even asking an empty array its length is an error.
+NREPOS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --keep) KEEP=1 ;;
     --cleanup) CLEANUP="${2:?--cleanup needs the sandbox directory}"; shift ;;
-    --repo) REPOS+=("${2:?--repo needs a path}"); shift ;;
+    --repo) REPOS+=("${2:?--repo needs a path}"); NREPOS=$((NREPOS + 1)); shift ;;
     -h | --help) sed -n '2,40p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -62,12 +69,25 @@ done
 # user's own server, whatever the environment says.
 sandbox_socket() { printf '%s/tmux/tmux-%s/default' "$1" "$(id -u)"; }
 
+# Marks a directory as one this script made — `--cleanup` refuses anything
+# without it, so a mistyped or crafted path can never become an `rm -rf`.
+MARKER=".fui-sandbox"
+
 if [ -n "$CLEANUP" ]; then
-  case "$CLEANUP" in /tmp/fui-sandbox.*) ;; *) echo "not a sandbox: $CLEANUP" >&2; exit 2 ;; esac
-  sock="$(sandbox_socket "$CLEANUP")"
+  if [ -L "$CLEANUP" ] || [ ! -d "$CLEANUP" ]; then
+    echo "not a sandbox: $CLEANUP" >&2
+    exit 2
+  fi
+  resolved="$(cd "$CLEANUP" && pwd -P)"
+  if ! printf '%s' "$resolved" | grep -Eq '^/tmp/fui-sandbox\.[A-Za-z0-9]{6}$' \
+    || [ ! -O "$resolved" ] || [ ! -f "$resolved/$MARKER" ] || [ -L "$resolved/tmux" ]; then
+    echo "not a sandbox: $CLEANUP" >&2
+    exit 2
+  fi
+  sock="$(sandbox_socket "$resolved")"
   [ -S "$sock" ] && tmux -S "$sock" kill-server >/dev/null 2>&1 || true
-  rm -rf "$CLEANUP"
-  echo "Removed $CLEANUP"
+  rm -rf "$resolved"
+  echo "Removed $resolved"
   exit 0
 fi
 
@@ -81,11 +101,13 @@ REAL_HOME="$HOME"
 for tool in jq git tmux claude cargo; do
   command -v "$tool" >/dev/null 2>&1 || { echo "missing: $tool" >&2; exit 1; }
 done
-[ -f "$REAL_HOME/.claude/.credentials.json" ] || {
-  echo "No Claude login at ~/.claude/.credentials.json — run claude once and log in." >&2
-  exit 1
-}
-for repo in "${REPOS[@]}"; do
+# On Linux the login is a file to copy. On macOS it lives in the Keychain,
+# which a private config directory cannot see: Claude there will ask you to
+# /login once inside the sandbox.
+if [ ! -f "$REAL_HOME/.claude/.credentials.json" ]; then
+  echo "note: no ~/.claude/.credentials.json — Claude in the sandbox will ask you to log in." >&2
+fi
+for repo in ${REPOS[@]+"${REPOS[@]}"}; do
   git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "not a git repository: $repo" >&2; exit 1; }
 done
 
@@ -96,6 +118,7 @@ FUI="$CHECKOUT/target/release/forestui"
 # Short: tmux refuses long socket paths.
 ROOT="$(mktemp -d /tmp/fui-sandbox.XXXXXX)"
 chmod 700 "$ROOT"
+touch "$ROOT/$MARKER"
 SOCKDIR="$ROOT/tmux"
 SBHOME="$ROOT/home"
 CLAUDE_DIR="$SBHOME/.claude"
@@ -109,11 +132,18 @@ cleanup() {
   # Another terminal still attached (`tmux attach` from a second tab): the
   # sandbox is in use, so leave it running rather than pull it out from
   # under that terminal. forestui's own control-mode connection is a client
-  # too, and not a person.
-  if [ -S "$sock" ] && tmux -S "$sock" list-clients -F '#{?client_control_mode,,x}' 2>/dev/null | grep -q x; then
-    echo "Sandbox still attached elsewhere; finish with: $0 --cleanup $ROOT"
-    return
-  fi
+  # too, and not a person. Closing this tab runs this the moment SIGHUP
+  # lands, while this tab's own client may not have gone yet — so it gets a
+  # second to leave before anyone counts as "elsewhere".
+  local tries=0
+  while [ -S "$sock" ] && tmux -S "$sock" list-clients -F '#{?client_control_mode,,x}' 2>/dev/null | grep -q x; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 10 ]; then
+      echo "Sandbox still attached elsewhere; finish with: $0 --cleanup $ROOT"
+      return
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+  done
   [ -S "$sock" ] && tmux -S "$sock" kill-server >/dev/null 2>&1 || true
   if [ "$KEEP" = 1 ]; then
     echo "Sandbox kept at $ROOT (contains a copy of your Claude credentials — delete it when done)."
@@ -147,7 +177,7 @@ add_repo() { # name source_path
   repos_json="$(printf '%s' "$repos_json" | jq --arg name "$1" --arg src "$2" \
     '. + [{name: $name, source_path: $src, worktrees: []}]')"
 }
-if [ "${#REPOS[@]}" -eq 0 ]; then
+if [ "$NREPOS" -eq 0 ]; then
   demo="$SRC/demo"
   git -C "$SRC" init -q -b main demo
   printf '# demo\n\nA throwaway repository for trying forestui.\n' > "$demo/README.md"
@@ -159,7 +189,7 @@ if [ "${#REPOS[@]}" -eq 0 ]; then
   git -C "$demo" worktree add -q "$FOREST/demo/feature-b" -b feat/feature-b
   add_repo demo "$demo"
 else
-  for repo in "${REPOS[@]}"; do
+  for repo in ${REPOS[@]+"${REPOS[@]}"}; do
     name="$(basename "$(cd "$repo" && pwd)")"
     echo "Cloning $repo into the sandbox ..."
     git clone -q --no-hardlinks "$repo" "$SRC/$name"
@@ -169,7 +199,9 @@ fi
 printf '%s' "$repos_json" | jq '{repositories: .}' > "$FOREST/.forestui-config.json"
 
 # --- Claude: your login, a clean config ------------------------------------
-install -m 600 "$REAL_HOME/.claude/.credentials.json" "$CLAUDE_DIR/.credentials.json"
+if [ -f "$REAL_HOME/.claude/.credentials.json" ]; then
+  install -m 600 "$REAL_HOME/.claude/.credentials.json" "$CLAUDE_DIR/.credentials.json"
+fi
 GLOBAL="{}"
 [ -f "$REAL_HOME/.claude.json" ] && GLOBAL="$(cat "$REAL_HOME/.claude.json")"
 # Trust every repository and worktree the sandbox starts with (Claude trusts
@@ -195,10 +227,12 @@ jq -n --argjson skip "${SKIP_DANGEROUS:-false}" '{skipDangerousModePermissionPro
 sandbox_env=(
   env
   -u TMUX -u TMUX_PANE
-  # Shell config pointers would lead the sandbox's shells back into your own
-  # dotfiles (ZDOTDIR), and Oh My Zsh with them.
-  -u ZDOTDIR -u ZSH -u ZSH_CUSTOM
-  $(env | grep -o '^\(CLAUDE[A-Z_]*\|AI_AGENT\)=' | sed 's/=$//; s/^/-u /' || true)
+  # Pointers into your own files: shell dotfiles (ZDOTDIR, Oh My Zsh), a
+  # history file (forestui pushes each Claude command into the shell's
+  # history), and XDG locations other tools would write to.
+  -u ZDOTDIR -u ZSH -u ZSH_CUSTOM -u HISTFILE
+  -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME
+  $(env | grep -Eo '^(CLAUDE[A-Z_]*|AI_AGENT)=' | sed 's/=$//; s/^/-u /' || true)
   HOME="$SBHOME"
   CLAUDE_CONFIG_DIR="$CLAUDE_DIR"
   TMUX_TMPDIR="$SOCKDIR"

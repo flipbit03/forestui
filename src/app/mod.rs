@@ -350,6 +350,9 @@ impl App {
     /// the same gap every tmux command has and not one a signal handler can
     /// close (spawning a process from one is not async-signal-safe).
     pub fn release_tmux_options(&mut self) {
+        // Every call from here on waits briefly: exit must not hang on a
+        // tmux that stopped answering.
+        crate::services::tmux_control::shutting_down();
         if std::mem::take(&mut self.focus_events_owned) {
             tmux::disable_focus_events();
         }

@@ -877,6 +877,8 @@ pub struct SettingsModal {
     pub agent_spinner: &'static str,
     /// Spinner frame duration, from `agent_status::SPEEDS_MS`.
     pub agent_spinner_ms: u64,
+    /// OSC 9;4 progress in the outer terminal's tab: `None` is auto.
+    pub agent_terminal_progress: Option<bool>,
     /// Snapshot, not a live read. The renderer runs on every frame, and asking
     /// on each one meant three file reads and three digests per repaint — I/O
     /// in a draw path, which stutters visibly on a slow or networked home.
@@ -892,13 +894,14 @@ impl SettingsModal {
     pub const FOCUS_EDITOR: usize = 0;
     pub const FOCUS_PREFIX: usize = 1;
     pub const FOCUS_THEME: usize = 2;
-    pub const FOCUS_MANAGE: usize = 3;
-    pub const FOCUS_INTEGRATION: usize = 4;
-    pub const FOCUS_REMOTE_CONTROL: usize = 5;
-    pub const FOCUS_SPINNER: usize = 6;
-    pub const FOCUS_SPEED: usize = 7;
-    pub const FOCUS_SAVE: usize = 8;
-    pub const FOCUS_CANCEL: usize = 9;
+    pub const FOCUS_SPINNER: usize = 3;
+    pub const FOCUS_SPEED: usize = 4;
+    pub const FOCUS_PROGRESS: usize = 5;
+    pub const FOCUS_MANAGE: usize = 6;
+    pub const FOCUS_INTEGRATION: usize = 7;
+    pub const FOCUS_REMOTE_CONTROL: usize = 8;
+    pub const FOCUS_SAVE: usize = 9;
+    pub const FOCUS_CANCEL: usize = 10;
     pub const FIELDS: usize = Self::FOCUS_CANCEL + 1;
 
     pub fn new(settings: &Settings) -> Self {
@@ -919,6 +922,7 @@ impl SettingsModal {
             remote_control: settings.remote_control,
             agent_spinner: crate::agent_status::spinner(&settings.agent_spinner).slug,
             agent_spinner_ms: crate::agent_status::speed(settings.agent_spinner_ms),
+            agent_terminal_progress: settings.agent_terminal_progress,
             integration_status: crate::services::claude_plugin::status(),
             focus: Self::FOCUS_EDITOR,
         }
@@ -941,6 +945,7 @@ impl SettingsModal {
             remote_control: self.remote_control,
             agent_spinner: self.agent_spinner.to_string(),
             agent_spinner_ms: self.agent_spinner_ms,
+            agent_terminal_progress: self.agent_terminal_progress,
         }
     }
 
@@ -966,6 +971,23 @@ impl SettingsModal {
             }
             (Self::FOCUS_EDITOR, KeyCode::Right) => {
                 self.editor_index = (self.editor_index + 1) % EDITORS.len();
+                return ModalOutcome::None;
+            }
+            // Auto → On → Off, and back the other way.
+            (Self::FOCUS_PROGRESS, KeyCode::Right) => {
+                self.agent_terminal_progress = match self.agent_terminal_progress {
+                    None => Some(true),
+                    Some(true) => Some(false),
+                    Some(false) => None,
+                };
+                return ModalOutcome::None;
+            }
+            (Self::FOCUS_PROGRESS, KeyCode::Left) => {
+                self.agent_terminal_progress = match self.agent_terminal_progress {
+                    None => Some(false),
+                    Some(false) => Some(true),
+                    Some(true) => None,
+                };
                 return ModalOutcome::None;
             }
             _ => {}

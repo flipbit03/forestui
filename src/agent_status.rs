@@ -276,9 +276,24 @@ impl Tracker {
                 self.misses.remove(session_id);
                 self.effective.insert(session_id.to_string(), AgentState::Working);
             }
+            // Reported finished, but Claude's own spinner line is up: work
+            // resumed without a hook — a compaction resets the report to
+            // idle mid-turn, a blocking Stop hook sends Claude back to work.
+            // Only the spinner line counts here, never a merely changing
+            // pane: a finished turn's last lines are still being drawn.
+            (Some(AgentState::Idle | AgentState::Done | AgentState::Error), Screen::Working) => {
+                self.misses.remove(session_id);
+                self.unseen.remove(session_id);
+                self.effective.insert(session_id.to_string(), AgentState::Working);
+            }
             _ => {}
         }
         before != self.indicator(session_id)
+    }
+
+    /// The last report folded for a session: its word and counter.
+    pub fn reported(&self, session_id: &str) -> Option<(AgentState, u64)> {
+        self.reported.get(session_id).copied()
     }
 
     /// The user is looking at this session's window now. Returns whether that
@@ -366,27 +381,20 @@ pub enum Screen {
 /// at all (no input box or dialog rules), which must change nothing.
 ///
 /// Claude's input box is two full-width `─` rules with the `❯` prompt on the
-/// line right after the first; the spinner line sits just above the box, at
-/// most with a `⎿ Tip:` line or blanks between. Only that first line above
-/// the box is looked at, so a quote of an old spinner line in a turn's
+/// line right after the first. The spinner line is the last line that starts
+/// in column 0 above the box: what sits between them is indented (the
+/// `⎿ Tip:` line, a to-do list's items, a queued message) or blank. Only
+/// that one line is looked at, so a quote of an old spinner line in a turn's
 /// output can never be mistaken for a live one. A dialog replaces the box:
 /// its first line after the rule is the dialog's title, not `❯`.
 pub fn classify(pane_text: &str) -> Option<Screen> {
     let lines: Vec<&str> = pane_text.lines().collect();
-    let rules: Vec<usize> = lines
+    let top = input_box_top(&lines)?;
+    let above = lines[..top]
         .iter()
-        .enumerate()
-        .filter(|(_, line)| is_rule(line))
-        .map(|(index, _)| index)
-        .collect();
-    if rules.len() < 2 {
-        return None;
-    }
-    let top = rules[rules.len() - 2];
-    let above = lines[..top].iter().rev().find(|line| {
-        let trimmed = line.trim();
-        !trimmed.is_empty() && !trimmed.starts_with('⎿')
-    });
+        .rev()
+        .take(SPINNER_SEARCH)
+        .find(|line| !line.trim().is_empty() && !line.starts_with(char::is_whitespace));
     if above.is_some_and(|line| is_spinner_line(line)) {
         return Some(Screen::Working);
     }
@@ -398,6 +406,30 @@ pub fn classify(pane_text: &str) -> Option<Screen> {
     } else {
         Screen::Other
     })
+}
+
+/// How far above the input box the spinner line is looked for — a to-do
+/// list can stand between the two.
+const SPINNER_SEARCH: usize = 16;
+
+/// The text above Claude's input box (or dialog), when the pane has one.
+pub fn above_input_box(pane_text: &str) -> Option<&str> {
+    let lines: Vec<&str> = pane_text.lines().collect();
+    let top = input_box_top(&lines)?;
+    let end: usize = lines[..top].iter().map(|line| line.len() + 1).sum();
+    pane_text.get(..end.min(pane_text.len()))
+}
+
+/// The index of the input box's (or dialog's) top rule: the second-to-last
+/// full-width rule on the screen.
+fn input_box_top(lines: &[&str]) -> Option<usize> {
+    let rules: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| is_rule(line))
+        .map(|(index, _)| index)
+        .collect();
+    (rules.len() >= 2).then(|| rules[rules.len() - 2])
 }
 
 /// A horizontal rule: a line that starts with a run of `─` and is mostly
@@ -413,26 +445,26 @@ fn is_rule(line: &str) -> bool {
     rule * 2 >= total
 }
 
-/// `<glyph> <Verb>… (<n>s …` — a symbol, a space, a word ending in `…`, then
-/// either the end of the line or the elapsed-time parenthesis.
+/// The glyphs Claude cycles its spinner through. `●` (a message) and `⎿`
+/// (a result) are deliberately not among them.
+const SPINNER_GLYPHS: &[char] = &['·', '✢', '✳', '✶', '✻', '✽', '*'];
+
+/// `<glyph> <text>… (<n>s …` — one of Claude's spinner glyphs, a space, text
+/// ending in `…` (a verb, or the current to-do's own words), then either the
+/// end of the line or the elapsed-time parenthesis.
 fn is_spinner_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    let mut chars = trimmed.chars();
+    let mut chars = line.chars();
     let Some(glyph) = chars.next() else {
         return false;
     };
-    if glyph.is_alphanumeric() || glyph.is_whitespace() || chars.next() != Some(' ') {
+    if !SPINNER_GLYPHS.contains(&glyph) || chars.next() != Some(' ') {
         return false;
     }
     let rest = chars.as_str();
-    let Some((verb, after)) = rest.split_once('…') else {
+    let Some((text, after)) = rest.split_once('…') else {
         return false;
     };
-    if verb.is_empty()
-        || !verb
-            .chars()
-            .all(|c| c.is_alphabetic() || c == '-' || c == '\'')
-    {
+    if text.trim().is_empty() {
         return false;
     }
     let after = after.trim_end();
@@ -647,6 +679,20 @@ mod tests {
         );
         assert_eq!(t.indicator("s"), None);
 
+        // Finished, then work resumed with no hook (compaction, a blocking
+        // Stop hook): the spinner line brings the spinner back; a merely
+        // changing pane does not.
+        t.observe("s", AgentState::Done, 11, false);
+        assert!(
+            !t.screen("s", Screen::Prompt, true),
+            "drawing the last lines"
+        );
+        assert!(
+            t.screen("s", Screen::Working, false),
+            "spinner line: working again"
+        );
+        assert_eq!(t.indicator("s"), Some(Indicator::Working));
+
         // Denied: the prompt is back, with no spinner and no hook.
         t.observe("s", AgentState::Question, 4, false);
         assert!(!t.screen("s", Screen::Prompt, false));
@@ -726,6 +772,25 @@ Do you prefer tea or coffee?
 ────────────────────────────────────────────────────────────────────────────
 Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert_eq!(classify(question), Some(Screen::Other));
+        // A to-do item as the spinner text, with the list between it and
+        // the box; a compaction; a message line is not a spinner.
+        let todo = "\
+✶ Running the test suite… (12s · ↓ 2.1k tokens)
+  ⎿  ☒ Write the parser
+     ☐ Run the test suite
+     ☐ Fix the flaky one
+
+──────────────────────────────────────────────────────────── demo ─
+❯ and also check the docs
+────────────────────────────────────────────────────────────────────";
+        assert_eq!(classify(todo), Some(Screen::Working));
+        assert!(is_spinner_line("✻ Compacting conversation… (4s)"));
+        assert!(
+            !is_spinner_line("● Wrote it… (5 files)"),
+            "a message, not a spinner"
+        );
+        assert!(above_input_box(todo).is_some_and(|text| !text.contains("also check the docs")));
+        assert_eq!(above_input_box("no box here"), None);
         assert!(is_spinner_line("· Generating… (3s · ↓ 115 tokens)"));
         assert!(is_spinner_line("✢ Kneading…"));
         assert!(!is_spinner_line("✻ Crunched for 3s · done 7:18 PM"));

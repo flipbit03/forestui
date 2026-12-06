@@ -36,18 +36,20 @@ pub enum AgentEvent {
     Tick,
     /// Something tmux pushed over the control connection.
     Tmux(Notice),
-    /// Who is looking at what, freshly read.
-    View(Box<TmuxView>),
+    /// Who is looking at what, freshly read — on the connection with this
+    /// generation (a read that outlived its connection is dropped).
+    View(Box<TmuxView>, u64),
     /// What a previous run left on this session's windows: windows carrying
     /// forestui's formats, and unseen flags to restore.
     Seed {
         managed: Vec<String>,
         unseen: Vec<(String, Indicator)>,
+        generation: u64,
     },
     /// Screen checks: per session, what its pane shows (`None` when the pane
     /// did not look like Claude's) and a digest of the pane's text, to tell a
     /// pane still being written to from one that went still.
-    Screens(Vec<(String, Option<Screen>, u64)>),
+    Screens(Vec<(String, Option<Screen>, u64)>, u64),
 }
 
 /// tmux's answer to "who is looking at what".
@@ -63,14 +65,17 @@ pub struct TmuxView {
     pub watched: HashSet<String>,
 }
 
-/// What forestui last told tmux about one window.
+/// What forestui last told tmux about one window. Every field starts out
+/// unknown (`None`), not "empty": after a reconnect or a crashed run, tmux
+/// may still hold a frozen spinner, and "nothing to show" must then be sent
+/// as an unset rather than assumed to be there already.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Applied {
     /// The user formats the injected copies were built from.
     formats: Option<(String, String)>,
-    icon: String,
-    glyph: String,
-    unseen: Option<Indicator>,
+    icon: Option<String>,
+    glyph: Option<String>,
+    unseen: Option<String>,
 }
 
 /// How often a working or waiting session's screen is read.
@@ -82,6 +87,15 @@ const VIEW_POLL: Duration = Duration::from_secs(1);
 const PROGRESS_REFRESH: Duration = Duration::from_secs(10);
 const RECONNECT_FIRST: Duration = Duration::from_millis(100);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
+/// A connection that ended sooner than this did not really work, so the next
+/// attempt backs off instead of retrying at once — a tmux that refuses the
+/// attach must not be hammered twenty times a second.
+const CONNECTION_PROVEN: Duration = Duration::from_secs(3);
+/// How long after a report a session's screen keeps being checked even when
+/// it reads as finished: work can resume without a hook (a compaction
+/// resets the report to idle mid-turn; a blocking Stop hook sends Claude
+/// back to work).
+const RECENT_REPORT: Duration = Duration::from_secs(30);
 
 /// The engine's state, owned by [`App`].
 #[derive(Debug, Default)]
@@ -90,8 +104,11 @@ pub struct Agents {
     /// The spinner frame last drawn.
     pub frame: usize,
     generation: Option<u64>,
+    connected_at: Option<Instant>,
     reconnect_at: Option<Instant>,
     reconnect_delay: Duration,
+    /// When each session last sent a new report.
+    report_times: HashMap<String, Instant>,
     /// forestui's own pane — the control connection's attach target and the
     /// pane whose subscriptions read the user's global formats.
     own_pane: Option<String>,
@@ -161,9 +178,19 @@ impl App {
     /// Open the control connection. Every other tmux call goes through it,
     /// so this runs first thing on startup.
     pub(super) fn agents_start(&mut self) {
-        if crate::services::tmux::is_inside_tmux() {
-            self.agents_connect();
+        if !crate::services::tmux::is_inside_tmux() {
+            return;
         }
+        if let Some(version) = tmux_control::check_version() {
+            // Every call now runs its own process, as before control mode;
+            // the status needs the connection's events and is off.
+            self.notify(
+                format!("{version} is older than 3.2: agent status is off (everything else works)"),
+                crate::event::Severity::Warning,
+            );
+            return;
+        }
+        self.agents_connect();
     }
 
     fn agents_connect(&mut self) {
@@ -182,10 +209,11 @@ impl App {
             self.agents.reconnect_at = Some(Instant::now() + delay);
             return;
         };
+        let progress = self.progress_enabled();
         let agents = &mut self.agents;
         agents.generation = Some(generation);
+        agents.connected_at = Some(Instant::now());
         agents.reconnect_at = None;
-        agents.reconnect_delay = Duration::ZERO;
         agents.own_pane = Some(pane.clone());
         // A new connection knows nothing of what the old one set; resending
         // everything is cheap and idempotent.
@@ -209,8 +237,10 @@ impl App {
         ]);
         // The progress ring goes out through forestui's own pane, which is
         // usually not the visible one — `all` lets it through regardless.
-        tmux_control::send(&["set-option", "-p", "-t", &pane, "allow-passthrough", "all"]);
-        self.agents_seed(&pane);
+        if progress {
+            tmux_control::send(&["set-option", "-p", "-t", &pane, "allow-passthrough", "all"]);
+        }
+        self.agents_seed(&pane, generation);
         self.agents_refresh_view();
         self.scan_live_sessions();
     }
@@ -226,7 +256,7 @@ impl App {
     }
 
     /// Read what a previous run left on this session's windows.
-    fn agents_seed(&self, pane: &str) {
+    fn agents_seed(&self, pane: &str, generation: u64) {
         let tx = self.tx.clone();
         let pane = pane.to_string();
         tokio::task::spawn_blocking(move || {
@@ -247,13 +277,20 @@ impl App {
                 if !is_managed.is_empty() {
                     managed.push(window.to_string());
                 }
-                if let Some(flag) = ts::unseen_from_word(flag)
+                // The flag names the session it was raised for; a window now
+                // holding a different session (resumed, restarted) drops it.
+                if let Some((flag, owner)) = ts::unseen_from_value(flag)
                     && !session.is_empty()
+                    && owner == session
                 {
                     unseen.push((session.to_string(), flag));
                 }
             }
-            tx.send(AppEvent::Agents(AgentEvent::Seed { managed, unseen }));
+            tx.send(AppEvent::Agents(AgentEvent::Seed {
+                managed,
+                unseen,
+                generation,
+            }));
         });
     }
 
@@ -262,7 +299,8 @@ impl App {
         if self.agents.view_in_flight || !tmux_control::connected() {
             return;
         }
-        let Some(pane) = self.agents.own_pane.clone() else {
+        let (Some(pane), Some(generation)) = (self.agents.own_pane.clone(), self.agents.generation)
+        else {
             return;
         };
         self.agents.view_in_flight = true;
@@ -270,7 +308,10 @@ impl App {
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
             let view = read_view(&pane);
-            tx.send(AppEvent::Agents(AgentEvent::View(Box::new(view))));
+            tx.send(AppEvent::Agents(AgentEvent::View(
+                Box::new(view),
+                generation,
+            )));
         });
     }
 
@@ -279,13 +320,28 @@ impl App {
         match event {
             AgentEvent::Tick => self.agents_tick(),
             AgentEvent::Tmux(notice) => self.agents_notice(notice),
-            AgentEvent::View(view) => {
+            // Results read over a connection that has since ended describe a
+            // tmux forestui no longer talks to (an empty view would make
+            // every window "unseen"): dropped, and the in-flight flag stays
+            // with the current connection's own request.
+            AgentEvent::View(_, generation)
+            | AgentEvent::Seed { generation, .. }
+            | AgentEvent::Screens(_, generation)
+                if self.agents.generation != Some(generation) => {}
+            AgentEvent::View(view, _) => {
                 self.agents.view_in_flight = false;
+                // Sessions that left the group (a closed terminal) need no
+                // title any more, and setting one on them only errors.
+                self.agents
+                    .outer_sessions
+                    .retain(|session| view.group.contains(session));
                 self.agents.view = Some(*view);
                 self.agents_mark_seen();
                 self.agents_sync();
             }
-            AgentEvent::Seed { managed, unseen } => {
+            AgentEvent::Seed {
+                managed, unseen, ..
+            } => {
                 // Windows a crashed run left formatted are adopted as managed
                 // with nothing known applied: the next sync either re-applies
                 // them (still a Claude window) or hands them back.
@@ -298,7 +354,7 @@ impl App {
                 self.agents_sync();
                 self.redraw = true;
             }
-            AgentEvent::Screens(results) => {
+            AgentEvent::Screens(results, _) => {
                 self.agents.screen_in_flight = false;
                 let mut changed = false;
                 for (session, screen, digest) in results {
@@ -362,8 +418,20 @@ impl App {
                 self.agents.screen_in_flight = false;
                 if !self.should_quit {
                     // `tmux attach -d`, or the attached group session closed:
-                    // re-attach wherever forestui's window lives now.
-                    self.agents.reconnect_at = Some(Instant::now());
+                    // re-attach wherever forestui's window lives now — at
+                    // once after a connection that worked, with growing
+                    // backoff after one that died young.
+                    let proven = self
+                        .agents
+                        .connected_at
+                        .is_some_and(|at| at.elapsed() >= CONNECTION_PROVEN);
+                    let delay = if proven {
+                        Duration::ZERO
+                    } else {
+                        (self.agents.reconnect_delay * 2).clamp(RECONNECT_FIRST, RECONNECT_MAX)
+                    };
+                    self.agents.reconnect_delay = delay;
+                    self.agents.reconnect_at = Some(Instant::now() + delay);
                 }
             }
         }
@@ -397,18 +465,29 @@ impl App {
             .live_sessions
             .values()
             .map(|live| {
+                // Somewhere forestui cannot see — another tmux, an editor's
+                // terminal — nobody can ever be recorded looking at it, so it
+                // never raises a tick that could not be cleared.
                 let viewed = match &live.place {
                     LivePlace::Window { window_id, .. } => self.agents.viewed(window_id),
-                    LivePlace::Elsewhere { .. } => false,
+                    LivePlace::Elsewhere { .. } => true,
                 };
                 (live.session_id.clone(), live.state, live.seq, viewed)
             })
             .collect();
         for (session, state, seq, viewed) in reports {
+            if self.agents.tracker.reported(&session) != Some((state, seq)) {
+                self.agents
+                    .report_times
+                    .insert(session.clone(), Instant::now());
+            }
             changed |= self.agents.tracker.observe(&session, state, seq, viewed);
         }
         let live = &self.live_sessions;
         self.agents.tracker.retain(|id| live.contains_key(id));
+        self.agents
+            .report_times
+            .retain(|id, _| live.contains_key(id));
         self.agents
             .screen_digests
             .retain(|id, _| live.contains_key(id));
@@ -481,13 +560,28 @@ impl App {
     }
 
     fn agents_check_screens(&mut self) {
+        let recent = |session: &str| {
+            self.agents
+                .report_times
+                .get(session)
+                .is_some_and(|at| at.elapsed() < RECENT_REPORT)
+        };
         let targets: Vec<(String, String)> = self
             .live_sessions
             .values()
-            .filter(|live| self.agents.tracker.active(&live.session_id))
+            .filter(|live| self.agents.tracker.active(&live.session_id) || recent(&live.session_id))
             .filter_map(|live| match &live.place {
+                // The session's own pane, as its heartbeat recorded it — a
+                // window's active pane may be a split shell, or another
+                // Claude. Only sessions on forestui's tmux: a pane id from
+                // another tmux server would name some unrelated pane here.
                 LivePlace::Window { window_id, .. } => {
-                    Some((live.session_id.clone(), window_id.clone()))
+                    let target = if live.pane.is_empty() {
+                        window_id.clone()
+                    } else {
+                        live.pane.clone()
+                    };
+                    Some((live.session_id.clone(), target))
                 }
                 LivePlace::Elsewhere { .. } => None,
             })
@@ -495,25 +589,22 @@ impl App {
         if targets.is_empty() {
             return;
         }
+        let Some(generation) = self.agents.generation else {
+            return;
+        };
         self.agents.screen_in_flight = true;
         self.agents.last_screen_check = Some(Instant::now());
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
             let results = targets
                 .into_iter()
-                .map(|(session, window)| {
-                    let text = tmux_control::run(&["capture-pane", "-p", "-t", &window])
+                .map(|(session, target)| {
+                    let text = tmux_control::run(&["capture-pane", "-p", "-t", &target])
                         .unwrap_or_default();
-                    let digest = {
-                        use std::hash::{Hash, Hasher};
-                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                        text.hash(&mut hasher);
-                        hasher.finish()
-                    };
-                    (session, classify(&text), digest)
+                    (session, classify(&text), activity_digest(&text))
                 })
                 .collect();
-            tx.send(AppEvent::Agents(AgentEvent::Screens(results)));
+            tx.send(AppEvent::Agents(AgentEvent::Screens(results, generation)));
         });
     }
 
@@ -576,16 +667,21 @@ impl App {
         let frame = self.agents.frame;
 
         // What each Claude window on forestui's tmux should show.
-        let mut desired: HashMap<String, (Option<Indicator>, Option<Indicator>)> = HashMap::new();
+        type Unseen = Option<(Indicator, String)>;
+        let mut desired: HashMap<String, (Option<Indicator>, Unseen)> = HashMap::new();
         for live in self.live_sessions.values() {
             let LivePlace::Window { window_id, .. } = &live.place else {
                 continue;
             };
             let indicator = self.agents.tracker.indicator(&live.session_id);
-            let unseen = self.agents.tracker.unseen(&live.session_id);
+            let unseen = self
+                .agents
+                .tracker
+                .unseen(&live.session_id)
+                .map(|flag| (flag, live.session_id.clone()));
             let slot = desired.entry(window_id.clone()).or_default();
             slot.0 = Indicator::most_urgent(slot.0.into_iter().chain(indicator));
-            slot.1 = slot.1.or(unseen);
+            slot.1 = slot.1.take().or(unseen);
         }
         // Just-opened windows the scan has not confirmed yet.
         self.agents.pending.retain(|window, opened| {
@@ -610,19 +706,21 @@ impl App {
             }
             let glyph = indicator.map_or("", |i| i.glyph(spinner, frame));
             let icon = ts::icon_value(*indicator, glyph);
-            if applied.icon != icon {
+            if applied.icon.as_deref() != Some(icon.as_str()) {
                 commands.push(ts::set_or_unset(window, ts::ICON, &icon));
-                applied.icon = icon;
+                applied.icon = Some(icon);
             }
             let plain = ts::glyph_value(*indicator, glyph);
-            if applied.glyph != plain {
+            if applied.glyph.as_deref() != Some(plain.as_str()) {
                 commands.push(ts::set_or_unset(window, ts::GLYPH, &plain));
-                applied.glyph = plain;
+                applied.glyph = Some(plain);
             }
-            if applied.unseen != *unseen {
-                let word = unseen.map_or("", ts::unseen_word);
-                commands.push(ts::set_or_unset(window, ts::UNSEEN, word));
-                applied.unseen = *unseen;
+            let value = unseen.as_ref().map_or(String::new(), |(flag, session)| {
+                ts::unseen_value(*flag, session)
+            });
+            if applied.unseen.as_deref() != Some(value.as_str()) {
+                commands.push(ts::set_or_unset(window, ts::UNSEEN, &value));
+                applied.unseen = Some(value);
             }
             for command in &commands {
                 send(command);
@@ -673,10 +771,24 @@ impl App {
             }
             self.agents.outer_prefix = Some(prefix);
         }
-        let progress = ts::progress(urgent);
+        let progress = if self.progress_enabled() {
+            ts::progress(urgent)
+        } else {
+            (0, 0)
+        };
         if progress != self.agents.progress {
             self.agents_send_progress(progress);
         }
+    }
+
+    /// Whether to send the outer terminal OSC 9;4 progress. A terminal that
+    /// does not know 9;4 can show any OSC 9 as a desktop notification — a
+    /// "4;3;0" toast every ten seconds — so "auto" only says yes for the
+    /// terminals known to draw it.
+    pub(super) fn progress_enabled(&self) -> bool {
+        self.settings
+            .agent_terminal_progress
+            .unwrap_or_else(progress_terminal_detected)
     }
 
     fn agents_send_progress(&mut self, progress: (u8, u8)) {
@@ -693,6 +805,7 @@ impl App {
     /// Unseen flags stay: they are how the next run shows a tick the user has
     /// not looked at yet. Waits (briefly) for tmux to acknowledge.
     pub(super) fn agents_release(&mut self) {
+        tmux_control::shutting_down();
         if !tmux_control::connected() {
             return;
         }
@@ -728,6 +841,28 @@ impl App {
         self.agents.applied.clear();
         self.agents.outer_sessions.clear();
     }
+}
+
+/// Whether forestui was started from a terminal known to draw OSC 9;4
+/// (Windows Terminal, Ghostty, ConEmu). Read from the environment the outer
+/// terminal handed down; over SSH it usually is not, which is what the
+/// Settings switch is for.
+fn progress_terminal_detected() -> bool {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    !var("WT_SESSION").is_empty()
+        || !var("ConEmuANSI").is_empty()
+        || var("TERM_PROGRAM").eq_ignore_ascii_case("ghostty")
+}
+
+/// A digest of what a pane shows *above* Claude's input box — what Claude
+/// itself is writing. The box and the status lines below it are left out:
+/// the user typing their next prompt is not Claude working.
+fn activity_digest(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let above = crate::agent_status::above_input_box(text).unwrap_or(text);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    above.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// A path as the filesystem spells it, so a symlinked forest and the
@@ -787,12 +922,19 @@ fn read_view(pane: &str) -> TmuxView {
     let clients = tmux_control::run(&[
         "list-clients",
         "-F",
-        "#{client_control_mode}\t#{session_id}\t#{client_flags}",
+        "#{client_pid}\t#{session_id}\t#{client_flags}",
     ])
     .unwrap_or_default();
     let focus_tracked = tmux_control::run(&["show-options", "-gv", "focus-events"])
         .is_some_and(|v| v.trim() == "on");
-    parse_view(&own_session, &own_group, &sessions, &clients, focus_tracked)
+    parse_view(
+        &own_session,
+        &own_group,
+        &sessions,
+        &clients,
+        tmux_control::own_client_pid(),
+        focus_tracked,
+    )
 }
 
 /// Pure form of [`read_view`], for testing.
@@ -801,6 +943,7 @@ pub fn parse_view(
     own_group: &str,
     sessions: &str,
     clients: &str,
+    own_client_pid: u32,
     focus_tracked: bool,
 ) -> TmuxView {
     let mut view = TmuxView::default();
@@ -821,11 +964,12 @@ pub fn parse_view(
     }
     for line in clients.lines() {
         let parts: Vec<&str> = line.split('\t').collect();
-        let [control, session, flags] = parts[..] else {
+        let [pid, session, flags] = parts[..] else {
             continue;
         };
-        // forestui's own connection is not anybody's screen.
-        if control == "1" {
+        // forestui's own connection is not anybody's screen. Other control
+        // clients are — iTerm2's `tmux -CC` is one, with a person behind it.
+        if pid.parse::<u32>().ok() == Some(own_client_pid) && own_client_pid != 0 {
             continue;
         }
         // Without focus tracking there is no way to know the terminal lost
@@ -843,27 +987,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_view_ignores_control_clients_and_unfocused_terminals() {
+    fn the_view_ignores_its_own_client_and_unfocused_terminals() {
         let view = parse_view(
             "$0",
             "forest",
-            "$0\t@1\tforest\n$1\t@4\tforest\n$2\t@9\t\n",
-            "1\t$0\tattached,focused,control-mode\n\
-             0\t$1\tattached,focused,UTF-8\n\
-             0\t$2\tattached,UTF-8\n",
+            "$0\t@1\tforest\n$1\t@4\tforest\n$2\t@9\t\n$3\t@5\t\n",
+            "4242\t$0\tattached,focused,control-mode\n\
+             100\t$1\tattached,focused,UTF-8\n\
+             101\t$2\tattached,UTF-8\n\
+             102\t$3\tattached,focused,control-mode\n",
+            4242,
             true,
+        );
+        assert!(
+            view.watched.contains("$3"),
+            "someone else's control client (iTerm2 -CC) is a person"
         );
         assert_eq!(view.group, vec!["$0".to_string(), "$1".to_string()]);
         assert_eq!(view.active.get("$1").map(String::as_str), Some("@4"));
         assert!(view.watched.contains("$1"));
-        assert!(!view.watched.contains("$0"), "a control client is nobody");
+        assert!(
+            !view.watched.contains("$0"),
+            "forestui's own client is nobody"
+        );
         assert!(
             !view.watched.contains("$2"),
             "an unfocused terminal is away"
         );
 
         // No focus tracking: attached means looking.
-        let view = parse_view("$2", "", "$2\t@9\t\n", "0\t$2\tattached,UTF-8\n", false);
+        let view = parse_view(
+            "$2",
+            "",
+            "$2\t@9\t\n",
+            "7\t$2\tattached,UTF-8\n",
+            4242,
+            false,
+        );
         assert!(view.watched.contains("$2"));
         assert_eq!(view.group, vec!["$2".to_string()]);
     }

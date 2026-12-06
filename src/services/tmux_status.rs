@@ -37,29 +37,68 @@ pub const OUTER: &str = "@forestui_outer";
 /// The window options a managed window carries a value for.
 const WINDOW_FORMATS: [&str; 2] = ["window-status-format", "window-status-current-format"];
 
-/// Insert `reference` before the window name in a status format. The name is
-/// `#W` or `#{window_name}`; a `##` is an escaped `#` and never a name. A
-/// format that never names the window gets the icon at the front.
+/// Insert `reference` before the window name in a status format.
+///
+/// Only a name at the format's top level counts — `#W`, `#{window_name}`, or
+/// a modified one like `#{=20:window_name}`. Inside a conditional or a
+/// comparison (`#{?window_zoomed_flag,#W+,#W}`,
+/// `#{?#{==:#{window_name},zsh},…}`) the icon would show only on one branch,
+/// or change what is compared. `##` is an escaped `#`, never a name. A
+/// format with no top-level name gets the icon at the front.
 pub fn inject(format: &str, reference: &str) -> String {
     let bytes = format.as_bytes();
+    let mut depth = 0usize;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'#' {
-            match bytes.get(i + 1) {
-                Some(b'#') => {
-                    i += 2;
-                    continue;
-                }
-                Some(b'W') => return splice(format, i, reference),
-                Some(b'{') if format[i..].starts_with("#{window_name}") => {
+        match (bytes[i], bytes.get(i + 1)) {
+            (b'#', Some(b'#')) => {
+                i += 2;
+                continue;
+            }
+            (b'#', Some(b'W')) if depth == 0 => return splice(format, i, reference),
+            (b'#', Some(b'{')) => {
+                if depth == 0 && names_window(&format[i..]) {
                     return splice(format, i, reference);
                 }
-                _ => {}
+                depth += 1;
+                i += 2;
+                continue;
             }
+            (b'}', _) if depth > 0 => depth -= 1,
+            _ => {}
         }
         i += 1;
     }
     format!("{reference}{format}")
+}
+
+/// Whether a `#{…}` starting at the front of `rest` is the window name,
+/// possibly behind modifiers: `#{window_name}`, `#{=20:window_name}`,
+/// `#{T:window_name}`.
+fn names_window(rest: &str) -> bool {
+    let Some(inner) = rest.strip_prefix("#{") else {
+        return false;
+    };
+    let mut depth = 1usize;
+    let mut end = None;
+    for (index, c) in inner.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(index);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return false;
+    };
+    let body = &inner[..end];
+    body == "window_name" || (!body.contains('{') && body.ends_with(":window_name"))
 }
 
 fn splice(format: &str, at: usize, reference: &str) -> String {
@@ -157,20 +196,26 @@ pub fn unset_window(window: &str, option: &str) -> Vec<String> {
         .to_vec()
 }
 
-/// The word persisted for an unseen flag, and back.
-pub fn unseen_word(flag: Indicator) -> &'static str {
-    match flag {
+/// The value persisted for an unseen flag: the kind and the session it was
+/// raised for, so a window that holds a different session by the time
+/// forestui restarts does not hand the tick to the wrong one.
+pub fn unseen_value(flag: Indicator, session: &str) -> String {
+    let kind = match flag {
         Indicator::Error => "error",
         _ => "done",
-    }
+    };
+    format!("{kind}:{session}")
 }
 
-pub fn unseen_from_word(word: &str) -> Option<Indicator> {
-    match word.trim() {
-        "done" => Some(Indicator::Done),
-        "error" => Some(Indicator::Error),
-        _ => None,
-    }
+/// The flag and session back out of [`unseen_value`].
+pub fn unseen_from_value(value: &str) -> Option<(Indicator, &str)> {
+    let (kind, session) = value.trim().split_once(':')?;
+    let flag = match kind {
+        "done" => Indicator::Done,
+        "error" => Indicator::Error,
+        _ => return None,
+    };
+    (!session.is_empty()).then_some((flag, session))
 }
 
 /// The ConEmu progress state (OSC 9;4) for the outer terminal tab, from the
@@ -208,6 +253,20 @@ mod tests {
         assert_eq!(inject(" #I:#[fg=red]#W ", "X"), " #I:#[fg=red]X#W ");
         // `##W` is an escaped hash followed by a literal W.
         assert_eq!(inject("##W #W", "X"), "##W X#W");
+        // Only a top-level name: not inside a conditional or a comparison.
+        assert_eq!(
+            inject("#{?window_zoomed_flag,#W+,#W} #I", "X"),
+            "X#{?window_zoomed_flag,#W+,#W} #I"
+        );
+        assert_eq!(
+            inject("#{?#{==:#{window_name},zsh},Z,} #I:#W", "X"),
+            "#{?#{==:#{window_name},zsh},Z,} #I:X#W"
+        );
+        // A modified name is still the name.
+        assert_eq!(
+            inject(" #I:#{=20:window_name} ", "X"),
+            " #I:X#{=20:window_name} "
+        );
         // No name at all: the icon leads.
         assert_eq!(inject(" #I ", "X"), "X #I ");
         assert_eq!(inject("", "X"), "X");
@@ -277,10 +336,14 @@ mod tests {
             "\x1bPtmux;\x1b\x1b]9;4;3;0\x07\x1b\\"
         );
         assert_eq!(
-            unseen_from_word(unseen_word(Indicator::Error)),
-            Some(Indicator::Error)
+            unseen_from_value(&unseen_value(Indicator::Error, "abc")),
+            Some((Indicator::Error, "abc"))
         );
-        assert_eq!(unseen_from_word("done\n"), Some(Indicator::Done));
-        assert_eq!(unseen_from_word(""), None);
+        assert_eq!(
+            unseen_from_value("done:s-1\n"),
+            Some((Indicator::Done, "s-1"))
+        );
+        assert_eq!(unseen_from_value("done"), None, "no session, no flag");
+        assert_eq!(unseen_from_value(""), None);
     }
 }

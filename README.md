@@ -141,12 +141,15 @@ in the tab's own colour on the active one), in front of the worktree in the
 sidebar, and on the session card. Your
 terminal's own tab gets it too: the window title carries the most urgent icon,
 and Windows Terminal and Ghostty show a progress ring/bar while anything works.
+That progress is *Auto* by default — on only when forestui can tell it is in
+one of those terminals, because others may show it as a notification. Over SSH
+it usually cannot tell; set *Tab progress* to *On* in Settings.
 
 "Looking" means the window is the active one in a terminal that has focus —
 a turn that finishes on the window in front of you leaves no `✓`, but one that
 finishes while you are in another app does.
 
-Settings → *Agent status* picks the spinner (half circle, quarter circle,
+Settings → *Theme · Agent status* picks the spinner (half circle, quarter circle,
 braille, dots, line, pulse, arrows or a static dot) and its speed (100, 200,
 300, 500, 1000 or 1500 ms; 500 by default). Every glyph is plain single-width Unicode; no Nerd Font is
 needed.

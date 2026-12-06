@@ -49,8 +49,11 @@ case "$event" in
   SessionStart | Notification) status=idle ;;
   UserPromptSubmit | PostToolUse | PostToolUseFailure | ElicitationResult) status=working ;;
   PermissionRequest)
-    tool=$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null)
-    if [ "$tool" = "AskUserQuestion" ]; then status=question; else status=permission; fi
+    if [ "$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null)" = "AskUserQuestion" ]; then
+      status=question
+    else
+      status=permission
+    fi
     ;;
   Elicitation) status=question ;;
   Stop) status=done ;;
@@ -62,40 +65,74 @@ mkdir -p "$dir" 2>/dev/null || exit 0
 
 # Hooks of one session can overlap — a PostToolUse was seen running after the
 # Stop of the same turn — so every read-decide-write happens under a lock.
-# mkdir is the one atomic primitive every shell and both platforms share.
+# mkdir is the one atomic primitive every shell and both platforms share. The
+# holder writes its pid inside, so a waiter can tell a lock that is merely
+# busy (a slow `ps` walk on a loaded machine) from one a killed hook left
+# behind: only a dead holder's lock is taken over. Giving up after ~5s loses
+# this one report, which beats two writers racing.
 lock="$dir/.$sid.lock"
+release() {
+  [ "$(cat "$lock/pid" 2>/dev/null)" = "$$" ] && rm -rf "$lock" 2>/dev/null
+}
+nap() { sleep 0.05 2>/dev/null || sleep 1; }
 tries=0
 until mkdir "$lock" 2>/dev/null; do
-  tries=$((tries + 1))
-  # A lock older than any hook could hold it is a crashed hook's; take it.
-  if [ "$tries" -ge 40 ]; then
+  holder=$(cat "$lock/pid" 2>/dev/null)
+  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
     rm -rf "$lock" 2>/dev/null
-    mkdir "$lock" 2>/dev/null || exit 0
-    break
+    continue
   fi
-  sleep 0.05
+  tries=$((tries + 1))
+  [ "$tries" -ge 100 ] && exit 0
+  nap
 done
-trap 'rmdir "$lock" 2>/dev/null' EXIT
+echo "$$" > "$lock/pid"
+# dash runs no EXIT trap on a signal, and Claude kills a hook it gives up on.
+trap release EXIT
+trap 'release; exit 1' INT TERM HUP
 
 current=""
 seq=0
+waiting=""
 if [ -f "$dir/$sid.json" ]; then
   current=$(jq -r '.status // empty' "$dir/$sid.json" 2>/dev/null)
   seq=$(jq -r '.seq // 0' "$dir/$sid.json" 2>/dev/null)
+  waiting=$(jq -r '.waiting_tool // empty' "$dir/$sid.json" 2>/dev/null)
   case "$seq" in '' | *[!0-9]*) seq=0 ;; esac
 fi
+tool=$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null)
 
 # Precedence. Work resuming after a tool says "working" only over a state it
-# can actually follow: waiting on the user (they answered), or working
-# already. A late one must never reopen a turn that ended — that is the
-# spinner that never stops.
+# can actually follow: waiting on the user (they answered). A late one must
+# never reopen a turn that ended — that is the spinner that never stops — and
+# a tool finishing *alongside* the one waiting for approval must not hide the
+# wait: only the waiting tool's own result ends it. (PermissionRequest carries
+# no tool_use_id to match on; the tool's name is the best key there is.)
 case "$event" in
-  PostToolUse | PostToolUseFailure | ElicitationResult)
+  PostToolUse | PostToolUseFailure)
     case "$current" in
       permission | question) ;;
       *) exit 0 ;;
     esac
+    if [ -n "$waiting" ] && [ "$tool" != "$waiting" ]; then
+      exit 0
+    fi
     ;;
+  ElicitationResult)
+    [ "$current" = "question" ] || exit 0
+    ;;
+  # A compaction restarts the session's bookkeeping in the middle of a turn:
+  # Claude is still working, so keep whatever it was doing.
+  SessionStart)
+    source=$(printf '%s' "$input" | jq -r '.source // empty' 2>/dev/null)
+    if [ "$source" = "compact" ] && [ -n "$current" ]; then
+      status="$current"
+    fi
+    ;;
+esac
+case "$event" in
+  PermissionRequest) waiting="$tool" ;;
+  *) [ "$status" = "permission" ] || [ "$status" = "question" ] || waiting="" ;;
 esac
 seq=$((seq + 1))
 
@@ -150,10 +187,13 @@ if [ -z "$found" ]; then
   cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)
 fi
 
-# Written whole then renamed, so forestui never reads half a file.
+# Written whole then renamed, so forestui never reads half a file. jq builds
+# the JSON, so any cwd — empty, quoted, with a newline — stays valid.
 tmp="$dir/.$sid.$$.tmp"
-printf '{"session_id":"%s","pid":%s,"tmux_pane":"%s","cwd":%s,"status":"%s","seq":%s}\n' \
-  "$sid" "$found" "$pane" "$(printf '%s' "$cwd" | jq -R .)" "$status" "$seq" \
+jq -n -c --arg sid "$sid" --argjson pid "$found" --arg pane "$pane" --arg cwd "$cwd" \
+  --arg status "$status" --argjson seq "$seq" --arg waiting "$waiting" \
+  '{session_id: $sid, pid: $pid, tmux_pane: $pane, cwd: $cwd, status: $status,
+    seq: $seq, waiting_tool: $waiting}' \
   > "$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; exit 0; }
 mv -f "$tmp" "$dir/$sid.json" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 

@@ -80,12 +80,16 @@ pub fn current_session() -> Option<String> {
     let clients = tmux(&[
         "list-clients",
         "-F",
-        // A control-mode client — forestui's own connection among them —
-        // is not a terminal anyone is looking at; its line comes out empty
-        // and the parse skips it. Counting it would make forestui's own
-        // commands the "most recent activity" and pin every new window to
-        // the session the connection happens to be attached to.
-        "#{?client_control_mode,,#{client_activity} #{session_id} #{session_group}}",
+        // forestui's own control connection is not a terminal anyone is
+        // looking at; its line comes out empty and the parse skips it.
+        // Counting it would make forestui's own commands the "most recent
+        // activity" and pin every new window to the session the connection
+        // happens to be attached to. Other control clients (iTerm2's
+        // `tmux -CC`) are real terminals and count.
+        &format!(
+            "#{{?#{{==:#{{client_pid}},{}}},,#{{client_activity}} #{{session_id}} #{{session_group}}}}",
+            crate::services::tmux_control::own_client_pid()
+        ),
     ])
     .unwrap_or_default();
     Some(most_active_in_group(&clients, &group, &own))

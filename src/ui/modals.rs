@@ -699,10 +699,9 @@ fn create_from_issue(frame: &mut Frame, modal: &CreateFromIssueModal, area: Rect
 // ------------------------------------------------------------------ Settings
 
 fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hits) {
-    // Three labelled controls, the custom-button, integration and agent-status
-    // sections, then the gap and the buttons. 36 rows in all, inside a
-    // 40-row terminal's 95%.
-    let rect = widgets::centered_rect(WIDE, CHROME + 30, area);
+    // Three labelled controls, the custom-button and integration sections,
+    // then the gap and the buttons.
+    let rect = widgets::centered_rect(WIDE, CHROME + 26, area);
     let mut column = dialog(frame, rect, "Settings", theme::title());
 
     let editor = EDITORS
@@ -730,16 +729,47 @@ fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hit
     );
 
     let theme_name = crate::theme::by_slug(modal.theme_slug).map_or("", |t| t.name);
-    column.line(frame, widgets::section("THEME"));
+    // The agent-status controls share the theme's row: a section of their own
+    // pushed the dialog to 36 rows, and on a terminal under ~38 rows that
+    // clipped Save and Cancel off the bottom. The style control animates at
+    // the chosen speed, so the dialog itself previews what both pickers chose.
+    let spinner = crate::agent_status::spinner(modal.agent_spinner);
+    let frame_now = crate::agent_status::frame_at(crate::util::epoch_ms(), modal.agent_spinner_ms);
+    let glyph = crate::agent_status::Indicator::Working.glyph(spinner, frame_now);
+    let progress = match modal.agent_terminal_progress {
+        None => "Auto",
+        Some(true) => "On",
+        Some(false) => "Off",
+    };
+    column.line(frame, widgets::section("THEME · AGENT STATUS"));
     column.controls(
         frame,
         hits,
-        vec![control(
-            &format!("{theme_name}…"),
-            modal.focus == SettingsModal::FOCUS_THEME,
-            theme::Variant::Normal,
-            SettingsModal::FOCUS_THEME,
-        )],
+        vec![
+            control(
+                &format!("{theme_name}…"),
+                modal.focus == SettingsModal::FOCUS_THEME,
+                theme::Variant::Normal,
+                SettingsModal::FOCUS_THEME,
+            ),
+            control(
+                &format!("{glyph} {}…", spinner.name),
+                modal.focus == SettingsModal::FOCUS_SPINNER,
+                theme::Variant::Normal,
+                SettingsModal::FOCUS_SPINNER,
+            ),
+            control(
+                &format!("{} ms…", modal.agent_spinner_ms),
+                modal.focus == SettingsModal::FOCUS_SPEED,
+                theme::Variant::Normal,
+                SettingsModal::FOCUS_SPEED,
+            ),
+            cycle(
+                &format!("Tab progress: {progress}"),
+                modal.focus == SettingsModal::FOCUS_PROGRESS,
+                SettingsModal::FOCUS_PROGRESS,
+            ),
+        ],
         false,
     );
 
@@ -777,31 +807,6 @@ fn settings(frame: &mut Frame, modal: &SettingsModal, area: Rect, hits: &mut Hit
                 modal.remote_control,
                 modal.focus == SettingsModal::FOCUS_REMOTE_CONTROL,
                 SettingsModal::FOCUS_REMOTE_CONTROL,
-            ),
-        ],
-        false,
-    );
-    // The style control animates at the chosen speed, so the dialog itself is
-    // the preview of what both pickers chose.
-    let spinner = crate::agent_status::spinner(modal.agent_spinner);
-    let frame_now = crate::agent_status::frame_at(crate::util::epoch_ms(), modal.agent_spinner_ms);
-    let glyph = crate::agent_status::Indicator::Working.glyph(spinner, frame_now);
-    column.line(frame, widgets::section("AGENT STATUS"));
-    column.controls(
-        frame,
-        hits,
-        vec![
-            control(
-                &format!("{glyph} {}…", spinner.name),
-                modal.focus == SettingsModal::FOCUS_SPINNER,
-                theme::Variant::Normal,
-                SettingsModal::FOCUS_SPINNER,
-            ),
-            control(
-                &format!("{} ms…", modal.agent_spinner_ms),
-                modal.focus == SettingsModal::FOCUS_SPEED,
-                theme::Variant::Normal,
-                SettingsModal::FOCUS_SPEED,
             ),
         ],
         false,
@@ -1645,6 +1650,8 @@ mod tests {
             ("│ ◂ Vim (tmux) ▸ │", SettingsModal::FOCUS_EDITOR),
             ("feat/", SettingsModal::FOCUS_PREFIX),
             ("│ Forest Dark… │", SettingsModal::FOCUS_THEME),
+            ("│ 500 ms… │", SettingsModal::FOCUS_SPEED),
+            ("Tab progress: Auto", SettingsModal::FOCUS_PROGRESS),
             ("│ Manage Custom Buttons... │", SettingsModal::FOCUS_MANAGE),
             (
                 "│ Manage Integration... │",

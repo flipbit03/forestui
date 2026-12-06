@@ -35,7 +35,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -63,11 +63,32 @@ type Waiter = Option<mpsc::Sender<Reply>>;
 /// How long an ordinary call waits for its reply. tmux answers in
 /// milliseconds; this only bounds a server that has stopped reading.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// The same bound once forestui is on its way out: exit must not hang on a
+/// server that stopped answering.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The oldest tmux whose control mode has everything this needs:
+/// `attach-session -f` and `refresh-client -B` both arrived in 3.2.
+const MIN_TMUX: (u32, u32) = (3, 2);
+
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+/// Set when the tmux on `PATH` is older than [`MIN_TMUX`]: every call then
+/// starts its own `tmux` process, exactly as forestui did before control
+/// mode, so an old tmux still gets a working forestui (without agent status).
+static LEGACY: AtomicBool = AtomicBool::new(false);
+/// The pid of the current connection's `tmux -C` client — how forestui tells
+/// its own control client from somebody else's (iTerm2's `tmux -CC` is a
+/// control client too, and a person is looking at it).
+static OWN_CLIENT_PID: AtomicU32 = AtomicU32::new(0);
 
 /// One live connection.
 pub struct Control {
     inner: Mutex<Inner>,
     pending: Arc<Mutex<VecDeque<Waiter>>>,
+    /// Set by the reader once tmux's output ended, under the `pending` lock:
+    /// a command written after that would wait out its whole timeout for a
+    /// reply nobody will ever deliver.
+    dead: Arc<AtomicBool>,
 }
 
 struct Inner {
@@ -82,23 +103,113 @@ fn current_cell() -> &'static RwLock<Option<Arc<Control>>> {
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Attach a control client to the session `target` lives in — a pane id
-/// works, and is what lets a reconnect land wherever forestui's own window
-/// is *now*. Replaces any previous connection. Events are handed to
-/// `on_notice` from the reader thread. Returns the new generation, or `None`
-/// when tmux could not be started.
-pub fn connect(target: &str, on_notice: impl Fn(Notice) + Send + 'static) -> Option<u64> {
-    // The same gate as every other tmux call: a test must never reach the
-    // developer's real tmux server.
+/// Whether the tmux on `PATH` is too old for control mode, in which case every
+/// call runs its own process and there is no connection to make.
+pub fn legacy() -> bool {
+    LEGACY.load(Ordering::SeqCst)
+}
+
+/// Decide once, at startup, whether this tmux can carry the connection.
+/// Returns the version string when it cannot.
+pub fn check_version() -> Option<String> {
     if cfg!(test) {
         return None;
     }
+    let output = Command::new("tmux").arg("-V").output().ok()?;
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    match parse_version(&version) {
+        Some(found) if found < MIN_TMUX => {
+            LEGACY.store(true, Ordering::SeqCst);
+            Some(version)
+        }
+        // Unparseable (`tmux next-3.5`, a distro suffix): assume a current
+        // build rather than giving up the connection.
+        _ => None,
+    }
+}
+
+/// `tmux 3.4` → `(3, 4)`; `tmux 3.3a` → `(3, 3)`; `tmux next-3.5` → `(3, 5)`.
+fn parse_version(text: &str) -> Option<(u32, u32)> {
+    let number = text.rsplit([' ', '-']).next()?;
+    let mut parts = number.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor: String = parts
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some((major, minor.parse().ok()?))
+}
+
+/// The pid of forestui's own control client, `0` when there is none.
+pub fn own_client_pid() -> u32 {
+    OWN_CLIENT_PID.load(Ordering::SeqCst)
+}
+
+/// From here on, every call waits at most [`SHUTDOWN_TIMEOUT`].
+pub fn shutting_down() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+}
+
+/// Attach a control client to the session forestui's own pane (`pane`) is
+/// in *now* — which is what lets a reconnect follow the window wherever it
+/// went. Replaces any previous connection. Events are handed to `on_notice`
+/// from the reader thread. Returns the new generation, or `None` when tmux
+/// could not be started.
+pub fn connect(pane: &str, on_notice: impl Fn(Notice) + Send + 'static) -> Option<u64> {
+    // The same gate as every other tmux call: a test must never reach the
+    // developer's real tmux server.
+    if cfg!(test) || legacy() {
+        return None;
+    }
+    let target = attach_target(pane)?;
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    let control = Control::start(target, generation, on_notice)?;
+    let control = Control::start(&target, generation, on_notice)?;
     if let Ok(mut current) = current_cell().write() {
         *current = Some(control);
     }
     Some(generation)
+}
+
+/// The session to attach to, as a session id. Never the pane itself: an
+/// attach targeting a pane also makes that pane's window the session's
+/// current one, so every reconnect would yank the user's terminal over to
+/// forestui's window. In a session group the group's own base session is
+/// preferred — it is the one `destroy-unattached keep-last` spares, so a
+/// control client parked on it cannot keep a closed terminal's session alive.
+/// Resolved with one-off processes: there is no connection yet to ask.
+fn attach_target(pane: &str) -> Option<String> {
+    let ask = |args: &[&str]| -> Option<String> {
+        let output = Command::new("tmux").args(args).output().ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).to_string())
+    };
+    let own = ask(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{session_id}\t#{session_group}",
+    ])?;
+    let (session, group) = own
+        .trim_end()
+        .split_once('\t')
+        .unwrap_or((own.trim_end(), ""));
+    if session.is_empty() {
+        return None;
+    }
+    if !group.is_empty()
+        && let Some(sessions) = ask(&["list-sessions", "-F", "#{session_id}\t#{session_name}"])
+        && let Some(base) = sessions
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find(|(_, name)| *name == group)
+    {
+        return Some(base.0.to_string());
+    }
+    Some(session.to_string())
 }
 
 /// Drop the connection with this generation, if it is still the current one.
@@ -131,6 +242,14 @@ pub fn run(args: &[&str]) -> Option<String> {
 /// [`run`] with an explicit wait, for the exit path, which must not hang on
 /// a server that stopped answering.
 pub fn run_within(args: &[&str], timeout: Duration) -> Option<String> {
+    if legacy() {
+        return run_process(args);
+    }
+    let timeout = if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        timeout.min(SHUTDOWN_TIMEOUT)
+    } else {
+        timeout
+    };
     let control = current()?;
     let lines = control.query(&command_line(args), timeout).ok()?;
     Some(join_output(&lines))
@@ -140,9 +259,26 @@ pub fn run_within(args: &[&str], timeout: Duration) -> Option<String> {
 /// stream of icon and spinner updates, where nobody needs the answer and
 /// waiting would only slow the loop.
 pub fn send(args: &[&str]) {
+    if legacy() {
+        // Nothing streams to an old tmux: agent status is off there.
+        return;
+    }
     if let Some(control) = current() {
         control.write(&command_line(args), None);
     }
+}
+
+/// One `tmux` process per call — the pre-control-mode behaviour, kept for a
+/// tmux too old for the connection.
+fn run_process(args: &[&str]) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let output = Command::new("tmux").args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 /// The command as one line of tmux's command language, every word quoted.
@@ -169,10 +305,16 @@ impl Control {
         generation: u64,
         on_notice: impl Fn(Notice) + Send + 'static,
     ) -> Option<Arc<Control>> {
+        // `-E`: an attach otherwise copies this process's environment into
+        // the session (`update-environment`). forestui's environment is
+        // whatever it started with, so a reconnect after the user's
+        // `tmux attach -d` over a fresh SSH connection would put back the
+        // dead `SSH_AUTH_SOCK` and `DISPLAY` for every window opened after.
         let mut child = Command::new("tmux")
             .args([
                 "-C",
                 "attach-session",
+                "-E",
                 "-f",
                 "no-output,ignore-size",
                 "-t",
@@ -185,8 +327,11 @@ impl Control {
             .ok()?;
         let stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
+        OWN_CLIENT_PID.store(child.id(), Ordering::SeqCst);
         let pending: Arc<Mutex<VecDeque<Waiter>>> = Arc::default();
         let reader_pending = pending.clone();
+        let dead = Arc::new(AtomicBool::new(false));
+        let reader_dead = dead.clone();
         std::thread::spawn(move || {
             let mut parser = Parser::default();
             let mut reader = BufReader::new(stdout);
@@ -214,8 +359,11 @@ impl Control {
                     None => {}
                 }
             }
-            // Whoever is still waiting gets an answer rather than a hang.
+            // Whoever is still waiting gets an answer rather than a hang —
+            // and nobody may queue behind them: `dead` is set under the
+            // same lock `write` checks it under.
             if let Ok(mut queue) = reader_pending.lock() {
+                reader_dead.store(true, Ordering::SeqCst);
                 for waiter in queue.drain(..).flatten() {
                     let _ = waiter.send(Err("tmux control client ended".into()));
                 }
@@ -225,6 +373,7 @@ impl Control {
         Some(Arc::new(Control {
             inner: Mutex::new(Inner { stdin, child }),
             pending,
+            dead,
         }))
     }
 
@@ -250,6 +399,12 @@ impl Control {
         let Ok(mut queue) = self.pending.lock() else {
             return;
         };
+        if self.dead.load(Ordering::SeqCst) {
+            if let Some(waiter) = waiter {
+                let _ = waiter.send(Err("tmux control client ended".into()));
+            }
+            return;
+        }
         if writeln!(inner.stdin, "{command}").is_ok() && inner.stdin.flush().is_ok() {
             queue.push_back(waiter);
         } else if let Some(waiter) = waiter {
@@ -293,16 +448,21 @@ enum Parsed {
 /// The line protocol, apart from any pipe, so it can be tested.
 #[derive(Debug, Default)]
 struct Parser {
-    /// Inside a reply block: whether it answers our own command, and the
-    /// lines so far.
-    block: Option<(bool, Vec<String>)>,
+    /// Inside a reply block: whether it answers our own command, the
+    /// `<time> <number>` its `%begin` carried, and the lines so far.
+    block: Option<(bool, String, Vec<String>)>,
 }
 
 impl Parser {
     fn feed(&mut self, line: &str) -> Option<Parsed> {
-        if let Some((ours, lines)) = &mut self.block {
-            let end = line.starts_with("%end ");
-            if end || line.starts_with("%error ") {
+        if let Some((ours, tag, lines)) = &mut self.block {
+            // tmux does not escape command output, and `capture-pane` returns
+            // whatever a pane shows — a line reading `%end …` included. Only
+            // the guard line carrying this block's own time and number ends
+            // it; anything else is reply data.
+            let end = guard(line, "%end ").is_some_and(|t| t == tag.as_str());
+            let error = guard(line, "%error ").is_some_and(|t| t == tag.as_str());
+            if end || error {
                 let ours = *ours;
                 let lines = std::mem::take(lines);
                 self.block = None;
@@ -320,7 +480,8 @@ impl Parser {
         }
         if let Some(rest) = line.strip_prefix("%begin ") {
             let ours = rest.split(' ').nth(2) == Some("1");
-            self.block = Some((ours, Vec::new()));
+            let tag = guard(line, "%begin ").unwrap_or_default().to_string();
+            self.block = Some((ours, tag, Vec::new()));
             return None;
         }
         if line == "%exit" || line.starts_with("%exit ") {
@@ -328,6 +489,15 @@ impl Parser {
         }
         notice(line).map(Parsed::Notice)
     }
+}
+
+/// The `<time> <number>` of a `%begin`/`%end`/`%error` guard line.
+fn guard<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(prefix)?;
+    let mut words = rest.splitn(3, ' ');
+    let time = words.next()?;
+    let number = words.next()?;
+    Some(&rest[..time.len() + 1 + number.len()])
 }
 
 fn notice(line: &str) -> Option<Notice> {
@@ -420,6 +590,46 @@ mod tests {
                 Parsed::Exit,
             ]
         );
+    }
+
+    /// Pane text captured into a reply can contain guard-looking lines; only
+    /// the block's own `%end` closes it, so replies stay matched to callers.
+    #[test]
+    fn only_the_matching_guard_ends_a_reply() {
+        let mut parser = Parser::default();
+        let parsed = feed_all(
+            &mut parser,
+            "%begin 100 7 1\n\
+             %end 1 2 1\n\
+             %begin 1 3 1\n\
+             %error 9 9 1\n\
+             %end 100 7 1\n\
+             %begin 101 8 1\n\
+             next\n\
+             %end 101 8 1\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                Parsed::Reply(Ok(vec![
+                    "%end 1 2 1".into(),
+                    "%begin 1 3 1".into(),
+                    "%error 9 9 1".into()
+                ])),
+                Parsed::Reply(Ok(vec!["next".into()])),
+            ]
+        );
+    }
+
+    #[test]
+    fn tmux_versions_parse() {
+        assert_eq!(parse_version("tmux 3.4"), Some((3, 4)));
+        assert_eq!(parse_version("tmux 3.3a"), Some((3, 3)));
+        assert_eq!(parse_version("tmux 3.1c"), Some((3, 1)));
+        assert_eq!(parse_version("tmux next-3.5"), Some((3, 5)));
+        assert_eq!(parse_version("tmux 2.7"), Some((2, 7)));
+        assert_eq!(parse_version("garbage"), None);
+        assert!((3, 1) < MIN_TMUX && (3, 2) >= MIN_TMUX && (4, 0) > MIN_TMUX);
     }
 
     /// A reply line that looks like a notification is still reply data:
