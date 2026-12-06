@@ -79,7 +79,8 @@ if [ -n "$CLEANUP" ]; then
     exit 2
   fi
   resolved="$(cd "$CLEANUP" && pwd -P)"
-  if ! printf '%s' "$resolved" | grep -Eq '^/tmp/fui-sandbox\.[A-Za-z0-9]{6}$' \
+  # macOS resolves /tmp to /private/tmp.
+  if ! printf '%s' "$resolved" | grep -Eq '^(/private)?/tmp/fui-sandbox\.[A-Za-z0-9]{6}$' \
     || [ ! -O "$resolved" ] || [ ! -f "$resolved/$MARKER" ] || [ -L "$resolved/tmux" ]; then
     echo "not a sandbox: $CLEANUP" >&2
     exit 2

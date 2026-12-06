@@ -61,7 +61,11 @@ cleanup() {
   # forestui inside it, ticking away — with its socket about to be deleted.
   # Stop it first, through tu and on this fixture's own TMUX_TMPDIR, so
   # nothing outlives the sweep.
-  tu run --name "$SESS-kill" --env TMUX_TMPDIR="$TMUXDIR" -- tmux kill-server >/dev/null 2>&1
+  # The socket is named outright and TMUX/TMUX_PANE are stripped: tmux reads
+  # $TMUX before TMUX_TMPDIR, so a tu daemon started from inside tmux would
+  # otherwise aim kill-server at the developer's own live server.
+  tu run --name "$SESS-kill" -- env -u TMUX -u TMUX_PANE \
+    tmux -S "$TMUXDIR/tmux-$(id -u)/default" kill-server >/dev/null 2>&1
   sleep 1
   tu kill --name "$SESS-kill" >/dev/null 2>&1
   rm -rf "$TMUXDIR" "$ROOT"

@@ -657,6 +657,17 @@ mod tests {
         );
         assert!(!lock.exists(), "the taken-over lock is released too");
 
+        // A lock whose holder died before writing its pid is taken over too,
+        // after a short wait — not waited out on every hook forever.
+        std::fs::create_dir_all(&lock).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(report("Stop", r#"{"session_id":"beat-1"}"#).status, "done");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "a pid-less lock must be taken over"
+        );
+        assert!(!lock.exists());
+
         // No cwd in the input at all still writes valid JSON.
         run("SessionStart", r#"{"session_id":"beat-2"}"#, None);
         let raw = std::fs::read_to_string(live.join("beat-2.json")).expect("written");

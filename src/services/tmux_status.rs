@@ -51,7 +51,9 @@ pub fn inject(format: &str, reference: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         match (bytes[i], bytes.get(i + 1)) {
-            (b'#', Some(b'#')) => {
+            // `##`, `#}` and `#,` are tmux's escapes: a literal character,
+            // never a name and never the end of a `#{…}`.
+            (b'#', Some(b'#' | b'}' | b',')) => {
                 i += 2;
                 continue;
             }
@@ -262,6 +264,8 @@ mod tests {
             inject("#{?#{==:#{window_name},zsh},Z,} #I:#W", "X"),
             "#{?#{==:#{window_name},zsh},Z,} #I:X#W"
         );
+        // Escaped braces and commas do not end a conditional early.
+        assert_eq!(inject("#{?f,#},x}#W", "X"), "#{?f,#},x}X#W");
         // A modified name is still the name.
         assert_eq!(
             inject(" #I:#{=20:window_name} ", "X"),

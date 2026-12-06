@@ -994,9 +994,12 @@ pub fn parse_view(
         let [pid, session, flags] = parts[..] else {
             continue;
         };
-        // forestui's own connection is not anybody's screen. Other control
-        // clients are — iTerm2's `tmux -CC` is one, with a person behind it.
-        if pid.parse::<u32>().ok() == Some(own_client_pid) && own_client_pid != 0 {
+        // forestui's connections are nobody's screen — its own, and another
+        // forestui's on the same server (a second forest, a dev build beside
+        // the real one). They all attach with `no-output`; iTerm2's
+        // `tmux -CC` does not, and has a person behind it.
+        let is_own = pid.parse::<u32>().ok() == Some(own_client_pid) && own_client_pid != 0;
+        if is_own || flags.split(',').any(|f| f == "no-output") {
             continue;
         }
         // Without focus tracking there is no way to know the terminal lost
@@ -1022,9 +1025,14 @@ mod tests {
             "4242\t$0\tattached,focused,control-mode\n\
              100\t$1\tattached,focused,UTF-8\n\
              101\t$2\tattached,UTF-8\n\
-             102\t$3\tattached,focused,control-mode\n",
+             102\t$3\tattached,focused,control-mode\n\
+             103\t$4\tattached,focused,control-mode,ignore-size,no-output\n",
             4242,
             true,
+        );
+        assert!(
+            !view.watched.contains("$4"),
+            "another forestui's connection is nobody either"
         );
         assert!(
             view.watched.contains("$3"),

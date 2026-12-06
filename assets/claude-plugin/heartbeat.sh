@@ -75,12 +75,31 @@ release() {
   [ "$(cat "$lock/pid" 2>/dev/null)" = "$$" ] && rm -rf "$lock" 2>/dev/null
 }
 nap() { sleep 0.05 2>/dev/null || sleep 1; }
+# Taking a dead lock over is a rename to a name only this waiter uses: of two
+# waiters that both found the same dead holder, exactly one rename succeeds,
+# so neither can delete the lock the other has just taken.
+take_over() {
+  mv "$lock" "$lock.dead.$$" 2>/dev/null && rm -rf "$lock.dead.$$" 2>/dev/null
+}
 tries=0
+nopid=0
 until mkdir "$lock" 2>/dev/null; do
   holder=$(cat "$lock/pid" 2>/dev/null)
-  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
-    rm -rf "$lock" 2>/dev/null
-    continue
+  if [ -n "$holder" ]; then
+    nopid=0
+    if ! kill -0 "$holder" 2>/dev/null; then
+      take_over
+      continue
+    fi
+  else
+    # A live holder writes its pid right after taking the lock. Still none
+    # after ~1s: the holder died in between (killed, disk full).
+    nopid=$((nopid + 1))
+    if [ "$nopid" -ge 20 ]; then
+      take_over
+      nopid=0
+      continue
+    fi
   fi
   tries=$((tries + 1))
   [ "$tries" -ge 100 ] && exit 0

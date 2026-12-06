@@ -115,8 +115,18 @@ pub fn check_version() -> Option<String> {
     if cfg!(test) {
         return None;
     }
-    let output = Command::new("tmux").arg("-V").output().ok()?;
-    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // The running server's version is what matters, not the client binary on
+    // PATH; `-V` is the fallback for a server that will not answer.
+    let ask = |args: &[&str]| -> Option<String> {
+        let output = Command::new("tmux").args(args).output().ok()?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !text.is_empty()).then_some(text)
+    };
+    // A server too old to know `#{version}` prints no number at all; that
+    // must fall through to `-V`, not read as "unknown, assume current".
+    let version = ask(&["display-message", "-p", "tmux #{version}"])
+        .filter(|text| parse_version(text).is_some())
+        .or_else(|| ask(&["-V"]))?;
     match parse_version(&version) {
         Some(found) if found < MIN_TMUX => {
             LEGACY.store(true, Ordering::SeqCst);
@@ -200,14 +210,22 @@ fn attach_target(pane: &str) -> Option<String> {
     if session.is_empty() {
         return None;
     }
+    // The group keeps its name after its base session is renamed or killed,
+    // so the base must also still *be in* the group — not merely share the
+    // name with some unrelated session.
     if !group.is_empty()
-        && let Some(sessions) = ask(&["list-sessions", "-F", "#{session_id}\t#{session_name}"])
-        && let Some(base) = sessions
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .find(|(_, name)| *name == group)
+        && let Some(sessions) = ask(&[
+            "list-sessions",
+            "-F",
+            "#{session_id}\t#{session_name}\t#{session_group}",
+        ])
+        && let Some(base) = sessions.lines().find_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let (id, name, in_group) = (parts.next()?, parts.next()?, parts.next()?);
+            (name == group && in_group == group).then(|| id.to_string())
+        })
     {
-        return Some(base.0.to_string());
+        return Some(base);
     }
     Some(session.to_string())
 }

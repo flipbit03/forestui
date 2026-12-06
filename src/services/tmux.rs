@@ -86,8 +86,10 @@ pub fn current_session() -> Option<String> {
         // activity" and pin every new window to the session the connection
         // happens to be attached to. Other control clients (iTerm2's
         // `tmux -CC`) are real terminals and count.
+        // Any forestui's connection — its own or another forest's — attaches
+        // with `no-output`; iTerm2's `-CC` does not.
         &format!(
-            "#{{?#{{==:#{{client_pid}},{}}},,#{{client_activity}} #{{session_id}} #{{session_group}}}}",
+            "#{{?#{{||:#{{==:#{{client_pid}},{}}},#{{m:*no-output*,#{{client_flags}}}}}},,#{{client_activity}} #{{session_id}} #{{session_group}}}}",
             crate::services::tmux_control::own_client_pid()
         ),
     ])
