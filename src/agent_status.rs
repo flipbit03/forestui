@@ -426,14 +426,6 @@ impl Tracker {
         )
     }
 
-    /// Whether any session is spinning, which is what makes a spinner frame
-    /// worth drawing.
-    pub fn any_working(&self) -> bool {
-        self.effective
-            .values()
-            .any(|state| *state == AgentState::Working)
-    }
-
     /// Whether anything could need a "seen" decision soon: a session working
     /// or waiting (it may finish), or one already flagged.
     pub fn watching(&self) -> bool {
@@ -588,7 +580,6 @@ mod tests {
 
         assert!(t.observe("s", AgentState::Working, 2, false));
         assert_eq!(t.indicator("s"), Some(Indicator::Working));
-        assert!(t.any_working());
 
         assert!(t.observe("s", AgentState::Permission, 3, false));
         assert_eq!(t.indicator("s"), Some(Indicator::Permission));
@@ -596,7 +587,6 @@ mod tests {
         t.observe("s", AgentState::Working, 4, false);
         assert!(t.observe("s", AgentState::Done, 5, false));
         assert_eq!(t.indicator("s"), Some(Indicator::Done));
-        assert!(!t.any_working());
 
         // Claude's idle notice arrives later; the tick stays.
         assert!(!t.observe("s", AgentState::Idle, 6, false));

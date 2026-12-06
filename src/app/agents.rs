@@ -553,9 +553,10 @@ impl App {
         }
         if frame != self.agents.frame {
             self.agents.frame = frame;
-            // A working session's own tmux tab animates in every slot, so a
-            // frame is due whenever anything works.
-            changed |= self.agents.tracker.any_working();
+            // A working session's own tmux tab, or its card, animates in
+            // every slot, so a frame is due whenever something forestui
+            // displays is working.
+            changed |= self.agents_spinner_visible();
         }
         if changed {
             self.agents_sync();
@@ -584,15 +585,33 @@ impl App {
         }
     }
 
-    /// Whether any summary has more than one state to rotate through. A
-    /// summary covers a subset of the live sessions, so fewer than two
-    /// distinct states among them all means nothing rotates anywhere.
-    fn agents_rotating(&self) -> bool {
-        let all = self
-            .live_sessions
+    /// The indicators of the live sessions forestui draws somewhere: those in
+    /// a window on its tmux (their tab, the outer title) and those a sidebar
+    /// row owns (the row, its cards). A session running elsewhere under no
+    /// tracked repository shows nowhere.
+    fn agents_displayed(&self) -> impl Iterator<Item = Indicator> + '_ {
+        self.live_sessions
             .values()
-            .filter_map(|live| self.agents.tracker.indicator(&live.session_id));
-        Indicator::rotation(all).len() > 1
+            .filter(|live| {
+                matches!(live.place, LivePlace::Window { .. })
+                    || self.agents.owners.contains_key(&live.session_id)
+            })
+            .filter_map(|live| self.agents.tracker.indicator(&live.session_id))
+    }
+
+    /// Whether a rotation slot change may show anything new: some summary has
+    /// two or more states to rotate through. Every summary covers a subset of
+    /// the displayed sessions, so fewer than two distinct states among them
+    /// means nothing rotates; two or more may still sit on separate rows, so
+    /// this can say yes when nothing moves — a once-a-second repaint at worst.
+    pub(super) fn agents_rotating(&self) -> bool {
+        Indicator::rotation(self.agents_displayed()).len() > 1
+    }
+
+    /// Whether a spinner frame change may show anything new.
+    pub(super) fn agents_spinner_visible(&self) -> bool {
+        self.agents_displayed()
+            .any(|indicator| indicator == Indicator::Working)
     }
 
     fn agents_check_screens(&mut self) {
@@ -720,9 +739,9 @@ impl App {
                 .unseen(&live.session_id)
                 .map(|flag| (flag, live.session_id.clone()));
             everywhere.extend(indicator);
-            let slot = desired.entry(window_id.clone()).or_default();
-            slot.0 = Indicator::most_urgent(slot.0.into_iter().chain(indicator));
-            slot.1 = slot.1.take().or(unseen);
+            let want = desired.entry(window_id.clone()).or_default();
+            want.0 = Indicator::most_urgent(want.0.into_iter().chain(indicator));
+            want.1 = want.1.take().or(unseen);
         }
         // Just-opened windows the scan has not confirmed yet.
         self.agents.pending.retain(|window, opened| {
@@ -1061,6 +1080,66 @@ pub fn parse_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tick's two gates: a rotation slot is pushed when the displayed
+    /// sessions hold two or more states — spinner or not — and a spinner
+    /// frame only when something displayed is working. A session running
+    /// elsewhere under no tracked repository shows nowhere and moves neither.
+    #[tokio::test]
+    async fn the_tick_pushes_slots_and_frames_only_when_they_show() {
+        use crate::agent_status::AgentState;
+        use crate::services::live::LiveSession;
+        let (_dir, mut app) = crate::app::test_support::app_with_fixture();
+        let window = |id: &str| LivePlace::Window {
+            window_id: id.into(),
+            window_name: id.into(),
+        };
+        let add = |app: &mut App, id: &str, place: LivePlace, states: &[AgentState]| {
+            app.live_sessions
+                .insert(id.into(), LiveSession::new(id, place));
+            for (seq, state) in states.iter().enumerate() {
+                app.agents
+                    .tracker
+                    .observe(id, *state, seq as u64 + 1, false);
+            }
+        };
+        assert!(!app.agents_rotating());
+        assert!(!app.agents_spinner_visible());
+
+        // ! alone: steady, nothing animates.
+        add(
+            &mut app,
+            "ask",
+            window("@1"),
+            &[AgentState::Working, AgentState::Permission],
+        );
+        assert!(!app.agents_rotating());
+        assert!(!app.agents_spinner_visible());
+
+        // ! + ✓ with nothing working still rotates.
+        add(
+            &mut app,
+            "fin",
+            window("@2"),
+            &[AgentState::Working, AgentState::Done],
+        );
+        assert!(app.agents_rotating(), "! ⇄ ✓ needs no spinner to move");
+        assert!(!app.agents_spinner_visible());
+
+        // Working elsewhere, owned by no row: drawn nowhere.
+        add(
+            &mut app,
+            "far",
+            LivePlace::Elsewhere { pid: 1 },
+            &[AgentState::Working],
+        );
+        assert!(!app.agents_spinner_visible(), "nothing shows that spinner");
+
+        // Owned by a row, it shows there.
+        let row = app.state.repositories()[0].id;
+        app.agents.owners.insert("far".into(), row);
+        assert!(app.agents_spinner_visible());
+    }
 
     #[test]
     fn the_view_ignores_its_own_client_and_unfocused_terminals() {

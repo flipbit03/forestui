@@ -469,8 +469,9 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   compared.
 - **Animation.** The frame is derived from the wall clock
   (`agent_status::frame_at`), so every surface shows the same frame; a new
-  frame is pushed only while something is working — a working session's own
-  tab animates in every slot. A new rotation slot is pushed (and repainted)
+  frame is pushed only while a session forestui displays (in a window on its
+  tmux, or owned by a sidebar row) is working — that session's own tab or
+  card animates in every slot. A new rotation slot is pushed (and repainted)
   only when some summary has two or more states to rotate through, which
   includes `!` ⇄ `✓` with nothing working. The engine has its own
   50ms tick (`AgentEvent::Tick`) so a 100ms spinner never skips or repeats a
