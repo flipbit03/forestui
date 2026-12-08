@@ -185,7 +185,8 @@ pub struct Agents {
     screen_digests: HashMap<String, u64>,
     /// The tag of every window forestui opened on this tmux, by window id:
     /// filled as forestui opens windows and from the seed at every connect,
-    /// emptied as windows close. A tagged window is always managed — its tab
+    /// emptied by reads of the windows that exist (after a close notice, and
+    /// after every seed). A tagged window is always managed — its tab
     /// shows the tag whether or not Claude runs in it — so a just-opened
     /// Claude window has its look before the live scan sees Claude start.
     tags: HashMap<String, String>,
@@ -196,6 +197,10 @@ pub struct Agents {
     /// arrived meanwhile and asks for one more.
     windows_in_flight: bool,
     windows_recheck: bool,
+    /// Windows a close notice named, and when, until a read says whether
+    /// they are gone. Left alone meanwhile: a closed window would only be
+    /// sent options it can no longer take.
+    closing: HashMap<String, Instant>,
 }
 
 impl Agents {
@@ -271,10 +276,11 @@ impl App {
         // A new connection knows nothing of what the old one set; resending
         // everything is cheap and idempotent.
         agents.applied.clear();
-        // Re-read from the seed below: windows that closed while forestui
-        // was not connected sent no notice.
-        agents.tags.clear();
-        agents.tagged_at.clear();
+        // The tags are kept — clearing them would draw every live tab
+        // untagged until the seed answers — and reconciled by the window
+        // read that follows the seed: windows that closed while forestui was
+        // not connected sent no notice. A read the old connection had in
+        // flight will be dropped, so it no longer counts.
         agents.windows_in_flight = false;
         agents.windows_recheck = false;
         agents.outer_sessions.clear();
@@ -414,25 +420,28 @@ impl App {
             // tmux forestui no longer talks to (an empty view would make
             // every window "unseen"): dropped, and the in-flight flag stays
             // with the current connection's own request.
-            AgentEvent::Windows { generation, .. }
-                if self.agents.generation != Some(generation) =>
-            {
-                self.agents.windows_in_flight = false;
-            }
             AgentEvent::View(_, generation)
             | AgentEvent::Seed { generation, .. }
+            | AgentEvent::Windows { generation, .. }
             | AgentEvent::Screens(_, generation)
                 if self.agents.generation != Some(generation) => {}
             AgentEvent::Windows {
                 existing, asked, ..
             } => {
                 self.agents.windows_in_flight = false;
-                let tagged_at = &self.agents.tagged_at;
                 if let Some(existing) = existing {
-                    self.agents.tags.retain(|window, _| {
+                    let agents = &mut self.agents;
+                    let tagged_at = &agents.tagged_at;
+                    agents.tags.retain(|window, _| {
                         existing.contains(window)
                             || tagged_at.get(window).is_some_and(|at| *at > asked)
                     });
+                    // Gone windows are forgotten without a word to tmux,
+                    // which discarded their options with them.
+                    agents.applied.retain(|window, _| existing.contains(window));
+                    // Settled by this read, unless the notice came after it
+                    // was asked for — the recheck below answers those.
+                    agents.closing.retain(|_, noticed| *noticed > asked);
                 }
                 let tags = &self.agents.tags;
                 self.agents
@@ -467,11 +476,13 @@ impl App {
                     self.agents.applied.entry(window).or_default();
                 }
                 // Merged, not replaced: a window opened since the connect
-                // may not have been listed yet.
+                // may not have been listed yet. A window that closed between
+                // the seed's read and now is caught by the read below.
                 self.agents.tags.extend(tags);
                 for (session, flag) in unseen {
                     self.agents.tracker.seed_unseen(&session, flag);
                 }
+                self.agents_check_windows();
                 self.agents_sync();
                 self.redraw = true;
             }
@@ -517,6 +528,7 @@ impl App {
             Notice::WindowClosed { window } => {
                 // tmux discards a closed window's options itself.
                 self.agents.applied.remove(&window);
+                self.agents.closing.insert(window, Instant::now());
                 // But a close notice does not always mean the window is gone:
                 // tmux sends one for every window of a grouped session that
                 // closes, though each lives on in the rest of the group. The
@@ -865,6 +877,9 @@ impl App {
                 desired.entry(window.clone()).or_default();
             }
         }
+        // Until a read says whether a window named by a close notice is gone,
+        // nothing is sent to it.
+        desired.retain(|window, _| !self.agents.closing.contains_key(window));
         (desired, everywhere)
     }
 
@@ -1561,6 +1576,62 @@ mod tests {
             );
         }
         assert!(!commands.contains(&ts::unset_window("@7", ts::UNSEEN)));
+    }
+
+    /// A window named by a close notice is sent nothing until a read says
+    /// whether it is gone; gone, it is forgotten without a single command —
+    /// tmux took its options with it — and alive (a grouped session's close),
+    /// it is formatted again.
+    #[tokio::test]
+    async fn a_closing_window_is_sent_nothing() {
+        let (_dir, mut app) = engine();
+        app.agents.generation = Some(1);
+        let _ = app.agents_window_commands();
+        for window in ["@5", "@6"] {
+            app.agents_notice(Notice::WindowClosed {
+                window: window.into(),
+            });
+        }
+        app.settings.tab_separator = "┃".into();
+        let (commands, _) = app.agents_window_commands();
+        assert!(
+            commands.iter().all(|c| c[3] != "@5" && c[3] != "@6"),
+            "{commands:?}"
+        );
+
+        // @5 is gone, @6 lives on in the rest of its group.
+        app.agents_event(AgentEvent::Windows {
+            existing: Some(["@6".to_string(), "@7".to_string()].into_iter().collect()),
+            asked: Instant::now(),
+            generation: 1,
+        });
+        assert!(!app.agents.tags.contains_key("@5"));
+        assert!(!app.agents.applied.contains_key("@5"));
+        assert!(app.agents.closing.is_empty());
+        let (commands, _) = app.agents_window_commands();
+        assert!(commands.iter().all(|c| c[3] != "@5"), "{commands:?}");
+        assert!(
+            commands
+                .iter()
+                .any(|c| c[3] == "@6" && c[4] == "window-status-format"),
+            "the window that lives on is formatted again: {commands:?}"
+        );
+    }
+
+    /// A read an older connection asked for changes nothing: not the tags,
+    /// and not the in-flight flag of the current connection's own read.
+    #[tokio::test]
+    async fn a_stale_read_changes_nothing() {
+        let (_dir, mut app) = engine();
+        app.agents.generation = Some(2);
+        app.agents.windows_in_flight = true;
+        app.agents_event(AgentEvent::Windows {
+            existing: Some(HashSet::new()),
+            asked: Instant::now(),
+            generation: 1,
+        });
+        assert!(app.agents.windows_in_flight);
+        assert_eq!(app.agents.tags.len(), 2);
     }
 
     /// The seed adopts what an earlier run left: tags are merged into what

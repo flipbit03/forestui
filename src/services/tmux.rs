@@ -289,7 +289,7 @@ fn window_listing() -> String {
         return String::new();
     };
     let format = format!(
-        "#{{window_id}}\t#{{{}}}\t#{{{}}}\t#{{window_name}}",
+        "#{{window_id}}\t#{{{}}}\t#{{{}}}\t#{{@claude_session_id}}\t#{{window_name}}",
         ts::KIND,
         ts::PATH
     );
@@ -301,16 +301,31 @@ struct ListedWindow<'a> {
     id: &'a str,
     kind: &'a str,
     path: &'a str,
+    session: &'a str,
     name: &'a str,
+}
+
+impl ListedWindow<'_> {
+    /// The kind a window counts as. A window with no kind of its own but a
+    /// Claude session stamped on it — the previous release opened it — is a
+    /// Claude window, so a resumed session cannot take its name.
+    fn kind(&self) -> &str {
+        if self.kind.is_empty() && !self.session.is_empty() {
+            WindowKind::Claude.as_str()
+        } else {
+            self.kind
+        }
+    }
 }
 
 fn parse_listing(out: &str) -> impl Iterator<Item = ListedWindow<'_>> {
     out.lines().filter_map(|line| {
-        let mut parts = line.splitn(4, '\t');
+        let mut parts = line.splitn(5, '\t');
         Some(ListedWindow {
             id: parts.next()?,
             kind: parts.next()?,
             path: parts.next()?,
+            session: parts.next()?,
             name: parts.next()?,
         })
     })
@@ -319,24 +334,34 @@ fn parse_listing(out: &str) -> impl Iterator<Item = ListedWindow<'_>> {
 /// The names of the windows of one kind, from a [`window_listing`].
 fn same_kind_names(out: &str, kind: WindowKind) -> Vec<String> {
     parse_listing(out)
-        .filter(|w| w.kind == kind.as_str())
+        .filter(|w| w.kind() == kind.as_str())
         .map(|w| w.name.to_string())
         .collect()
+}
+
+/// An editor window already open for a worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FoundEditor {
+    /// Stamped by forestui as that path's editor.
+    Stamped(String),
+    /// The previous release's, found by its exact old name and carrying no
+    /// stamps yet.
+    Legacy(String),
 }
 
 /// The editor window already open for `path`, from a [`window_listing`]: the
 /// one forestui stamped as the editor for that path — whatever its tab is
 /// called now — or else one the previous release opened, which carries no
 /// stamps and is found by its exact old name `edit:<worktree>`.
-fn find_editor(out: &str, path: &str, worktree_name: &str) -> Option<String> {
+fn find_editor(out: &str, path: &str, worktree_name: &str) -> Option<FoundEditor> {
     let legacy = format!("edit:{worktree_name}");
     let mut fallback = None;
     for window in parse_listing(out) {
         if window.kind == WindowKind::Edit.as_str() && window.path == path {
-            return Some(window.id.to_string());
+            return Some(FoundEditor::Stamped(window.id.to_string()));
         }
         if fallback.is_none() && window.kind.is_empty() && window.name == legacy {
-            fallback = Some(window.id.to_string());
+            fallback = Some(FoundEditor::Legacy(window.id.to_string()));
         }
     }
     fallback
@@ -514,7 +539,12 @@ pub enum EditorWindow {
     /// A new window, with its id and name.
     Opened(String, String),
     /// The worktree's editor window was already open, and is now selected.
-    Reused,
+    /// Carries its id when it was the previous release's and has just been
+    /// stamped, so the caller can start drawing its tag.
+    Reused(Option<String>),
+    /// The worktree's editor window is open but could not be selected.
+    /// Never a reason to start a second editor on the same files.
+    Unreachable,
 }
 
 /// Open the editor in a tmux window for `worktree_path`, or select the one
@@ -526,8 +556,25 @@ pub fn create_editor_window(
     editor: &str,
 ) -> Option<EditorWindow> {
     current_session()?;
-    if let Some(existing) = find_editor(&window_listing(), worktree_path, worktree_name) {
-        return select_window(&existing).then_some(EditorWindow::Reused);
+    if let Some(found) = find_editor(&window_listing(), worktree_path, worktree_name) {
+        let (id, legacy) = match found {
+            FoundEditor::Stamped(id) => (id, false),
+            FoundEditor::Legacy(id) => (id, true),
+        };
+        if !select_window(&id) {
+            return Some(EditorWindow::Unreachable);
+        }
+        // Stamped now, so renaming it later cannot hide it from the next
+        // press — it keeps its old name, as names are the user's.
+        if legacy {
+            stamp_window(
+                &id,
+                WindowKind::Edit,
+                WindowKind::Edit.as_str(),
+                worktree_path,
+            );
+        }
+        return Some(EditorWindow::Reused(legacy.then_some(id)));
     }
     let kind = WindowKind::Edit;
     let name = find_unique_window_name(worktree_name, kind);
@@ -1119,13 +1166,19 @@ mod tests {
     /// themselves.
     #[test]
     fn names_collide_within_a_kind_only() {
-        let listing = "@1\tclaude\t/w/wt\trepo:wt\n\
-                       @2\tedit\t/w/wt\trepo:wt\n\
-                       @3\tterm\t/w/wt\trepo:wt\n\
-                       @4\tclaude\t/w/wt\trepo:wt:2\n\
-                       @5\t\t\trepo:wt\n";
+        let listing = "@1\tclaude\t/w/wt\ts-1\trepo:wt\n\
+                       @2\tedit\t/w/wt\t\trepo:wt\n\
+                       @3\tterm\t/w/wt\t\trepo:wt\n\
+                       @4\tclaude\t/w/wt\ts-2\trepo:wt:2\n\
+                       @5\t\t\t\trepo:wt\n\
+                       @6\t\t\ts-3\tfix bug\n";
         let claude = same_kind_names(listing, WindowKind::Claude);
         assert_eq!(unique_name_among("repo:wt", &claude), "repo:wt:3");
+        assert_eq!(
+            unique_name_among("fix bug", &claude),
+            "fix bug:2",
+            "a Claude window the previous release opened counts as one"
+        );
         let files = same_kind_names(listing, WindowKind::Files);
         assert_eq!(
             unique_name_among("repo:wt", &files),
@@ -1140,29 +1193,30 @@ mod tests {
     /// previous release's exact name, and never takes a terminal for it.
     #[test]
     fn the_editor_window_is_found_by_its_stamps() {
-        let listing = "@1\tterm\t/w/wt\trepo:wt\n\
-                       @2\t\t\tedit:repo:wt\n\
-                       @3\tedit\t/w/wt\trenamed by hand\n\
-                       @4\tedit\t/w/other\trepo:other\n";
+        let stamped = |id: &str| Some(FoundEditor::Stamped(id.into()));
+        let listing = "@1\tterm\t/w/wt\t\trepo:wt\n\
+                       @2\t\t\t\tedit:repo:wt\n\
+                       @3\tedit\t/w/wt\t\trenamed by hand\n\
+                       @4\tedit\t/w/other\t\trepo:other\n";
         assert_eq!(
-            find_editor(listing, "/w/wt", "repo:wt").as_deref(),
-            Some("@3"),
+            find_editor(listing, "/w/wt", "repo:wt"),
+            stamped("@3"),
             "kind and path win over the legacy name, whatever the tab says"
         );
-        let legacy_only = "@1\tterm\t/w/wt\trepo:wt\n@2\t\t\tedit:repo:wt\n";
+        let legacy_only = "@1\tterm\t/w/wt\t\trepo:wt\n@2\t\t\t\tedit:repo:wt\n";
         assert_eq!(
-            find_editor(legacy_only, "/w/wt", "repo:wt").as_deref(),
-            Some("@2")
+            find_editor(legacy_only, "/w/wt", "repo:wt"),
+            Some(FoundEditor::Legacy("@2".into()))
         );
-        let terminal_only = "@1\tterm\t/w/wt\trepo:wt\n";
+        let terminal_only = "@1\tterm\t/w/wt\t\trepo:wt\n";
         assert_eq!(find_editor(terminal_only, "/w/wt", "repo:wt"), None);
         // A stamped window that happens to carry the old name is another
         // kind's, not a legacy editor.
-        let stamped = "@1\tterm\t/w/x\tedit:repo:wt\n";
-        assert_eq!(find_editor(stamped, "/w/wt", "repo:wt"), None);
+        let other_kind = "@1\tterm\t/w/x\t\tedit:repo:wt\n";
+        assert_eq!(find_editor(other_kind, "/w/wt", "repo:wt"), None);
         // A name with a tab in it does not shift the fields before it.
-        let tabbed = "@7\tedit\t/w/wt\tname\twith tab\n";
-        assert_eq!(find_editor(tabbed, "/w/wt", "x").as_deref(), Some("@7"));
+        let tabbed = "@7\tedit\t/w/wt\t\tname\twith tab\n";
+        assert_eq!(find_editor(tabbed, "/w/wt", "x"), stamped("@7"));
     }
 
     #[test]

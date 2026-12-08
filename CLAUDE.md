@@ -539,7 +539,10 @@ managed, idle or not; an untagged one only while a Claude runs in it. A
 `%window-close` notice is **not** proof a window closed — tmux sends one for
 every window of a grouped session that closes, though each lives on in the
 rest of the group — so a tag is dropped only once a read of the session's
-windows shows it gone. On exit, tagged windows keep their formats, tag and
+windows shows it gone, and nothing is sent to the window meanwhile. The tags
+also survive a reconnect (clearing them would draw live tabs untagged until
+the seed answers); a read after every seed drops the windows that closed
+while forestui was not connected. On exit, tagged windows keep their formats, tag and
 separator, and only their icons go: tabs must not drop to identical bare
 names while forestui is closed. Under tmux older than 3.2 the tags are
 stamped but not drawn.

@@ -775,7 +775,20 @@ impl App {
                     );
                     return;
                 }
-                Some(tmux::EditorWindow::Reused) => return,
+                Some(tmux::EditorWindow::Reused(stamped)) => {
+                    // The previous release's editor window, stamped just now:
+                    // its tab shows the tag from here on.
+                    if let Some(window_id) = stamped {
+                        self.agents_track_window(&window_id, tmux::WindowKind::Edit.as_str());
+                    }
+                    return;
+                }
+                // Starting the editor again, outside tmux, would put a
+                // second editor on the same files where nobody can see it.
+                Some(tmux::EditorWindow::Unreachable) => {
+                    self.notify("Could not switch to the editor window", Severity::Error);
+                    return;
+                }
                 None => {}
             }
         }

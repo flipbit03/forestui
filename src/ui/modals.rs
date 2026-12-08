@@ -720,6 +720,10 @@ struct SettingsSection {
     body: SectionBody,
     /// The control the section holds, to keep it on screen when it has focus.
     focus: usize,
+    /// A section to keep in view above this one while it has focus, even
+    /// when the page has scrolled past it: the tab controls keep the preview
+    /// of what they change on screen.
+    anchor: Option<usize>,
 }
 
 enum SectionBody {
@@ -785,6 +789,7 @@ impl SettingsSection {
             help: wrap(help),
             body,
             focus,
+            anchor: None,
         }
     }
 
@@ -851,7 +856,7 @@ fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec
             let glyph = crate::agent_status::Indicator::Working.glyph(spinner, frame_now);
             let look = modal.tab_look();
             let position = modal.tab_icon_position;
-            vec![
+            let mut sections = vec![
                 section(
                     "THEME",
                     &["forestui's colours, previewed live while you pick."],
@@ -890,7 +895,7 @@ fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec
                     &[
                         "tmux tabs as these settings draw them: idle, working, done, the current tab.",
                     ],
-                    SectionBody::Preview(tab_preview(&look, glyph)),
+                    SectionBody::Preview(tab_preview(&look, glyph, width as usize)),
                     NO_FOCUS,
                 ),
                 section(
@@ -938,7 +943,14 @@ fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec
                     )]),
                     SettingsModal::FOCUS_TAB_COLOUR,
                 ),
-            ]
+            ];
+            // Every tab control keeps the preview in view.
+            if let Some(preview) = sections.iter().position(|s| s.title == "TAB PREVIEW") {
+                for section in &mut sections[preview + 1..] {
+                    section.anchor = Some(preview);
+                }
+            }
+            sections
         }
         SettingsTab::Claude => {
             let status = modal.integration_status.label();
@@ -1136,10 +1148,30 @@ fn settings_page(
     } else {
         modal.scroll.get().min(sections.len().saturating_sub(1))
     };
-    if !fits && let Some(focused) = sections.iter().position(|s| s.focus == modal.focus) {
-        first = first.min(focused);
-        while first < focused && page_rows(&sections[first..=focused], density) > area.height {
-            first += 1;
+    let focused = sections.iter().position(|s| s.focus == modal.focus);
+    let fit_focused = |first: &mut usize, height: u16| {
+        if let Some(focused) = focused {
+            *first = (*first).min(focused);
+            while *first < focused && page_rows(&sections[*first..=focused], density) > height {
+                *first += 1;
+            }
+        }
+    };
+    let mut sticky = None;
+    if !fits {
+        fit_focused(&mut first, area.height);
+        // The focused section's anchor scrolled off the top: it is drawn
+        // pinned above the window instead, header and body only, when that
+        // still leaves the focused section room.
+        if let Some(anchor) = focused.and_then(|f| sections[f].anchor)
+            && anchor < first
+            && let SectionBody::Preview(line) = &sections[anchor].body
+        {
+            let rows = 1 + sections[anchor].body.rows();
+            if area.height >= rows + 1 + BUTTON_HEIGHT {
+                fit_focused(&mut first, area.height - rows);
+                sticky = Some((sections[anchor].title, line.clone()));
+            }
         }
     }
     modal.scroll.set(first);
@@ -1147,6 +1179,10 @@ fn settings_page(
     let total = sections.len();
     let mut last = first;
     let mut page = Column::new(area);
+    if let Some((title, line)) = sticky {
+        page.line(frame, widgets::section(title));
+        page.line(frame, line);
+    }
     for (index, section) in sections.into_iter().enumerate().skip(first) {
         let gap = u16::from(index > first && density.gaps);
         // The focused section on its own is taller than the page: keep its
@@ -1216,8 +1252,11 @@ fn colour_label(colour: &str) -> String {
 /// `glyph`, the spinner's current frame), one done, all inactive, and the
 /// working one again as the current tab. Built from the same pieces the tmux
 /// values are, in the colours tmux would draw them.
-fn tab_preview(look: &ts::TabLook, glyph: &'static str) -> Line<'static> {
+/// Samples that would not fit `width` columns are left out, rather than one
+/// cut off mid-name.
+fn tab_preview(look: &ts::TabLook, glyph: &'static str, width: usize) -> Line<'static> {
     use crate::agent_status::Indicator;
+    use unicode_width::UnicodeWidthStr;
     let base = theme::secondary();
     let samples = [
         (None, false),
@@ -1226,9 +1265,11 @@ fn tab_preview(look: &ts::TabLook, glyph: &'static str) -> Line<'static> {
         (Some((Indicator::Working, glyph)), true),
     ];
     let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
     for (index, (icon, active)) in samples.into_iter().enumerate() {
+        let mut sample: Vec<Span<'static>> = Vec::new();
         if index > 0 {
-            spans.push(Span::raw("   "));
+            sample.push(Span::raw("   "));
         }
         let text = if active {
             base.add_modifier(Modifier::BOLD)
@@ -1260,13 +1301,19 @@ fn tab_preview(look: &ts::TabLook, glyph: &'static str) -> Line<'static> {
                 }
             }
         };
-        spans.push(Span::styled("7:", text));
-        spans.extend(before.iter().map(piece));
-        spans.push(Span::styled("myrepo:feature", text));
-        spans.extend(after.iter().map(piece));
+        sample.push(Span::styled("7:", text));
+        sample.extend(before.iter().map(piece));
+        sample.push(Span::styled("myrepo:feature", text));
+        sample.extend(after.iter().map(piece));
         if active {
-            spans.push(Span::styled("*", text));
+            sample.push(Span::styled("*", text));
         }
+        let wide: usize = sample.iter().map(|s| s.content.width()).sum();
+        if used + wide > width {
+            break;
+        }
+        used += wide;
+        spans.extend(sample);
     }
     Line::from(spans)
 }
@@ -2432,7 +2479,7 @@ mod tests {
                 position,
                 ..ts::TabLook::default()
             };
-            tab_preview(&look, "◓")
+            tab_preview(&look, "◓", usize::MAX)
                 .spans
                 .iter()
                 .map(|s| s.content.to_string())
@@ -2453,7 +2500,7 @@ mod tests {
 
         // In the real colours: a dim tag, a blue separator, a yellow spinner
         // — and on the current tab, the separator and icon in its own.
-        let line = tab_preview(&ts::TabLook::default(), "◓");
+        let line = tab_preview(&ts::TabLook::default(), "◓", usize::MAX);
         let span = |text: &str, nth: usize| {
             line.spans
                 .iter()
@@ -2476,7 +2523,7 @@ mod tests {
             colour: String::new(),
             ..ts::TabLook::default()
         };
-        let line = tab_preview(&undimmed, "◓");
+        let line = tab_preview(&undimmed, "◓", usize::MAX);
         let tag = line
             .spans
             .iter()
@@ -2489,6 +2536,53 @@ mod tests {
             .find(|s| s.content == "|")
             .map(|s| s.style);
         assert_eq!(bar.and_then(|s| s.fg), theme::secondary().fg);
+    }
+
+    /// A preview too wide for the page loses whole samples, never half of
+    /// one; on an 80-column terminal the three inactive ones still show.
+    #[test]
+    fn the_tab_preview_drops_samples_that_do_not_fit() {
+        let text = |width| {
+            tab_preview(&ts::TabLook::default(), "◓", width)
+                .spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        assert_eq!(
+            text(74),
+            "7:yolo|myrepo:feature   7:yolo◓myrepo:feature   7:yolo✓myrepo:feature"
+        );
+        assert_eq!(text(30), "7:yolo|myrepo:feature");
+        let mut modal = SettingsModal::new(&Settings::default());
+        modal.select_tab(SettingsTab::Appearance);
+        let screen = render(&Modal::Settings(Box::new(modal)), 80, 80);
+        assert!(screen.contains("7:yolo✓myrepo:feature"), "{screen}");
+        assert!(!screen.contains("7:yolo✓myrepo:fea "), "{screen}");
+    }
+
+    /// On a terminal too short for the page, the preview stays pinned in
+    /// view while a tab control has the focus, even after the page scrolled
+    /// past it — and the focused control is still drawn and clickable.
+    #[test]
+    fn the_tab_preview_stays_in_view_on_short_terminals() {
+        for (width, height) in [(120, 30), (80, 26), (80, 24)] {
+            for focus in [
+                SettingsModal::FOCUS_TAB_DIM,
+                SettingsModal::FOCUS_TAB_POSITION,
+                SettingsModal::FOCUS_TAB_SEPARATOR,
+                SettingsModal::FOCUS_TAB_COLOUR,
+            ] {
+                let mut modal = SettingsModal::new(&Settings::default());
+                modal.select_tab(SettingsTab::Appearance);
+                modal.focus = focus;
+                let (screen, hits) =
+                    render_with_hits(&Modal::Settings(Box::new(modal)), width, height);
+                let at = format!("{width}x{height} focus {focus}");
+                assert!(screen.contains("7:yolo|myrepo:feature"), "{at}:\n{screen}");
+                assert!(hits.iter().any(|(_, i, _)| *i == focus), "{at}:\n{screen}");
+            }
+        }
     }
 
     /// The Appearance page shows the tab controls after the spinner, in

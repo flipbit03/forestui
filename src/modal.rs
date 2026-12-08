@@ -2438,8 +2438,7 @@ mod tests {
         assert_eq!(m.tab, SettingsTab::Appearance);
     }
 
-    /// Edits on one page survive turning to another, and Save carries every
-    /// page; the hostname checkbox toggles like Remote Control does.
+    /// The settings a dialog's key saved.
     fn saved(outcome: ModalOutcome) -> Settings {
         match outcome {
             ModalOutcome::Submit(ModalResult::SettingsSaved(settings)) => *settings,
@@ -2567,6 +2566,8 @@ mod tests {
         ));
     }
 
+    /// Edits on one page survive turning to another, and Save carries every
+    /// page; the hostname checkbox toggles like Remote Control does.
     #[test]
     fn settings_edits_survive_tab_switches_and_save_together() {
         let mut modal = SettingsModal::new(&Settings::default());
