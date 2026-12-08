@@ -41,4 +41,4 @@ $
 
 
 
-[forestui-<term:alpha:wt-a  3:files:alpha:wt-a  4:claude:alpha:wt-a  5:yolo:alpha:wt-a  6:term:alpha:wt-a:2*"<host>" <clock>
+[forestui-<term|alpha:wt-a  3:files|alpha:wt-a  4:claude|alpha:wt-a  5:yolo|alpha:wt-a:2  6:term|alpha:wt-a:2*"<host>" <clock>

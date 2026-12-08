@@ -114,11 +114,11 @@ old_session "$FOREST/api/auth" "0b1c2d3e-0000-4000-8000-000000000001" 3 \
 # --- stubs -----------------------------------------------------------------
 # A scene line per window name: state, the prompt, and Claude's reply.
 cat > "$ROOT/scene.txt" <<'SCENE'
-claude:api:auth|working|Move the auth middleware onto the new session store|Reading the middleware and its tests first.
-claude:api:limits|permission|Add per-client rate limits with a sliding window|I need to run the benchmark to pick the window size.
-claude:web:darkmode|done|Make dark mode follow the system setting|Done: the theme now follows prefers-color-scheme.
-claude:web:i18n|question|Extract the remaining strings for translation|Which locale should be the fallback?
-claude:infra|error|Bump the Terraform providers|
+api:auth|working|Move the auth middleware onto the new session store|Reading the middleware and its tests first.
+api:limits|permission|Add per-client rate limits with a sliding window|I need to run the benchmark to pick the window size.
+web:darkmode|done|Make dark mode follow the system setting|Done: the theme now follows prefers-color-scheme.
+web:i18n|question|Extract the remaining strings for translation|Which locale should be the fallback?
+infra|error|Bump the Terraform providers|
 SCENE
 
 # The claude stub: writes the transcript and heartbeat a real session would

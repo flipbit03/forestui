@@ -261,7 +261,7 @@ tu type --name fui "$FUI_CMD $FUI_FOREST"; tu press --name fui Enter
 4. `tu screenshot --name fui`
 
 **Expected:** the existing session is reused (no new session name) and a **new**
-`forestui-dev-HHMM` window is created in it. The old `term:…` window is still in
+`forestui-dev-HHMM` window is created in it. The old `term|…` window is still in
 the list.
 **Fails if:** a duplicate session `forestui-<slug>` is created, or the app attaches
 to a session with no forestui window and shows a bare shell.
@@ -575,34 +575,38 @@ separate help surface had nothing left to say, see UC-26/59/93, retired — and
 `A` show-archived is a Rust-only key that Python never wired up, see UC-50 and
 MIGRATION.md. Area E cases that press `A` or `?` cannot expect Python parity.)
 
-### UC-20 — `t` opens a shell window named `term:<repo>:<worktree>`
+### UC-20 — `t` opens a shell window named `<repo>:<worktree>`, tagged `term`
 **Area:** Hotkeys | **Priority:** P0 | 🟢 EXECUTED
 **Setup:** UC-16, worktree `wt-two` selected.
 **Steps:**
 1. `tu press --name fui t`; `sleep 2`
 2. `tu screenshot --name fui`
 
-**Expected:** status bar shows `1:term:alpha:wt-two*` (active), and the pane shows a
-shell prompt whose cwd basename is `wt-two`. Naming rule:
-`term:<repo>:<worktree>` for a worktree, `term:<repo>` for a repository.
+**Expected:** status bar shows `1:term|alpha:wt-two*` (active), and the pane shows a
+shell prompt whose cwd basename is `wt-two`. Naming rule: `<repo>:<worktree>`
+for a worktree, `<repo>` for a repository; `term` is the tab's tag (the window
+option `@forestui_tag`), drawn dimmed before the separator, never part of the
+name.
 **Fails if:** the window is named after the path, or the new window is created but
 not selected.
 
 ---
 
-### UC-21 — `n` and `y` open `claude:` and `yolo:` windows
+### UC-21 — `n` and `y` open Claude windows tagged `claude` and `yolo`
 **Area:** Hotkeys | **Priority:** P0 | 🟢 EXECUTED
 **Setup:** UC-16.
 **Steps:**
 1. `tu press --name fui Ctrl+B 0`; `sleep 1`; `tu press --name fui n`; `sleep 3`; `tu screenshot --name fui`
 2. `tu press --name fui Ctrl+B 0`; `sleep 1`; `tu press --name fui y`; `sleep 3`; `tu screenshot --name fui`
 
-**Expected:** windows `2:claude:alpha:wt-two*` and `3:yolo:alpha:wt-two*`. Each
+**Expected:** windows `2:claude|alpha:wt-two*` and `3:yolo|alpha:wt-two:2*` (both
+Claude windows, so the second is uniquified; the session name is the bare
+window name, `-n 'alpha:wt-two'`). Each
 window runs an **interactive shell** that reads the command from a startup file
 forestui generated for it, so shell aliases resolve and Claude is a job the
 shell can be handed back from; the YOLO variant appends
 `--dangerously-skip-permissions`.
-**Fails if:** the prefixes are wrong; the YOLO flag is added to non-YOLO windows or
+**Fails if:** the tags are wrong, or a launcher reaches the name; the YOLO flag is added to non-YOLO windows or
 missing from YOLO ones; the command bypasses the interactive shell (aliases break);
 or the window's own process is Claude, with no shell to return to when it stops
 (the Python build's `$SHELL -ic 'claude'`, whose window died on Ctrl-C and left a
@@ -610,14 +614,15 @@ suspended session unreachable on Ctrl-Z).
 
 ---
 
-### UC-22 — `e` opens a TUI editor in `edit:<repo>:<worktree>`
+### UC-22 — `e` opens a TUI editor in a window tagged `edit`
 **Area:** Hotkeys | **Priority:** P0 | 🟢 EXECUTED
 **Setup:** UC-16; default editor is `vim` under the isolated `HOME`.
 **Steps:**
 1. `tu press --name fui Ctrl+B 0`; `sleep 1`; `tu press --name fui e`; `sleep 3`
 2. `tu screenshot --name fui`
 
-**Expected:** window `4:edit:alpha:wt-two*`; the pane shows vim's netrw directory
+**Expected:** window `4:edit|alpha:wt-two*` (names are unique per kind, so it
+shares the terminal's name); the pane shows vim's netrw directory
 listing (`" Netrw Directory Listing`) because the app runs `vim .` in the worktree.
 **Fails if:** a GUI editor path is taken for a TUI editor. The TUI set is exactly:
 `vim, nvim, vi, emacs, nano, helix, hx, micro, kakoune, kak` (matched on the first
@@ -626,14 +631,14 @@ the toast `Opened in <cmd>` and **no** tmux window.
 
 ---
 
-### UC-23 — `o` opens Midnight Commander in `files:<repo>:<worktree>`
+### UC-23 — `o` opens Midnight Commander in a window tagged `files`
 **Area:** Hotkeys | **Priority:** P1 | 🟢 EXECUTED
 **Setup:** UC-16; `mc` installed.
 **Steps:**
 1. `tu press --name fui Ctrl+B 0`; `sleep 1`; `tu press --name fui o`; `sleep 3`
 2. `tu screenshot --name fui`
 
-**Expected:** window `5:files:alpha:wt-two*`; the pane's first line is mc's menu bar
+**Expected:** window `5:files|alpha:wt-two*`; the pane's first line is mc's menu bar
 `  Left     File     Command     Options     Right`.
 **Fails if:** the window is created with a shell instead of `mc`, or `mc` is launched
 in the wrong directory.
@@ -642,15 +647,16 @@ in the wrong directory.
 
 ### UC-24 — Repeated window creation adds `:2`, `:3`, `:4` suffixes
 **Area:** Hotkeys / tmux | **Priority:** P0 | 🟢 EXECUTED
-**Setup:** UC-20 already created `term:alpha:wt-two`.
+**Setup:** UC-20 already created `term|alpha:wt-two`.
 **Steps:**
 1. `tu press --name fui Ctrl+B 0`; `sleep 1`; `tu press --name fui t`; `sleep 2`; `tu screenshot --name fui`
 2. Repeat once more.
 
-**Expected:** `6:term:alpha:wt-two:2`, then `7:term:alpha:wt-two:3`. Counter starts at
-`2` and skips names already taken.
-**Fails if:** the second press reuses/selects the existing window (only `edit:` does
-that — see UC-25), or names collide.
+**Expected:** `6:term|alpha:wt-two:2`, then `7:term|alpha:wt-two:3`. Counter starts at
+`2` and skips names already taken **by windows of the same kind** — the editor
+and files windows of the same name never cause a suffix.
+**Fails if:** the second press reuses/selects the existing window (only the editor
+does that — see UC-25), or names collide within a kind.
 
 ---
 
@@ -661,11 +667,12 @@ that — see UC-25), or names collide.
 1. `tu press --name fui Ctrl+B 0`; `sleep 1`; `tu press --name fui e`; `sleep 2`
 2. `tu screenshot --name fui`
 
-**Expected:** **no** new window is created; the existing `edit:alpha:wt-two` is
+**Expected:** **no** new window is created; the existing `edit|alpha:wt-two` is
 selected. Asymmetry is intentional: `create_editor_window` looks up an existing
-window first, while `term:` / `files:` / `claude:` / `yolo:` always create a fresh
-one via `_find_unique_window_name`.
-**Fails if:** `edit:alpha:wt-two:2` appears.
+window first — by `@forestui_kind=edit` and `@forestui_path`, so a renamed tab
+still counts (UC-100) — while terminal, files and Claude windows always create a
+fresh one via `find_unique_window_name`.
+**Fails if:** a second `edit|` window appears.
 
 ---
 
@@ -686,8 +693,8 @@ Pressing `?` does nothing and shows nothing.
 **Expected:** the `forestui-dev-HHMM` window disappears from the window list; the
 client falls through to a surviving window; `tu status` reports `"alive":true`
 (tmux itself has not exited).
-**Fails if:** quitting kills the whole tmux server and takes the user's `term:` /
-`claude:` windows with it.
+**Fails if:** quitting kills the whole tmux server and takes the user's terminal /
+Claude windows with it.
 
 ---
 
@@ -703,7 +710,7 @@ client falls through to a surviving window; `tu status` reports `"alive":true`
 - `w`: a **warning** toast reading `Select a repository first`, rendered with an
   orange/amber left bar (visible only in PNG).
 
-**Fails if:** a window named `term:session` is created (the `_get_tmux_window_name`
+**Fails if:** a window named `session` is created (the `_get_tmux_window_name`
 fallback string is `session` — it must never be reachable), or `w` opens an empty
 modal.
 
@@ -985,12 +992,12 @@ the suggester afterwards.
 ### UC-39 — Grouped sessions navigate independently
 **Area:** tmux | **Priority:** P0 | 🟢 EXECUTED
 **Setup:** UC-01 running as `fui`, UC-04 running as `fui-b`, plus at least one
-`term:` window.
+terminal window.
 **Steps:**
 1. `tu press --name fui-b Ctrl+B 1`; `sleep 2`
 2. `tu screenshot --name fui-b`; `tu screenshot --name fui`
 
-**Expected:** `fui-b`'s status bar marks `1:term:alpha:wt-two*` active while `fui`'s
+**Expected:** `fui-b`'s status bar marks `1:term|alpha:wt-two*` active while `fui`'s
 still marks `0:forestui-dev-HHMM*`. Both list the **same** windows.
 **Fails if:** switching windows in one terminal drags the other along — that is the
 whole reason `cli.py` builds a grouped session instead of a plain attach.
@@ -1004,8 +1011,8 @@ whole reason `cli.py` builds a grouped session instead of a plain attach.
 1. `tu press --name fui t`; `sleep 2.5`
 2. `tu screenshot --name fui`; `tu screenshot --name fui-b`
 
-**Expected:** `fui` jumps to the new `term:alpha:wt-two:N*` window; `fui-b` stays on
-`1:term:alpha:wt-two*`. The new window appears in **both** window lists.
+**Expected:** `fui` jumps to the new `term|alpha:wt-two:N*` window; `fui-b` stays on
+`1:term|alpha:wt-two*`. The new window appears in **both** window lists.
 **Fails if:** B is yanked to the new window. The Python implementation picks the
 target session by scanning `list-clients` for the **most recently active client in
 the same session group** (`tmux.py:session`) — a naive "first attached session" or
@@ -1019,10 +1026,10 @@ the same session group** (`tmux.py:session`) — a naive "first attached session
 **Steps:**
 1. `tu press --name fui t`; `sleep 2`; `tu screenshot --name fui`
 
-**Expected:** window `term:alpha` — **no** `:worktree` half. Same rule for
-`edit:`/`files:`/`claude:`/`yolo:`.
-**Fails if:** the repository case emits `term:alpha:alpha` or falls back to
-`term:session`.
+**Expected:** window `term|alpha` — **no** `:worktree` half. Same rule for every
+kind of window.
+**Fails if:** the repository case emits `alpha:alpha` or falls back to
+`session`.
 
 ---
 
@@ -1065,7 +1072,7 @@ healthy worktree.
 1. `tu press --name fui t`; `sleep 2.5`
 2. `tu screenshot --name fui` (window list **and** the shell prompt)
 
-**Expected (as-is parity):** a window `term:alpha:wt-two:N` **is** created, and the
+**Expected (as-is parity):** a window `term|alpha:wt-two:N` **is** created, and the
 shell lands in `$HOME` — tmux silently ignores a `start_directory` that does not
 exist. No error toast.
 **Fails if:** you expect `Failed to create terminal window`. It does not happen.
@@ -1354,34 +1361,34 @@ the Textual build's nine-key toast.
 
 ### UC-60 — `e` opens the editor window
 **Area:** Sweep | **Priority:** P0 | 🟢 EXECUTED (both builds)
-**Expected:** window `edit:alpha:wt-a` running the editor. Window lists match
-byte-for-byte between builds.
+**Expected:** window `edit|alpha:wt-a` running the editor. (The frozen Python
+frames name it `edit:alpha:wt-a`; launcher prefixes became tags in issue #71.)
 
 ### UC-61 — `t` opens a terminal window
 **Area:** Sweep | **Priority:** P0 | 🟢 EXECUTED (both builds)
-**Expected:** window `term:alpha:wt-a`.
+**Expected:** window `term|alpha:wt-a`.
 
 ### UC-62 — `o` opens the file manager window
 **Area:** Sweep | **Priority:** P1 | 🟢 EXECUTED (both builds)
-**Expected:** window `files:alpha:wt-a` running `mc`.
+**Expected:** window `files|alpha:wt-a` running `mc`.
 
 ### UC-63 — `n` opens a Claude window
 **Area:** Sweep | **Priority:** P0 | 🟢 EXECUTED (both builds)
-**Expected:** window `claude:alpha:wt-a` running `claude`.
+**Expected:** window `claude|alpha:wt-a` running `claude -n alpha:wt-a`.
 
 ### UC-64 — `y` opens a YOLO Claude window
 **Area:** Sweep | **Priority:** P0 | 🟢 EXECUTED (both builds)
-**Expected:** window `yolo:alpha:wt-a`, and the command actually carries
+**Expected:** window `yolo|alpha:wt-a:2`, and the command actually carries
 `--dangerously-skip-permissions`.
 **Fails if:** the flag is missing — the whole point of the separate button.
 
 ### UC-65 — `e` again reuses the editor window
 **Area:** Sweep | **Priority:** P0 | 🟢 EXECUTED (both builds)
-**Expected:** no new window; `edit:alpha:wt-a` is selected.
+**Expected:** no new window; `edit|alpha:wt-a` is selected.
 
 ### UC-66 — `t` again opens a second, uniquified terminal
 **Area:** Sweep | **Priority:** P0 | 🟢 EXECUTED (both builds)
-**Expected:** a new window `term:alpha:wt-a:2`.
+**Expected:** a new window `term|alpha:wt-a:2`.
 **Fails if:** the second terminal reuses the first — terminals are always new.
 
 ### UC-67 — `A` toggles the archived section
@@ -1522,7 +1529,7 @@ to prevent.
 
 ### UC-84 — Clicking a detail control runs it
 **Area:** Mouse | **Priority:** P0 | 🟢 EXECUTED (Rust)
-**Expected:** clicking `Terminal` opens `term:<name>` exactly as pressing `t` does.
+**Expected:** clicking `Terminal` opens `term|<name>` exactly as pressing `t` does.
 Covers `Editor`, `Terminal`, `Files`, `New Session`, `New Session: YOLO`, custom
 buttons, `Resume`, `Archive`, `Delete`, `Remove Repository`.
 **Fails if:** nothing happens — the regression a user hit on the first Rust build,
@@ -1628,6 +1635,56 @@ the frame and therefore absent from the comparison.
 being diffed stops short of the content the case exists to compare.
 
 ---
+
+## Area N — Tab tags (added to the sweep)
+
+Issue #71 moved the launcher out of window names and into a tag tmux draws in
+the tab. The tag is a window option, so a frame alone cannot tell it from a
+name prefix: these cases also read the options back off the fixture's own
+tmux server (through `tu`, on the fixture socket, never the developer's
+tmux). Rust only — the frozen Python baseline predates them.
+
+### UC-99 — Every window is tagged and named after its worktree
+**Area:** Tab tags | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Setup:** the sweep's UC-60..UC-66 windows, then the custom button `Opus`
+(tag `opus`) clicked in the worktree's detail pane.
+**Expected:** the status line (captured at 220 columns, so tmux elides nothing)
+reads `1:edit|alpha:wt-a`, `2:term|alpha:wt-a`, `3:files|alpha:wt-a`,
+`4:claude|alpha:wt-a`, `5:yolo|alpha:wt-a:2`, `6:term|alpha:wt-a:2`,
+`7:opus|alpha:wt-a:3`; `show-options` gives each window its
+`@forestui_kind` / `@forestui_tag` / `@forestui_path`.
+**Fails if:** a launcher reaches a name, a name is uniquified against another
+kind, or a window lacks a stamp.
+
+### UC-100 — The editor is found by its stamps, even renamed
+**Area:** Tab tags | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** rename the editor window to `my editor` (on the fixture server),
+press `e`.
+**Expected:** still one `edit` window, and it is the selected one.
+**Fails if:** a second editor opens on the same files (swap-file warnings).
+
+### UC-101 — Save applies the tab look to every tab; Cancel nothing
+**Area:** Tab tags | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** Settings → Appearance → Tab separator → `heavy bar`, Tab icon
+position → `end`, Save. Then reopen, pick another separator, cancel.
+**Expected:** every tagged window's `@forestui_before` holds `┃` at once and
+the status line shows it; `settings.json` has `┃` and `end`. The cancelled
+change reaches neither tmux nor the file.
+
+### UC-102 — Tags outlive forestui and are adopted again
+**Area:** Tab tags | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** `q`; then start forestui again in window 0 of the same session and
+change the separator to `thin bar`.
+**Expected:** after quitting, every tagged window keeps `@forestui_managed`,
+its formats and its tag + separator, and the status line still shows them; the
+new forestui adopts them all — the separator change reaches every one.
+**Fails if:** tabs drop to bare names while forestui is closed, or a restarted
+forestui leaves them out.
+
+Live icons are not in the sweep (the stubs report nothing). They were checked
+with heartbeat-writing stubs and a real Claude under `scripts/sandbox.sh`:
+working and done in `middle`, `start` and `end`, the done tick clearing when
+the window is viewed, the separator back in its slot.
 
 ## Known visual divergences (accepted, not defects)
 

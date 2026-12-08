@@ -7,6 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::services::tmux_status as ts;
+pub use crate::services::tmux_status::WindowKind;
+
 pub const TUI_EDITORS: [&str; 10] = [
     "vim", "nvim", "vi", "emacs", "nano", "helix", "hx", "micro", "kakoune", "kak",
 ];
@@ -130,11 +133,26 @@ pub fn current_window() -> Option<String> {
     tmux(&["display-message", "-p", "-t", &pane, "#{window_id}"]).map(|s| s.trim().to_string())
 }
 
-/// Rename the window forestui itself runs in.
+/// Rename the window forestui itself runs in, and make it plainly forestui's.
+///
+/// forestui may have been started in a window it opened earlier — a terminal
+/// tab, or a Claude window whose session exited — which still carries that
+/// window's kind, tag and path. Left there, the tab would read as a terminal,
+/// and a relaunch from outside tmux, which knows forestui's window by its name
+/// *and* its missing kind, would start a second forestui beside this one.
+///
+/// The Claude stamps stay: another pane of this window may still hold a live
+/// Claude session, and they are what tracks it. And a second forestui started
+/// in a tab the first one tracks takes that tab over in tmux while the first
+/// still remembers it — the cost is at most an editor window not found again,
+/// for a tab nobody edits in once forestui runs there.
 pub fn rename_window(name: &str) -> bool {
     let Some(window) = current_window() else {
         return false;
     };
+    for option in [ts::KIND, ts::TAG, ts::PATH] {
+        tmux(&["set-option", "-wu", "-t", &window, option]);
+    }
     tmux(&["rename-window", "-t", &window, name]).is_some()
 }
 
@@ -188,7 +206,8 @@ pub fn pane_window(pane: &str) -> Option<PaneWindow> {
     Some(PaneWindow {
         tmux_session: parts.next()?.to_string(),
         window_id: parts.next()?.to_string(),
-        window_name: parts.next()?.to_string(),
+        // tmux prints a `$` in a name back as `\$`.
+        window_name: crate::services::tmux_control::unescape_option(parts.next()?),
     })
 }
 
@@ -278,33 +297,104 @@ fn marked_as_ours() -> bool {
     tmux(&["show-options", "-gv", FOCUS_EVENTS_MARKER]).is_some_and(|v| v.trim() == "on")
 }
 
-fn window_names() -> Vec<String> {
+/// Every window of the current session, one line each:
+/// `id \t kind \t path \t session \t name`. The name goes last because it
+/// is the one field that can hold a tab (a session title is not the user's
+/// own text).
+fn window_listing() -> String {
     let Some(session) = current_session() else {
-        return Vec::new();
+        return String::new();
     };
-    tmux(&["list-windows", "-t", &session, "-F", "#{window_name}"])
-        .map(|out| out.lines().map(|l| l.trim().to_string()).collect())
-        .unwrap_or_default()
+    let format = format!(
+        "#{{window_id}}\t#{{{}}}\t#{{{}}}\t#{{@claude_session_id}}\t#{{window_name}}",
+        ts::KIND,
+        ts::PATH
+    );
+    tmux(&["list-windows", "-t", &session, "-F", &format]).unwrap_or_default()
 }
 
-/// Find a window by name in the current session.
-pub fn find_window(name: &str) -> Option<String> {
-    let session = current_session()?;
-    let out = tmux(&[
-        "list-windows",
-        "-t",
-        &session,
-        "-F",
-        "#{window_id} #{window_name}",
-    ])?;
-    for line in out.lines() {
-        if let Some((id, wname)) = line.trim().split_once(' ')
-            && wname == name
-        {
-            return Some(id.to_string());
+/// One line of [`window_listing`], unescaped: tmux prints a `$` in an option
+/// value or a window name back as `\$` (checked on tmux 3.4), so a path or
+/// name holding one would otherwise never equal the string forestui wrote.
+struct ListedWindow {
+    id: String,
+    kind: String,
+    path: String,
+    session: String,
+    name: String,
+}
+
+impl ListedWindow {
+    /// The kind a window counts as. A window with no kind of its own but a
+    /// Claude session stamped on it — the previous release opened it — is a
+    /// Claude window, so a resumed session cannot take its name.
+    fn kind(&self) -> &str {
+        if self.kind.is_empty() && !self.session.is_empty() {
+            WindowKind::Claude.as_str()
+        } else {
+            &self.kind
         }
     }
-    None
+}
+
+fn parse_listing(out: &str) -> impl Iterator<Item = ListedWindow> + '_ {
+    use crate::services::tmux_control::unescape_option as unescape;
+    out.lines().filter_map(|line| {
+        let mut parts = line.splitn(5, '\t');
+        Some(ListedWindow {
+            id: parts.next()?.to_string(),
+            kind: unescape(parts.next()?),
+            path: unescape(parts.next()?),
+            session: parts.next()?.to_string(),
+            name: unescape(parts.next()?),
+        })
+    })
+}
+
+/// The names of the windows of one kind, from a [`window_listing`].
+fn same_kind_names(out: &str, kind: WindowKind) -> Vec<String> {
+    parse_listing(out)
+        .filter(|w| w.kind() == kind.as_str())
+        .map(|w| w.name)
+        .collect()
+}
+
+/// An editor window already open for a worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FoundEditor {
+    /// Stamped by forestui as that path's editor.
+    Stamped(String),
+    /// The previous release's, found by its exact old name and carrying no
+    /// stamps yet.
+    Legacy(String),
+}
+
+/// The editor window already open for `path`, from a [`window_listing`]: the
+/// one forestui stamped as the editor for that path — whatever its tab is
+/// called now — or else one the previous release opened, which carries no
+/// stamps and is found by its exact old name `edit:<worktree>`.
+fn find_editor(out: &str, path: &str, worktree_name: &str) -> Option<FoundEditor> {
+    let legacy = format!("edit:{worktree_name}");
+    let mut fallback = None;
+    for window in parse_listing(out) {
+        if window.kind == WindowKind::Edit.as_str() && window.path == path {
+            return Some(FoundEditor::Stamped(window.id));
+        }
+        if fallback.is_none() && window.kind.is_empty() && window.name == legacy {
+            fallback = Some(FoundEditor::Legacy(window.id));
+        }
+    }
+    fallback
+}
+
+/// Record what forestui opened a window as: its kind, its tag and its path.
+/// Set by window id right after `new-window` returns, before the agent
+/// engine hears of the window; the engine draws the tag, the editor button
+/// and the name uniqueness read the kind and the path back.
+fn stamp_window(window_id: &str, kind: WindowKind, tag: &str, path: &str) {
+    for (option, value) in [(ts::KIND, kind.as_str()), (ts::TAG, tag), (ts::PATH, path)] {
+        tmux(&["set-option", "-w", "-t", window_id, option, value]);
+    }
 }
 
 /// Record the name a window was born with.
@@ -399,7 +489,9 @@ fn parse_claude_windows(out: &str) -> Vec<ClaudeWindow> {
         }
         windows.push(ClaudeWindow {
             window_id: id.to_string(),
-            window_name: name.to_string(),
+            // tmux prints a `$` in a name back as `\$`; the name is compared
+            // with session titles and handed to the rename dialog.
+            window_name: crate::services::tmux_control::unescape_option(name),
             // forestui itself is not Claude either: a stamp left on the
             // window it now runs in (Claude ran there first) must not make
             // forestui's own tab an agent's.
@@ -410,12 +502,16 @@ fn parse_claude_windows(out: &str) -> Vec<ClaudeWindow> {
     windows
 }
 
-/// Append `:2`, `:3`, … until the window name is unused.
-pub fn find_unique_window_name(base_name: &str) -> String {
-    unique_name_among(base_name, &window_names())
+/// Append `:2`, `:3`, … until the name is unused among windows of `kind`.
+/// Kinds do not collide: an editor and a terminal on one worktree are both
+/// `repo:wt`, told apart by their tags, while a second Claude window there is
+/// `repo:wt:2`.
+pub fn find_unique_window_name(base_name: &str, kind: WindowKind) -> String {
+    unique_name_among(base_name, &same_kind_names(&window_listing(), kind))
 }
 
-/// Pure form of [`find_unique_window_name`], for testing.
+/// Pure form of [`find_unique_window_name`]: `existing` holds the names of
+/// windows of the same kind only.
 pub fn unique_name_among(base_name: &str, existing: &[String]) -> String {
     if !existing.iter().any(|n| n == base_name) {
         return base_name.to_string();
@@ -459,36 +555,79 @@ fn new_window(name: &str, path: &str, shell_command: Option<&str>) -> Option<Str
     (!id.is_empty()).then_some(id)
 }
 
-/// Open the editor in a tmux window named `edit:<worktree_name>`, reusing an
-/// existing window with that name when one is already open.
-pub fn create_editor_window(worktree_name: &str, worktree_path: &str, editor: &str) -> bool {
-    if current_session().is_none() {
-        return false;
-    }
-    let window_name = format!("edit:{worktree_name}");
-
-    if let Some(existing) = find_window(&window_name) {
-        return select_window(&existing);
-    }
-    new_window(&window_name, worktree_path, Some(&format!("{editor} ."))).is_some()
+/// What the editor button did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorWindow {
+    /// A new window, with its id and name.
+    Opened(String, String),
+    /// The worktree's editor window was already open, and is now selected.
+    Reused,
+    /// The worktree's editor window is open but could not be selected.
+    /// Never a reason to start a second editor on the same files.
+    Unreachable,
 }
 
-/// Create a shell window named `term:<name>` (always a new window).
-pub fn create_shell_window(name: &str, path: &str) -> bool {
-    if current_session().is_none() {
-        return false;
+/// Open the editor in a tmux window for `worktree_path`, or select the one
+/// already open there — found by its stamps, so a tab the user renamed is
+/// still the editor's, and two editors never fight over the same swap files.
+pub fn create_editor_window(
+    worktree_name: &str,
+    worktree_path: &str,
+    editor: &str,
+) -> Option<EditorWindow> {
+    current_session()?;
+    if let Some(found) = find_editor(&window_listing(), worktree_path, worktree_name) {
+        let (id, legacy) = match found {
+            FoundEditor::Stamped(id) => (id, false),
+            FoundEditor::Legacy(id) => (id, true),
+        };
+        if !select_window(&id) {
+            return Some(EditorWindow::Unreachable);
+        }
+        // The previous release's editor gets its kind and path now, so
+        // renaming it later cannot hide it from the next press. Not a tag:
+        // its name already says `edit:`, and names are left as they are, so
+        // its tab stays exactly what that release drew.
+        if legacy {
+            for (option, value) in [
+                (ts::KIND, WindowKind::Edit.as_str()),
+                (ts::PATH, worktree_path),
+            ] {
+                tmux(&["set-option", "-w", "-t", &id, option, value]);
+            }
+        }
+        return Some(EditorWindow::Reused);
     }
-    let window_name = find_unique_window_name(&format!("term:{name}"));
-    new_window(&window_name, path, None).is_some()
+    let kind = WindowKind::Edit;
+    let name = find_unique_window_name(worktree_name, kind);
+    let id = new_window(&name, worktree_path, Some(&format!("{editor} .")))?;
+    stamp_window(&id, kind, kind.as_str(), worktree_path);
+    Some(EditorWindow::Opened(id, name))
 }
 
-/// Create a Midnight Commander window named `files:<name>` (always new).
-pub fn create_mc_window(name: &str, path: &str) -> bool {
-    if current_session().is_none() {
-        return false;
-    }
-    let window_name = find_unique_window_name(&format!("files:{name}"));
-    new_window(&window_name, path, Some("mc")).is_some()
+/// Open a window of `kind` (always a new one), tagged with its kind.
+/// Returns its id and name.
+fn create_plain_window(
+    kind: WindowKind,
+    name: &str,
+    path: &str,
+    command: Option<&str>,
+) -> Option<(String, String)> {
+    current_session()?;
+    let name = find_unique_window_name(name, kind);
+    let id = new_window(&name, path, command)?;
+    stamp_window(&id, kind, kind.as_str(), path);
+    Some((id, name))
+}
+
+/// Open a shell window. Returns its id and name.
+pub fn create_shell_window(name: &str, path: &str) -> Option<(String, String)> {
+    create_plain_window(WindowKind::Term, name, path, None)
+}
+
+/// Open a Midnight Commander window. Returns its id and name.
+pub fn create_mc_window(name: &str, path: &str) -> Option<(String, String)> {
+    create_plain_window(WindowKind::Files, name, path, Some("mc"))
 }
 
 /// A string the shell will read back verbatim, whatever is in it.
@@ -543,7 +682,7 @@ pub struct ClaudeLaunch<'a> {
     pub yolo: bool,
     /// A custom button's command, in place of `claude`.
     pub custom_command: Option<&'a str>,
-    /// A custom button's window-name prefix.
+    /// A custom button's tag (the `prefix` field of its settings).
     pub custom_prefix: Option<&'a str>,
     /// Start with Remote Control on (the Settings checkbox).
     pub remote_control: bool,
@@ -821,31 +960,16 @@ fn send_line(window_id: &str, line: &str) -> bool {
         && tmux(&["send-keys", "-t", window_id, "Enter"]).is_some()
 }
 
-/// Window name for a Claude session, before uniquifying.
-pub fn claude_base_window_name(name: &str, yolo: bool, custom_prefix: Option<&str>) -> String {
-    match (custom_prefix, yolo) {
-        (Some(prefix), _) => format!("{prefix}:{name}"),
-        (None, true) => format!("yolo:{name}"),
-        (None, false) => format!("claude:{name}"),
-    }
-}
-
 /// The name a Claude window opens with.
 ///
-/// A resumed session keeps its own name verbatim: the window name and the
-/// session name are one string, so re-applying a prefix here would accrete
-/// (`claude:yolo:thing`) a little more on every resume. A fresh session has no
-/// name yet, so it gets forestui's opening name instead.
-pub fn opening_window_name(
-    seed: Option<&str>,
-    worktree_name: &str,
-    yolo: bool,
-    custom_prefix: Option<&str>,
-) -> String {
-    match seed {
-        Some(name) => name.to_string(),
-        None => claude_base_window_name(worktree_name, yolo, custom_prefix),
-    }
+/// A fresh session gets the bare `<repo>:<worktree>`, whichever button
+/// opened it: the name is one string shared with the Claude session and its
+/// Remote Control name, and the launcher describes one run, not the
+/// conversation — it is the tab's tag instead. A resumed session keeps its
+/// own name verbatim, even one an older release gave a `yolo:` prefix:
+/// names are the user's text, and forestui never parses them.
+pub fn opening_window_name(seed: Option<&str>, worktree_name: &str) -> String {
+    seed.unwrap_or(worktree_name).to_string()
 }
 
 /// The line a Claude window runs, and the line its shell history remembers.
@@ -877,7 +1001,18 @@ fn launch_lines(
     (line, remembered)
 }
 
-/// Create a tmux window running Claude Code. Returns the window name.
+impl ClaudeLaunch<'_> {
+    /// The tab tag: the custom button's own, else which built-in button.
+    pub fn tag(&self) -> &str {
+        match (self.custom_prefix, self.yolo) {
+            (Some(tag), _) => tag,
+            (None, true) => "yolo",
+            (None, false) => "claude",
+        }
+    }
+}
+
+/// Create a tmux window running Claude Code. Returns its id and name.
 pub fn create_claude_window(
     base_name: &str,
     path: &str,
@@ -899,7 +1034,7 @@ pub fn create_claude_window(
         }
     };
 
-    let window_name = find_unique_window_name(base_name);
+    let window_name = find_unique_window_name(base_name, WindowKind::Claude);
     let (line, remembered) = launch_lines(&launch, &window_name, session_id);
 
     match prepare_startup(&window_name, session_id, &line, &remembered) {
@@ -908,6 +1043,7 @@ pub fn create_claude_window(
         // there is nothing to race the shell's startup.
         Some(startup) => {
             let id = new_window(&window_name, path, Some(&startup.command))?;
+            stamp_window(&id, WindowKind::Claude, launch.tag(), path);
             // Belt and braces: the stamps inside the startup file are what
             // order correctly, this covers a shell that never read them.
             // Same values either way.
@@ -921,6 +1057,7 @@ pub fn create_claude_window(
         // not been sent yet arrive.
         None => {
             let id = new_window(&window_name, path, None)?;
+            stamp_window(&id, WindowKind::Claude, launch.tag(), path);
             stamp_birth_name(&id, &window_name);
             stamp_session_id(&id, session_id);
             send_line(&id, &line).then_some((id, window_name))
@@ -961,33 +1098,57 @@ mod tests {
     }
 
     /// The window name and the session name are one string. Resuming must not
-    /// re-apply a prefix, or a session resumed a few times ends up called
-    /// `claude:claude:claude:thing`.
+    /// re-apply anything, or a session resumed a few times would accrete
+    /// launchers; a name an older release gave a prefix stays exactly as it is.
     #[test]
     fn a_resumed_session_keeps_its_name_verbatim() {
         assert_eq!(
-            opening_window_name(Some("yolo:forestuiNAMESYNC"), "repo:wt", false, None),
+            opening_window_name(Some("yolo:forestuiNAMESYNC"), "repo:wt"),
             "yolo:forestuiNAMESYNC"
         );
         assert_eq!(
-            opening_window_name(Some("retry loop"), "repo:wt", true, Some("opus")),
+            opening_window_name(Some("retry loop"), "repo:wt"),
             "retry loop"
         );
 
         // Resuming the same session again is a fixed point.
-        let once = opening_window_name(Some("claude:demo:wt"), "demo:wt", false, None);
-        let twice = opening_window_name(Some(&once), "demo:wt", false, None);
-        assert_eq!(once, twice);
+        let once = opening_window_name(Some("demo:wt"), "demo:wt");
+        assert_eq!(opening_window_name(Some(&once), "demo:wt"), once);
+    }
 
-        // A session with no name of its own still gets forestui's opening name.
+    /// A fresh window is the bare `<repo>:<worktree>` whatever launched it;
+    /// the launcher is the tag, and the `-n` name every launcher passes is the
+    /// bare name too.
+    #[test]
+    fn fresh_windows_are_named_after_the_worktree_alone() {
+        assert_eq!(opening_window_name(None, "repo:wt"), "repo:wt");
+        let plain = ClaudeLaunch::default();
+        let yolo = ClaudeLaunch {
+            yolo: true,
+            ..plain
+        };
+        let custom = ClaudeLaunch {
+            custom_command: Some("claude --model opus"),
+            custom_prefix: Some("opus"),
+            ..plain
+        };
+        assert_eq!(plain.tag(), "claude");
+        assert_eq!(yolo.tag(), "yolo");
+        assert_eq!(custom.tag(), "opus");
         assert_eq!(
-            opening_window_name(None, "repo:wt", true, None),
-            "yolo:repo:wt"
+            ClaudeLaunch {
+                yolo: true,
+                ..custom
+            }
+            .tag(),
+            "opus",
+            "a custom button is never YOLO"
         );
-        assert_eq!(
-            opening_window_name(None, "repo:wt", false, Some("opus")),
-            "opus:repo:wt"
-        );
+        for launch in [plain, yolo, custom] {
+            let name = opening_window_name(None, "repo:wt");
+            let line = claude_command_line(&launch, &name, None);
+            assert!(line.ends_with(" -n 'repo:wt'"), "{line}");
+        }
     }
 
     /// The test binary inherits the developer's own `TMUX`/`TMUX_PANE`, and
@@ -1017,25 +1178,76 @@ mod tests {
 
     #[test]
     fn unique_window_names() {
-        let existing = vec!["term:a".to_string(), "term:a:2".to_string()];
-        assert_eq!(unique_name_among("term:b", &existing), "term:b");
-        assert_eq!(unique_name_among("term:a", &existing), "term:a:3");
+        let existing = vec!["a".to_string(), "a:2".to_string()];
+        assert_eq!(unique_name_among("b", &existing), "b");
+        assert_eq!(unique_name_among("a", &existing), "a:3");
     }
 
+    /// Names are unique within a kind only: an editor and a terminal on the
+    /// same worktree share its name, while Claude windows count among
+    /// themselves.
     #[test]
-    fn claude_window_naming() {
+    fn names_collide_within_a_kind_only() {
+        let listing = "@1\tclaude\t/w/wt\ts-1\trepo:wt\n\
+                       @2\tedit\t/w/wt\t\trepo:wt\n\
+                       @3\tterm\t/w/wt\t\trepo:wt\n\
+                       @4\tclaude\t/w/wt\ts-2\trepo:wt:2\n\
+                       @5\t\t\t\trepo:wt\n\
+                       @6\t\t\ts-3\tfix bug\n";
+        let claude = same_kind_names(listing, WindowKind::Claude);
+        assert_eq!(unique_name_among("repo:wt", &claude), "repo:wt:3");
         assert_eq!(
-            claude_base_window_name("repo:wt", false, None),
-            "claude:repo:wt"
+            unique_name_among("fix bug", &claude),
+            "fix bug:2",
+            "a Claude window the previous release opened counts as one"
         );
+        let files = same_kind_names(listing, WindowKind::Files);
         assert_eq!(
-            claude_base_window_name("repo:wt", true, None),
-            "yolo:repo:wt"
+            unique_name_among("repo:wt", &files),
+            "repo:wt",
+            "other kinds and unstamped windows never cause a suffix"
         );
+        let term = same_kind_names(listing, WindowKind::Term);
+        assert_eq!(unique_name_among("repo:wt", &term), "repo:wt:2");
+    }
+
+    /// The editor button finds its window by kind and path, then by the
+    /// previous release's exact name, and never takes a terminal for it.
+    #[test]
+    fn the_editor_window_is_found_by_its_stamps() {
+        let stamped = |id: &str| Some(FoundEditor::Stamped(id.into()));
+        let listing = "@1\tterm\t/w/wt\t\trepo:wt\n\
+                       @2\t\t\t\tedit:repo:wt\n\
+                       @3\tedit\t/w/wt\t\trenamed by hand\n\
+                       @4\tedit\t/w/other\t\trepo:other\n";
         assert_eq!(
-            claude_base_window_name("repo:wt", true, Some("opus")),
-            "opus:repo:wt"
+            find_editor(listing, "/w/wt", "repo:wt"),
+            stamped("@3"),
+            "kind and path win over the legacy name, whatever the tab says"
         );
+        let legacy_only = "@1\tterm\t/w/wt\t\trepo:wt\n@2\t\t\t\tedit:repo:wt\n";
+        assert_eq!(
+            find_editor(legacy_only, "/w/wt", "repo:wt"),
+            Some(FoundEditor::Legacy("@2".into()))
+        );
+        let terminal_only = "@1\tterm\t/w/wt\t\trepo:wt\n";
+        assert_eq!(find_editor(terminal_only, "/w/wt", "repo:wt"), None);
+        // A stamped window that happens to carry the old name is another
+        // kind's, not a legacy editor.
+        let other_kind = "@1\tterm\t/w/x\t\tedit:repo:wt\n";
+        assert_eq!(find_editor(other_kind, "/w/wt", "repo:wt"), None);
+        // A name with a tab in it does not shift the fields before it.
+        let tabbed = "@7\tedit\t/w/wt\t\tname\twith tab\n";
+        assert_eq!(find_editor(tabbed, "/w/wt", "x"), stamped("@7"));
+        // tmux prints a `$` back as `\$`, in paths and names alike.
+        let dollar = "@8\tedit\t/w/a\\$b\t\tx\n@9\t\t\t\tedit:a\\$b:wt\n";
+        assert_eq!(find_editor(dollar, "/w/a$b", "x"), stamped("@8"));
+        assert_eq!(
+            find_editor(dollar, "/elsewhere", "a$b:wt"),
+            Some(FoundEditor::Legacy("@9".into()))
+        );
+        let names = same_kind_names("@1\tterm\t/w\t\ta\\$b:wt\n", WindowKind::Term);
+        assert_eq!(unique_name_among("a$b:wt", &names), "a$b:wt:2");
     }
 
     #[test]
@@ -1049,16 +1261,16 @@ mod tests {
                     custom_prefix,
                     remote_control: false,
                 },
-                "claude:wt",
+                "repo:wt",
                 None,
             )
         };
 
         // A fresh session is named at launch; a resumed one keeps its own name.
-        assert_eq!(build(None, false, None, None), "claude -n 'claude:wt'");
+        assert_eq!(build(None, false, None, None), "claude -n 'repo:wt'");
         assert_eq!(
             build(None, true, None, None),
-            "claude --dangerously-skip-permissions -n 'claude:wt'"
+            "claude --dangerously-skip-permissions -n 'repo:wt'"
         );
         assert_eq!(
             build(Some("abc123"), false, None, None),
@@ -1074,7 +1286,7 @@ mod tests {
         // A custom button never gets the YOLO flag appended.
         assert_eq!(
             build(None, true, Some("claude --model opus"), Some("opus")),
-            "claude --model opus -n 'claude:wt'"
+            "claude --model opus -n 'repo:wt'"
         );
     }
 
@@ -1085,15 +1297,15 @@ mod tests {
     #[test]
     fn a_preminted_session_id_reaches_fresh_sessions_only() {
         assert_eq!(
-            claude_command_line(&ClaudeLaunch::default(), "claude:wt", Some("id-123")),
-            "claude -n 'claude:wt' --session-id 'id-123'"
+            claude_command_line(&ClaudeLaunch::default(), "repo:wt", Some("id-123")),
+            "claude -n 'repo:wt' --session-id 'id-123'"
         );
         let resume = ClaudeLaunch {
             resume_session_id: Some("abc"),
             ..ClaudeLaunch::default()
         };
         assert_eq!(
-            claude_command_line(&resume, "claude:wt", Some("id-123")),
+            claude_command_line(&resume, "repo:wt", Some("id-123")),
             "claude -r 'abc'"
         );
     }
@@ -1110,19 +1322,19 @@ mod tests {
             ..ClaudeLaunch::default()
         };
         assert_eq!(
-            claude_command_line(&rc, "claude:wt", Some("id-1")),
-            "claude --remote-control -n 'claude:wt' --session-id 'id-1'"
+            claude_command_line(&rc, "repo:wt", Some("id-1")),
+            "claude --remote-control -n 'repo:wt' --session-id 'id-1'"
         );
         assert_eq!(
-            claude_command_line(&ClaudeLaunch { yolo: true, ..rc }, "yolo:wt", None),
-            "claude --dangerously-skip-permissions --remote-control -n 'yolo:wt'"
+            claude_command_line(&ClaudeLaunch { yolo: true, ..rc }, "repo:wt", None),
+            "claude --dangerously-skip-permissions --remote-control -n 'repo:wt'"
         );
         let resume = ClaudeLaunch {
             resume_session_id: Some("abc"),
             ..rc
         };
         assert_eq!(
-            claude_command_line(&resume, "claude:wt:2", None),
+            claude_command_line(&resume, "repo:wt:2", None),
             "claude --remote-control -r 'abc'"
         );
         assert_eq!(
@@ -1131,7 +1343,7 @@ mod tests {
                     yolo: true,
                     ..resume
                 },
-                "yolo:wt",
+                "repo:wt",
                 None
             ),
             "claude --dangerously-skip-permissions --remote-control -r 'abc'"
@@ -1139,7 +1351,7 @@ mod tests {
 
         // Off means absent, not `--remote-control=false` or similar.
         assert!(
-            !claude_command_line(&ClaudeLaunch::default(), "claude:wt", None)
+            !claude_command_line(&ClaudeLaunch::default(), "repo:wt", None)
                 .contains("remote-control")
         );
     }
@@ -1162,7 +1374,7 @@ mod tests {
                     custom_prefix: custom.map(|(_, prefix)| prefix),
                     remote_control: true,
                 };
-                let line = claude_command_line(&launch, "claude:wt", Some("id-1"));
+                let line = claude_command_line(&launch, "repo:wt", Some("id-1"));
                 let words: Vec<&str> = line.split(' ').collect();
                 let at = words
                     .iter()
@@ -1186,10 +1398,10 @@ mod tests {
             remote_control: true,
             ..ClaudeLaunch::default()
         };
-        let (line, remembered) = launch_lines(&fresh, "yolo:wt", "id-1");
+        let (line, remembered) = launch_lines(&fresh, "repo:wt", "id-1");
         assert_eq!(
             line,
-            "claude --dangerously-skip-permissions --remote-control -n 'yolo:wt' --session-id 'id-1'"
+            "claude --dangerously-skip-permissions --remote-control -n 'repo:wt' --session-id 'id-1'"
         );
         assert_eq!(
             remembered,
@@ -1201,7 +1413,7 @@ mod tests {
             remote_control: true,
             ..ClaudeLaunch::default()
         };
-        let (line, remembered) = launch_lines(&resume, "claude:wt", "id-2");
+        let (line, remembered) = launch_lines(&resume, "repo:wt", "id-2");
         assert_eq!(line, "claude --remote-control -r 'id-2'");
         assert_eq!(remembered, line);
     }
@@ -1278,8 +1490,14 @@ mod tests {
     /// the pane's foreground command: a shell at the prompt is an open window
     /// whose Claude has exited, not a live session.
     #[test]
+    fn claude_window_names_are_unescaped() {
+        let windows = parse_claude_windows("@1\tnode\tsess-a\tcost \\$5\n");
+        assert_eq!(windows[0].window_name, "cost $5");
+    }
+
+    #[test]
     fn claude_windows_parse_from_stamps_and_foreground_command() {
-        let out = "@1\tnode\tsess-a\tclaude:wt\n\
+        let out = "@1\tnode\tsess-a\trepo:wt\n\
                    @2\tzsh\tsess-b\tyolo:other\n\
                    @3\tvim\t\tedit:wt\n\
                    @4\tforestui\tsess-c\tforestui\n\
@@ -1292,7 +1510,7 @@ mod tests {
         );
         assert_eq!(windows[0].session_id, "sess-a");
         assert!(windows[0].running);
-        assert_eq!(windows[0].window_name, "claude:wt");
+        assert_eq!(windows[0].window_name, "repo:wt");
         assert_eq!(windows[1].session_id, "sess-b");
         assert!(!windows[1].running, "a shell at the prompt is not running");
     }
@@ -1319,7 +1537,7 @@ mod tests {
             "it's",
             "a!b",
             "back\\slash",
-            "claude:wt",
+            "repo:wt",
         ] {
             let out = std::process::Command::new("/bin/sh")
                 .arg("-c")
@@ -1370,14 +1588,14 @@ mod tests {
     #[test]
     fn a_generated_startup_file_sources_the_one_it_replaced() {
         let dir = Path::new("/tmp/launch");
-        let tail = startup_tail("claude:wt", "sess-1", "claude");
+        let tail = startup_tail("repo:wt", "sess-1", "claude");
         let tail = tail.as_str();
 
         let zsh = startup_for(
             "/usr/bin/zsh",
             dir,
             &home(),
-            "claude:wt",
+            "repo:wt",
             "sess-1",
             "claude",
             "claude -r 'sess-1'",
@@ -1396,7 +1614,7 @@ mod tests {
             "/bin/bash",
             dir,
             &home(),
-            "claude:wt",
+            "repo:wt",
             "sess-1",
             "claude",
             "claude -r 'sess-1'",
@@ -1410,7 +1628,7 @@ mod tests {
             "/bin/dash",
             dir,
             &home(),
-            "claude:wt",
+            "repo:wt",
             "sess-1",
             "claude",
             "claude -r 'sess-1'",
@@ -1443,7 +1661,7 @@ mod tests {
             "/bin/sh",
             dir,
             &inherited,
-            "claude:wt",
+            "repo:wt",
             "sess-1",
             "claude",
             "claude -r 'sess-1'",
@@ -1527,7 +1745,7 @@ mod tests {
                 path.to_str().expect("utf-8"),
                 &launch,
                 &home_env,
-                "claude:wt",
+                "repo:wt",
                 "sess-1",
                 &running,
                 "claude -r 'MINE'",
@@ -1578,16 +1796,8 @@ mod tests {
     fn a_generated_startup_file_sweeps_itself_up() {
         let dir = Path::new("/tmp/launch");
         for shell in ["/usr/bin/zsh", "/bin/bash", "/bin/sh"] {
-            let startup = startup_for(
-                shell,
-                dir,
-                &home(),
-                "claude:wt",
-                "sess-1",
-                "claude",
-                "claude",
-            )
-            .expect("a known shell");
+            let startup = startup_for(shell, dir, &home(), "repo:wt", "sess-1", "claude", "claude")
+                .expect("a known shell");
             let last = &startup.files.last().expect("a file").1;
             assert!(
                 last.contains("rm -rf '/tmp/launch'"),
@@ -1605,7 +1815,7 @@ mod tests {
                 shell,
                 Path::new("/tmp/l"),
                 &home(),
-                "claude:wt",
+                "repo:wt",
                 "sess-1",
                 "claude",
                 "claude",
@@ -1620,7 +1830,7 @@ mod tests {
     /// returns can lose the race to Claude's first hook.
     #[test]
     fn the_startup_file_stamps_before_it_launches() {
-        let tail = startup_tail("yolo:wt", "sess-1", "claude -n 'yolo:wt'");
+        let tail = startup_tail("repo:wt", "sess-1", "claude -n 'repo:wt'");
         let stamp = tail.find("@claude_birth_name").expect("a stamp");
         let monitor = tail.find("set -m").expect("job control");
         let launch = tail.find("claude -n").expect("the command");
@@ -1628,6 +1838,6 @@ mod tests {
             stamp < monitor && monitor < launch,
             "out of order: {tail:?}"
         );
-        assert!(tail.contains("@claude_birth_name 'yolo:wt'"));
+        assert!(tail.contains("@claude_birth_name 'repo:wt'"));
     }
 }
