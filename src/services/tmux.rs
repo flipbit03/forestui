@@ -140,6 +140,12 @@ pub fn current_window() -> Option<String> {
 /// window's kind, tag and path. Left there, the tab would read as a terminal,
 /// and a relaunch from outside tmux, which knows forestui's window by its name
 /// *and* its missing kind, would start a second forestui beside this one.
+///
+/// The Claude stamps stay: another pane of this window may still hold a live
+/// Claude session, and they are what tracks it. And a second forestui started
+/// in a tab the first one tracks takes that tab over in tmux while the first
+/// still remembers it — the cost is at most an editor window not found again,
+/// for a tab nobody edits in once forestui runs there.
 pub fn rename_window(name: &str) -> bool {
     let Some(window) = current_window() else {
         return false;
