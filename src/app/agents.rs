@@ -1049,6 +1049,20 @@ impl App {
                 None => commands.extend(ts::unmanage(window, true)),
             }
         }
+        // A tagged window still waiting on a read has no `applied` entry, but
+        // may still show an icon: it gets its idle look too. If it is gone,
+        // tmux refuses the set and nothing is lost.
+        for window in self.agents.closing.keys() {
+            if self.agents.applied.contains_key(window) {
+                continue;
+            }
+            if let Some(tag) = self.agents.tags.get(window) {
+                let idle = ts::tab_values(&look, Some(tag), None);
+                for (option, value) in idle.options() {
+                    commands.push(ts::set_or_unset(window, option, value));
+                }
+            }
+        }
         commands
     }
 
@@ -1679,6 +1693,23 @@ mod tests {
         });
         assert!(app.agents.windows_in_flight);
         assert_eq!(app.agents.tags.len(), 2);
+    }
+
+    /// Exit returns a tagged window still waiting on a read to its idle look
+    /// as well, so a spinner it showed cannot stay frozen on it.
+    #[tokio::test]
+    async fn exit_idles_windows_still_waiting_on_a_read() {
+        let (_dir, mut app) = engine();
+        let _ = app.agents_window_commands();
+        app.agents_notice(Notice::WindowClosed {
+            window: "@6".into(),
+        });
+        let commands = app.agents_release_commands();
+        let idle = ts::tab_values(&ts::TabLook::default(), Some("yolo"), None);
+        assert!(
+            commands.contains(&ts::set_window("@6", ts::BEFORE, &idle.before)),
+            "{commands:?}"
+        );
     }
 
     /// The seed adopts what an earlier run left: tags are merged into what

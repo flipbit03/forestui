@@ -133,11 +133,20 @@ pub fn current_window() -> Option<String> {
     tmux(&["display-message", "-p", "-t", &pane, "#{window_id}"]).map(|s| s.trim().to_string())
 }
 
-/// Rename the window forestui itself runs in.
+/// Rename the window forestui itself runs in, and make it plainly forestui's.
+///
+/// forestui may have been started in a window it opened earlier — a terminal
+/// tab, or a Claude window whose session exited — which still carries that
+/// window's kind, tag and path. Left there, the tab would read as a terminal,
+/// and a relaunch from outside tmux, which knows forestui's window by its name
+/// *and* its missing kind, would start a second forestui beside this one.
 pub fn rename_window(name: &str) -> bool {
     let Some(window) = current_window() else {
         return false;
     };
+    for option in [ts::KIND, ts::TAG, ts::PATH] {
+        tmux(&["set-option", "-wu", "-t", &window, option]);
+    }
     tmux(&["rename-window", "-t", &window, name]).is_some()
 }
 
@@ -191,7 +200,8 @@ pub fn pane_window(pane: &str) -> Option<PaneWindow> {
     Some(PaneWindow {
         tmux_session: parts.next()?.to_string(),
         window_id: parts.next()?.to_string(),
-        window_name: parts.next()?.to_string(),
+        // tmux prints a `$` in a name back as `\$`.
+        window_name: crate::services::tmux_control::unescape_option(parts.next()?),
     })
 }
 
@@ -473,7 +483,9 @@ fn parse_claude_windows(out: &str) -> Vec<ClaudeWindow> {
         }
         windows.push(ClaudeWindow {
             window_id: id.to_string(),
-            window_name: name.to_string(),
+            // tmux prints a `$` in a name back as `\$`; the name is compared
+            // with session titles and handed to the rename dialog.
+            window_name: crate::services::tmux_control::unescape_option(name),
             // forestui itself is not Claude either: a stamp left on the
             // window it now runs in (Claude ran there first) must not make
             // forestui's own tab an agent's.
@@ -1471,6 +1483,12 @@ mod tests {
     /// The live scan trusts only stamped windows, and decides "running" from
     /// the pane's foreground command: a shell at the prompt is an open window
     /// whose Claude has exited, not a live session.
+    #[test]
+    fn claude_window_names_are_unescaped() {
+        let windows = parse_claude_windows("@1\tnode\tsess-a\tcost \\$5\n");
+        assert_eq!(windows[0].window_name, "cost $5");
+    }
+
     #[test]
     fn claude_windows_parse_from_stamps_and_foreground_command() {
         let out = "@1\tnode\tsess-a\trepo:wt\n\
