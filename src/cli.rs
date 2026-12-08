@@ -99,6 +99,18 @@ pub fn is_forestui_window(name: &str) -> bool {
     name == "forestui" || name.starts_with("forestui-dev-")
 }
 
+/// Whether a `#{window_name}\t#{@forestui_kind}` listing holds forestui's own
+/// window. The name alone is not enough: windows forestui opens are named
+/// after a worktree, and a repository called `forestui` opened at its root
+/// gives a window called exactly that — stamped with a kind, which
+/// forestui's own window never is.
+fn lists_forestui_window(listing: &str) -> bool {
+    listing.lines().any(|line| {
+        let (name, kind) = line.split_once('\t').unwrap_or((line, ""));
+        kind.is_empty() && is_forestui_window(name)
+    })
+}
+
 /// tmux session name for a forest path.
 pub fn session_name(forest_path: Option<&str>) -> String {
     let folder = match forest_path {
@@ -189,10 +201,14 @@ pub fn ensure_tmux(args: &Args) -> anyhow::Result<()> {
     }
 
     // The session is alive but forestui may have been killed inside it.
-    let windows = tmux_output(&["list-windows", "-t", &target, "-F", "#{window_name}"])
+    let format = format!(
+        "#{{window_name}}\t#{{{}}}",
+        crate::services::tmux_status::KIND
+    );
+    let windows = tmux_output(&["list-windows", "-t", &target, "-F", &format])
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    if !windows.lines().any(is_forestui_window) {
+    if !lists_forestui_window(&windows) {
         let _ = tmux_output(&[
             "new-window",
             "-t",
@@ -281,6 +297,19 @@ mod tests {
         assert!(is_forestui_window("forestui"));
         assert!(is_forestui_window("forestui-dev-0930"));
         assert!(!is_forestui_window("claude:demo"));
+    }
+
+    /// A window forestui opened for a repository called `forestui` carries
+    /// the same name as forestui's own window, and a kind — which tells the
+    /// two apart, so a relaunch still starts forestui.
+    #[test]
+    fn a_repository_called_forestui_is_not_forestui() {
+        assert!(lists_forestui_window("forestui\t\n"));
+        assert!(lists_forestui_window("forestui-dev-0930\t\n"));
+        assert!(lists_forestui_window("forestui"), "no kind field at all");
+        assert!(!lists_forestui_window("forestui\tterm\nforestui\tclaude\n"));
+        assert!(lists_forestui_window("forestui\tterm\nforestui\t\n"));
+        assert!(!lists_forestui_window(""));
     }
 
     #[test]

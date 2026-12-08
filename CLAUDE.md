@@ -519,7 +519,14 @@ is named after the worktree alone and stamped, by window id right after
 - `@forestui_path` — where it was opened. The editor button finds its window
   by kind + path, not by name, so a renamed editor tab is still reused; a
   window called exactly `edit:<worktree>` with no kind (the previous
-  release's) counts too, for one release.
+  release's) counts too, for one release; it is then given a kind and path,
+  but no tag — its name already says `edit:`.
+
+Values read back through `list-windows -F` come with every `$` printed as
+`\$` — option values and window names alike — so the listing is unescaped
+before anything is compared. And because a window forestui opens at the root
+of a repository called `forestui` is named exactly `forestui`, the relaunch in
+`cli.rs` recognises forestui's own window by its name *and* its missing kind.
 
 The tab reads `<tag><separator><name>`, built by `tmux_status` from
 `Piece`s — the same pieces the Settings preview draws, so the two cannot
@@ -539,10 +546,12 @@ managed, idle or not; an untagged one only while a Claude runs in it. A
 `%window-close` notice is **not** proof a window closed — tmux sends one for
 every window of a grouped session that closes, though each lives on in the
 rest of the group — so a tag is dropped only once a read of the session's
-windows shows it gone, and nothing is sent to the window meanwhile. The tags
-also survive a reconnect (clearing them would draw live tabs untagged until
-the seed answers); a read after every seed drops the windows that closed
-while forestui was not connected. On exit, tagged windows keep their formats, tag and
+windows shows it gone, and nothing is sent to the window meanwhile (`closing`
+— not even a hand-back). The tags also survive a reconnect (clearing them
+would draw live tabs untagged until the seed answers), but every one of them
+waits in `closing` for the read that follows the seed, which drops the
+windows that closed while forestui was not connected. A failed read settles
+nothing and lets the waiting windows go on. On exit, tagged windows keep their formats, tag and
 separator, and only their icons go: tabs must not drop to identical bare
 names while forestui is closed. Under tmux older than 3.2 the tags are
 stamped but not drawn.

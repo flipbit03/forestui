@@ -282,8 +282,9 @@ fn marked_as_ours() -> bool {
 }
 
 /// Every window of the current session, one line each:
-/// `id \t kind \t path \t name`. The name goes last because it is the one
-/// field that can hold a tab (a session title is not the user's own text).
+/// `id \t kind \t path \t session \t name`. The name goes last because it
+/// is the one field that can hold a tab (a session title is not the user's
+/// own text).
 fn window_listing() -> String {
     let Some(session) = current_session() else {
         return String::new();
@@ -296,16 +297,18 @@ fn window_listing() -> String {
     tmux(&["list-windows", "-t", &session, "-F", &format]).unwrap_or_default()
 }
 
-/// One line of [`window_listing`].
-struct ListedWindow<'a> {
-    id: &'a str,
-    kind: &'a str,
-    path: &'a str,
-    session: &'a str,
-    name: &'a str,
+/// One line of [`window_listing`], unescaped: tmux prints a `$` in an option
+/// value or a window name back as `\$` (checked on tmux 3.4), so a path or
+/// name holding one would otherwise never equal the string forestui wrote.
+struct ListedWindow {
+    id: String,
+    kind: String,
+    path: String,
+    session: String,
+    name: String,
 }
 
-impl ListedWindow<'_> {
+impl ListedWindow {
     /// The kind a window counts as. A window with no kind of its own but a
     /// Claude session stamped on it — the previous release opened it — is a
     /// Claude window, so a resumed session cannot take its name.
@@ -313,20 +316,21 @@ impl ListedWindow<'_> {
         if self.kind.is_empty() && !self.session.is_empty() {
             WindowKind::Claude.as_str()
         } else {
-            self.kind
+            &self.kind
         }
     }
 }
 
-fn parse_listing(out: &str) -> impl Iterator<Item = ListedWindow<'_>> {
+fn parse_listing(out: &str) -> impl Iterator<Item = ListedWindow> + '_ {
+    use crate::services::tmux_control::unescape_option as unescape;
     out.lines().filter_map(|line| {
         let mut parts = line.splitn(5, '\t');
         Some(ListedWindow {
-            id: parts.next()?,
-            kind: parts.next()?,
-            path: parts.next()?,
-            session: parts.next()?,
-            name: parts.next()?,
+            id: parts.next()?.to_string(),
+            kind: unescape(parts.next()?),
+            path: unescape(parts.next()?),
+            session: parts.next()?.to_string(),
+            name: unescape(parts.next()?),
         })
     })
 }
@@ -335,7 +339,7 @@ fn parse_listing(out: &str) -> impl Iterator<Item = ListedWindow<'_>> {
 fn same_kind_names(out: &str, kind: WindowKind) -> Vec<String> {
     parse_listing(out)
         .filter(|w| w.kind() == kind.as_str())
-        .map(|w| w.name.to_string())
+        .map(|w| w.name)
         .collect()
 }
 
@@ -358,10 +362,10 @@ fn find_editor(out: &str, path: &str, worktree_name: &str) -> Option<FoundEditor
     let mut fallback = None;
     for window in parse_listing(out) {
         if window.kind == WindowKind::Edit.as_str() && window.path == path {
-            return Some(FoundEditor::Stamped(window.id.to_string()));
+            return Some(FoundEditor::Stamped(window.id));
         }
         if fallback.is_none() && window.kind.is_empty() && window.name == legacy {
-            fallback = Some(FoundEditor::Legacy(window.id.to_string()));
+            fallback = Some(FoundEditor::Legacy(window.id));
         }
     }
     fallback
@@ -539,9 +543,7 @@ pub enum EditorWindow {
     /// A new window, with its id and name.
     Opened(String, String),
     /// The worktree's editor window was already open, and is now selected.
-    /// Carries its id when it was the previous release's and has just been
-    /// stamped, so the caller can start drawing its tag.
-    Reused(Option<String>),
+    Reused,
     /// The worktree's editor window is open but could not be selected.
     /// Never a reason to start a second editor on the same files.
     Unreachable,
@@ -564,17 +566,19 @@ pub fn create_editor_window(
         if !select_window(&id) {
             return Some(EditorWindow::Unreachable);
         }
-        // Stamped now, so renaming it later cannot hide it from the next
-        // press — it keeps its old name, as names are the user's.
+        // The previous release's editor gets its kind and path now, so
+        // renaming it later cannot hide it from the next press. Not a tag:
+        // its name already says `edit:`, and names are left as they are, so
+        // its tab stays exactly what that release drew.
         if legacy {
-            stamp_window(
-                &id,
-                WindowKind::Edit,
-                WindowKind::Edit.as_str(),
-                worktree_path,
-            );
+            for (option, value) in [
+                (ts::KIND, WindowKind::Edit.as_str()),
+                (ts::PATH, worktree_path),
+            ] {
+                tmux(&["set-option", "-w", "-t", &id, option, value]);
+            }
         }
-        return Some(EditorWindow::Reused(legacy.then_some(id)));
+        return Some(EditorWindow::Reused);
     }
     let kind = WindowKind::Edit;
     let name = find_unique_window_name(worktree_name, kind);
@@ -1217,6 +1221,15 @@ mod tests {
         // A name with a tab in it does not shift the fields before it.
         let tabbed = "@7\tedit\t/w/wt\t\tname\twith tab\n";
         assert_eq!(find_editor(tabbed, "/w/wt", "x"), stamped("@7"));
+        // tmux prints a `$` back as `\$`, in paths and names alike.
+        let dollar = "@8\tedit\t/w/a\\$b\t\tx\n@9\t\t\t\tedit:a\\$b:wt\n";
+        assert_eq!(find_editor(dollar, "/w/a$b", "x"), stamped("@8"));
+        assert_eq!(
+            find_editor(dollar, "/elsewhere", "a$b:wt"),
+            Some(FoundEditor::Legacy("@9".into()))
+        );
+        let names = same_kind_names("@1\tterm\t/w\t\ta\\$b:wt\n", WindowKind::Term);
+        assert_eq!(unique_name_among("a$b:wt", &names), "a$b:wt:2");
     }
 
     #[test]

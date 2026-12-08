@@ -277,10 +277,13 @@ impl App {
         // everything is cheap and idempotent.
         agents.applied.clear();
         // The tags are kept — clearing them would draw every live tab
-        // untagged until the seed answers — and reconciled by the window
-        // read that follows the seed: windows that closed while forestui was
-        // not connected sent no notice. A read the old connection had in
-        // flight will be dropped, so it no longer counts.
+        // untagged until the seed answers — but none is trusted until the
+        // window read that follows the seed: a window that closed while
+        // forestui was not connected sent no notice, and must not be sent
+        // anything either. A read the old connection had in flight will be
+        // dropped, so it no longer counts.
+        let now = Instant::now();
+        agents.closing = agents.tags.keys().map(|w| (w.clone(), now)).collect();
         agents.windows_in_flight = false;
         agents.windows_recheck = false;
         agents.outer_sessions.clear();
@@ -345,7 +348,7 @@ impl App {
                     managed.push(window.to_string());
                 }
                 if !tag.is_empty() {
-                    tags.push((window.to_string(), tag.to_string()));
+                    tags.push((window.to_string(), tmux_control::unescape_option(tag)));
                 }
                 // The flag names the session it was raised for; a window now
                 // holding a different session (resumed, restarted) drops it.
@@ -429,6 +432,12 @@ impl App {
                 existing, asked, ..
             } => {
                 self.agents.windows_in_flight = false;
+                // A failed read settles nothing about which windows exist;
+                // the windows it was asked about are taken as alive rather
+                // than left frozen until some later notice.
+                if existing.is_none() {
+                    self.agents.closing.retain(|_, noticed| *noticed > asked);
+                }
                 if let Some(existing) = existing {
                     let agents = &mut self.agents;
                     let tagged_at = &agents.tagged_at;
@@ -927,12 +936,15 @@ impl App {
             }
         }
         // Untagged windows whose Claude session ended, or that an earlier
-        // run left formatted, go back to the user's settings.
+        // run left formatted, go back to the user's settings. A window still
+        // waiting on a read is neither: it may be gone, and is sent nothing.
         let stale: Vec<String> = self
             .agents
             .applied
             .keys()
-            .filter(|window| !desired.contains_key(*window))
+            .filter(|window| {
+                !desired.contains_key(*window) && !self.agents.closing.contains_key(*window)
+            })
             .cloned()
             .collect();
         for window in stale {
@@ -1615,6 +1627,41 @@ mod tests {
                 .iter()
                 .any(|c| c[3] == "@6" && c[4] == "window-status-format"),
             "the window that lives on is formatted again: {commands:?}"
+        );
+    }
+
+    /// After a reconnect nothing is sent to a tagged window until the read
+    /// that follows the seed says it still exists — not even the hand-back a
+    /// window adopted from the seed would otherwise get — and a failed read
+    /// lets the windows go on rather than freezing them.
+    #[tokio::test]
+    async fn after_a_reconnect_windows_wait_for_the_read() {
+        let (_dir, mut app) = engine();
+        app.agents.generation = Some(1);
+        let now = Instant::now();
+        app.agents.closing = app.agents.tags.keys().map(|w| (w.clone(), now)).collect();
+        app.agents_event(AgentEvent::Seed {
+            managed: vec!["@5".into(), "@6".into()],
+            tags: vec![("@5".into(), "edit".into()), ("@6".into(), "yolo".into())],
+            unseen: vec![],
+            generation: 1,
+        });
+        let (commands, _) = app.agents_window_commands();
+        assert!(
+            commands.iter().all(|c| c[3] != "@5" && c[3] != "@6"),
+            "{commands:?}"
+        );
+        app.agents_event(AgentEvent::Windows {
+            existing: None,
+            asked: Instant::now(),
+            generation: 1,
+        });
+        assert!(app.agents.closing.is_empty());
+        let (commands, _) = app.agents_window_commands();
+        assert!(commands.iter().any(|c| c[3] == "@5"), "{commands:?}");
+        assert!(
+            !commands.contains(&ts::unset_window("@5", "window-status-format")),
+            "{commands:?}"
         );
     }
 

@@ -720,10 +720,6 @@ struct SettingsSection {
     body: SectionBody,
     /// The control the section holds, to keep it on screen when it has focus.
     focus: usize,
-    /// A section to keep in view above this one while it has focus, even
-    /// when the page has scrolled past it: the tab controls keep the preview
-    /// of what they change on screen.
-    anchor: Option<usize>,
 }
 
 enum SectionBody {
@@ -789,7 +785,6 @@ impl SettingsSection {
             help: wrap(help),
             body,
             focus,
-            anchor: None,
         }
     }
 
@@ -856,7 +851,7 @@ fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec
             let glyph = crate::agent_status::Indicator::Working.glyph(spinner, frame_now);
             let look = modal.tab_look();
             let position = modal.tab_icon_position;
-            let mut sections = vec![
+            vec![
                 section(
                     "THEME",
                     &["forestui's colours, previewed live while you pick."],
@@ -943,14 +938,7 @@ fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec
                     )]),
                     SettingsModal::FOCUS_TAB_COLOUR,
                 ),
-            ];
-            // Every tab control keeps the preview in view.
-            if let Some(preview) = sections.iter().position(|s| s.title == "TAB PREVIEW") {
-                for section in &mut sections[preview + 1..] {
-                    section.anchor = Some(preview);
-                }
-            }
-            sections
+            ]
         }
         SettingsTab::Claude => {
             let status = modal.integration_status.label();
@@ -1160,17 +1148,22 @@ fn settings_page(
     let mut sticky = None;
     if !fits {
         fit_focused(&mut first, area.height);
-        // The focused section's anchor scrolled off the top: it is drawn
-        // pinned above the window instead, header and body only, when that
-        // still leaves the focused section room.
-        if let Some(anchor) = focused.and_then(|f| sections[f].anchor)
-            && anchor < first
-            && let SectionBody::Preview(line) = &sections[anchor].body
+        // A preview the window scrolled past stays pinned above it, header
+        // and line only: the controls below are what it previews. Whenever
+        // it is scrolled past, whatever has the focus — tying it to the focus
+        // would add and remove its rows as focus moves, sliding the page
+        // under a pointer about to click.
+        let preview = sections
+            .iter()
+            .position(|s| matches!(s.body, SectionBody::Preview(_)));
+        if let Some(preview) = preview
+            && preview < first
+            && let SectionBody::Preview(line) = &sections[preview].body
         {
-            let rows = 1 + sections[anchor].body.rows();
+            let rows = 1 + sections[preview].body.rows();
             if area.height >= rows + 1 + BUTTON_HEIGHT {
                 fit_focused(&mut first, area.height - rows);
-                sticky = Some((sections[anchor].title, line.clone()));
+                sticky = Some((sections[preview].title, line.clone()));
             }
         }
     }
@@ -2536,6 +2529,43 @@ mod tests {
             .find(|s| s.content == "|")
             .map(|s| s.style);
         assert_eq!(bar.and_then(|s| s.fg), theme::secondary().fg);
+    }
+
+    /// Moving the focus between controls already on screen — what a click
+    /// does — never slides the page, pinned preview or not.
+    #[test]
+    fn the_pinned_preview_does_not_slide_the_page() {
+        for (width, height) in [(120, 30), (80, 24)] {
+            let mut modal = SettingsModal::new(&Settings::default());
+            modal.select_tab(SettingsTab::Appearance);
+            modal.focus = SettingsModal::FOCUS_TAB_COLOUR;
+            let mut wrapped = Modal::Settings(Box::new(modal));
+            let (_, hits) = render_with_hits(&wrapped, width, height);
+            let place = |hits: &Hits, index: usize| {
+                hits.iter()
+                    .find(|(_, i, _)| *i == index)
+                    .map(|(rect, _, _)| *rect)
+            };
+            let visible: Vec<(usize, Option<Rect>)> = SettingsTab::Appearance
+                .controls()
+                .iter()
+                .chain(&[SettingsModal::FOCUS_SAVE])
+                .map(|i| (*i, place(&hits, *i)))
+                .filter(|(_, rect)| rect.is_some())
+                .collect();
+            for (index, before) in &visible {
+                assert!(wrapped.set_focus(*index));
+                let (screen, hits) = render_with_hits(&wrapped, width, height);
+                for (other, rect) in &visible {
+                    assert_eq!(
+                        place(&hits, *other),
+                        *rect,
+                        "{width}x{height}: focusing {index} moved {other}:\n{screen}"
+                    );
+                }
+                assert_eq!(place(&hits, *index), *before);
+            }
+        }
     }
 
     /// A preview too wide for the page loses whole samples, never half of
