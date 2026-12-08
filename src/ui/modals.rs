@@ -1637,7 +1637,7 @@ fn tab_picker(frame: &mut Frame, modal: &TabPickerModal, area: Rect, hits: &mut 
     column.gap();
     column.text(
         frame,
-        "↑/↓ choose · type on custom… · Enter apply · Esc cancel",
+        "↑/↓ choose · Enter apply · Esc cancel",
         theme::muted(),
     );
 }

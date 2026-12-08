@@ -140,6 +140,11 @@ exit 1
 GH
 chmod +x "$ROOT/bin/gh"
 
+# A terminal window runs a login shell, and on a machine with a message of
+# the day a fresh HOME gets it once a day — load, memory, the machine's IP
+# address — straight into a committed frame. `.hushlogin` turns it off.
+touch "$ROOT/home/.hushlogin"
+
 cat > "$ROOT/home/.gitconfig" <<'EOF'
 [user]
   name = Test
@@ -314,6 +319,22 @@ assert() {
     "$id" "$what" "$expected" "$actual" >&2
 }
 
+# tmux_q <tmux args...> — a tmux command's output, from the fixture's own
+# server. Run through tu like everything else, never from this shell, with
+# the socket named outright and TMUX/TMUX_PANE stripped — the same guard the
+# cleanup's kill-server uses, for the same reason.
+tmux_q() {
+  local out="$ROOT/tmux-q.out"
+  rm -f "$out" "$out.tmp"
+  tu kill --name "$SESS-q" >/dev/null 2>&1
+  tu run --name "$SESS-q" -- env -u TMUX -u TMUX_PANE sh -c \
+    'sock="$1"; out="$2"; shift 2; tmux -S "$sock" "$@" > "$out.tmp" 2>&1; mv "$out.tmp" "$out"' \
+    tmux_q "$TMUXDIR/tmux-$(id -u)/default" "$out" "$@" >/dev/null 2>&1
+  for _ in $(seq 1 100); do [ -f "$out" ] && break; sleep 0.05; done
+  cat "$out" 2>/dev/null
+  tu kill --name "$SESS-q" >/dev/null 2>&1
+}
+
 # ---------------------------------------------------------------- run
 
 echo "sweeping $LABEL -> $FRAMES"
@@ -407,14 +428,18 @@ if [ "$LABEL" != "python" ]; then
   focus_app; press Escape; sleep 1.0
 fi
 
-for spec in "e:UC-60:window-editor:edit:alpha" \
-            "t:UC-61:window-terminal:term:alpha" \
-            "o:UC-62:window-files:files:alpha" \
-            "n:UC-63:window-claude:claude:alpha" \
-            "y:UC-64:window-claude-yolo:yolo:alpha"; do
-  IFS=: read -r key id slug w1 w2 <<< "$spec"
+# Every window is named after the worktree alone; what opened it is the tab's
+# tag, drawn as `<tag>|<name>` once forestui has formatted the window. Names
+# are unique within a kind only, so only the second Claude window (YOLO)
+# carries a `:2`. The last field is a regex and keeps its colons.
+for spec in "e:UC-60:window-editor:edit[|]alpha:wt-a" \
+            "t:UC-61:window-terminal:term[|]alpha:wt-a" \
+            "o:UC-62:window-files:files[|]alpha:wt-a" \
+            "n:UC-63:window-claude:claude[|]alpha:wt-a" \
+            "y:UC-64:window-claude-yolo:yolo[|]alpha:wt-a:2"; do
+  IFS=: read -r key id slug pattern <<< "$spec"
   focus_app; press "$key"
-  await "$w1:$w2"
+  await "$pattern"
   sleep 1.0
   capture "$id" "$slug"
 done
@@ -451,14 +476,60 @@ assert UC-98 shell-outlives-claude "yes" "$alive"
 # Editor reuses its window; terminal always opens a new, uniquified one.
 focus_app; press e
 # Nothing new appears — that is the whole point of the case — so there is no
-# screen condition to wait on. `await "edit:alpha"` looked like one but matched
+# screen condition to wait on. `await "edit|alpha"` would look like one but match
 # the status bar UC-60 already left behind. The extra settle also carries the
 # UC-60 editor toast safely past its 5 s expiry before UC-67 captures.
 sleep 2.0
 capture UC-65 window-editor-reused
 focus_app; press t
-await "term:alpha:wt-a:2"; sleep 1.0
+await "term[|]alpha:wt-a:2"; sleep 1.0
 capture UC-66 window-terminal-uniquified
+
+# --- UC-99 / UC-100: tags, names and editor reuse (rust only) ---------------
+#
+# What a tab says is drawn by tmux from window options forestui stamps, so the
+# frame alone cannot tell a tag from a name prefix. These read the options
+# back off the fixture's own server.
+if [ "$LABEL" != "python" ]; then
+  # The custom button (prefix "opus") opens a third Claude window: same kind,
+  # so `:3`. Clicked by its label in the worktree's detail pane.
+  focus_app
+  tu mouse click --name "$SESS" --on-text "Opus" >/dev/null 2>&1
+  await "opus[|]alpha:wt-a:3"; sleep 1.0
+  # Eight windows do not fit a 140-column status line; tmux would elide some.
+  tu resize --name "$SESS" 220x44 >/dev/null 2>&1; sleep 1.5
+  capture UC-99 tags-and-names
+  bar="$(tail -1 "$FRAMES/UC-99-tags-and-names.txt")"
+  for tab in "1:edit|alpha:wt-a" "2:term|alpha:wt-a" "3:files|alpha:wt-a" \
+             "4:claude|alpha:wt-a" "5:yolo|alpha:wt-a:2" "6:term|alpha:wt-a:2" \
+             "7:opus|alpha:wt-a:3"; do
+    assert UC-99 "tab $tab" "yes" "$(case "$bar" in *"$tab"*) echo yes ;; *) echo no ;; esac)"
+  done
+  windows="$(tmux_q list-windows -a -F '#{window_index} #{@forestui_kind} #{@forestui_tag} #{window_name}')"
+  for line in "1 edit edit alpha:wt-a" "2 term term alpha:wt-a" "3 files files alpha:wt-a" \
+              "4 claude claude alpha:wt-a" "5 claude yolo alpha:wt-a:2" \
+              "6 term term alpha:wt-a:2" "7 claude opus alpha:wt-a:3"; do
+    assert UC-99 "stamped $line" "yes" \
+      "$(printf '%s\n' "$windows" | grep -qxF "$line" && echo yes || echo no)"
+  done
+  assert UC-99 every-window-stamped-with-its-path "7" \
+    "$(tmux_q list-windows -a -F '#{@forestui_path}' | grep -cxF "$ROOT/forest/alpha/wt-a")"
+  tu resize --name "$SESS" 140x44 >/dev/null 2>&1; sleep 1.0
+
+  # UC-100: the editor is found by its stamps, not its name — renamed by
+  # hand, it is still the worktree's editor, and pressing `e` selects it.
+  editor="$(tmux_q list-windows -a -F '#{window_id} #{@forestui_kind}' | awk '$2 == "edit" {print $1; exit}')"
+  tmux_q rename-window -t "$editor" "my editor" >/dev/null
+  focus_app; press e
+  await "edit[|]my editor"; sleep 1.5
+  capture UC-100 editor-reused-after-rename
+  assert UC-100 still-one-editor-window "1" \
+    "$(tmux_q list-windows -a -F '#{@forestui_kind}' | grep -cx edit)"
+  assert UC-100 renamed-editor-selected "$editor" \
+    "$(tmux_q list-windows -F '#{window_active} #{window_id}' | awk '$1 == 1 {print $2}')"
+  # Back to its own name, so the frames after this one stay what they were.
+  tmux_q rename-window -t "$editor" "alpha:wt-a" >/dev/null
+fi
 
 focus_app; press A; sleep 1.2
 capture UC-67 archived-section-toggle
@@ -679,13 +750,75 @@ assert UC-83 detail-follows-click "yes" "$(screen_has 'Repository: beta')"
 focus_app
 click_text "Terminal"; sleep 3
 capture UC-84 click-detail-control
-assert UC-84 terminal-window-opened "yes" "$(screen_has 'term:beta')"
+assert UC-84 terminal-window-opened "yes" "$(screen_has 'term[|]beta')"
 
 focus_app
 press a; await "Repository Path"; sleep 0.8
 click_text "Cancel"; sleep 1.5
 capture UC-86 click-modal-cancel
 assert UC-86 modal-dismissed-by-click "no" "$(screen_has 'Repository Path')"
+
+# --- UC-101 / UC-102: the tab look, applied and kept (rust only) -----------
+if [ "$LABEL" != "python" ]; then
+  # Tagged windows, and how many of their inactive "before" values hold $1.
+  tagged() { tmux_q list-windows -a -F '#{@forestui_tag}' | grep -c .; }
+  befores_with() {
+    tmux_q list-windows -a -F '#{@forestui_tag}	#{@forestui_before}' \
+      | awk -F '\t' -v c="$1" '$1 != "" && index($2, c) {n++} END {print n + 0}'
+  }
+  setting() {
+    python3 -c "import json,sys; print(json.load(open('$ROOT/home/.config/forestui/settings.json')).get(sys.argv[1]))" "$1" 2>/dev/null
+  }
+  # Settings → Appearance, onto the separator: Enter lands on the page's
+  # first control (theme), five more steps reach the separator.
+  open_separator() {
+    focus_app; press s; await "BRANCH PREFIX"; sleep 0.5
+    press Right; await "TAB PREVIEW"; sleep 0.3
+    press Enter Down Down Down Down Down Enter
+    await "Tab Separator"; sleep 0.5
+  }
+
+  # UC-101: Save applies the look to every tab at once — nothing reopens.
+  # Heavy bar (two rows below the current pipe), then the icon to the end.
+  open_separator
+  press Down Down Enter; sleep 0.5
+  press Up Right; sleep 0.3
+  press Down Down Down Enter
+  await "┃"; sleep 1.0
+  capture UC-101 settings-applied
+  windows="$(tagged)"
+  assert UC-101 every-tab-took-the-separator "$windows" "$(befores_with ┃)"
+  assert UC-101 saved-separator "┃" "$(setting tab_separator)"
+  assert UC-101 saved-position "end" "$(setting tab_icon_position)"
+  assert UC-101 status-line-shows-it "yes" "$(screen_has 'alpha:wt-a.*┃|┃.*alpha:wt-a')"
+
+  # Cancel changes nothing: pick another separator, then cancel the dialog.
+  open_separator
+  press Down Enter; sleep 0.5
+  press Escape; sleep 1.0
+  assert UC-101 cancel-left-every-tab "$windows" "$(befores_with ┃)"
+  assert UC-101 cancel-left-the-file "┃" "$(setting tab_separator)"
+
+  # UC-102: quitting forestui leaves the tags, separators and formats on
+  # the tabs; a new forestui adopts them — a look change reaches them all.
+  focus_app; press q; sleep 3
+  capture UC-102 quit-tags-stay
+  assert UC-102 tabs-keep-their-look "$windows" "$(befores_with ┃)"
+  assert UC-102 formats-kept "$windows" \
+    "$(tmux_q list-windows -a -F '#{@forestui_managed}#{window-status-format}' | grep -c '^1.*@forestui_before')"
+  assert UC-102 status-line-keeps-tags "yes" "$(screen_has 'claude┃alpha:wt-a +[0-9]+:yolo┃')"
+
+  session="$(tmux_q list-sessions -F '#{session_name}' | head -1)"
+  # Window 0 is free again: forestui's own window closed with it.
+  tmux_q new-window -t "$session:0" "$CMD_DIR/$(basename "${FUI_CMD[0]}") $ROOT/forest" >/dev/null
+  await "MAIN REPOSITORY|WORKTREE" 15000; sleep 2
+  open_separator
+  press Up Enter; sleep 0.5       # heavy bar -> thin bar
+  press Down Down Enter           # past the colour to Save
+  await "│alpha:wt-a"; sleep 1.0
+  capture UC-102 adopted-after-restart
+  assert UC-102 restart-adopts-every-tab "$windows" "$(befores_with │)"
+fi
 
 echo "done: $LABEL"
 if [ "$WAIT_TIMEOUTS" -gt 0 ]; then

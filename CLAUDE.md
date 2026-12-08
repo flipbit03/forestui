@@ -93,7 +93,7 @@ forestui/
 │       ├── git.rs            # Async git operations
 │       ├── tmux.rs           # tmux window management
 │       ├── tmux_control.rs   # The control-mode connection every tmux call uses
-│       ├── tmux_status.rs    # Agent icons as tmux options (pure)
+│       ├── tmux_status.rs    # Tab tags and agent icons as tmux options (pure)
 │       ├── live.rs           # Where each Claude session runs, and its state
 │       ├── github.rs         # gh CLI integration
 │       ├── claude_plugin.rs  # Installing the Claude Code title-sync plugin
@@ -247,9 +247,13 @@ itself rather than whatever `forestui` happens to be on `PATH`.
 A tmux window forestui opened and the Claude session running in it carry the
 same name, in both directions: renaming the tab renames the session, and
 `/rename` renames the tab. The two are **one string, verbatim** — nothing is
-added, stripped or parsed. A window called `yolo:thing` holds a session called
-`yolo:thing`. Prefixes are forestui's opening move when it creates a window,
-not a format anything reads back.
+added, stripped or parsed. A fresh window is the bare `<repo>:<worktree>`,
+whichever button opened it, and its session is called exactly that. What
+opened it — Claude, YOLO, a custom button — is not in the name at all: it is
+the tab's **tag** (see "Tab tags" below), because the name is shared with the
+session and its Remote Control name, and a launcher describes one run, not the
+conversation. A name an older release gave a prefix (`yolo:thing`) stays
+exactly as it is: names are the user's text, and nothing parses them.
 
 It is carried by a Claude Code **plugin** — a directory under the Claude config
 dir, which Claude discovers on its own. Installing therefore writes nothing to
@@ -427,17 +431,21 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   it — for that session only. A session already done when first seen raises
   nothing — a restart must not light up every old session — and a session
   "live elsewhere" never raises one: nobody can be seen looking at it.
-- **Displaying.** Claude windows get copies of the user's global
-  `window-status-format`/`-current-format` with `#{@forestui_icon}` /
-  `#{@forestui_glyph}` injected before `#W`; the icon wraps itself in
-  `#[push-default]`/`#[pop-default]` so the user's own style survives it. The
-  copies follow the global values through `refresh-client -B` subscriptions
+- **Displaying.** Managed windows (see "Tab tags") get copies of the user's
+  global `window-status-format`/`-current-format` with `#{@forestui_before}`
+  / `#{@forestui_after}` (`_active` on the current-tab copy) injected around
+  `#W`; every styled piece wraps itself in `#[push-default]`/`#[pop-default]`
+  so the user's own style survives it. The icon has no space after it,
+  anywhere — in tabs or the outer title — so it moves the text one column at
+  most, and in the default position none. The copies follow the global values through `refresh-client -B` subscriptions
   evaluated on forestui's own pane. Its window is **never managed**, even when
   a stamp or heartbeat places a Claude session there — a formatted own window
   would be read back as the user's format and every sync would inject one
   more icon, in its tab and every Claude tab alike (v2.11.1 shipped exactly
-  that). A read-back value is also stripped of `#{@forestui_icon}` /
-  `#{@forestui_glyph}` before use, so no path can stack them. There is
+  that). A read-back value is also stripped of every reference forestui has
+  injected — this release's four and the previous release's
+  `#{@forestui_icon}` / `#{@forestui_glyph}` — before use, so no path can
+  stack them. There is
   deliberately no pane title line: under tmux Claude's pane title is only its
   session name — the window's name again — so a line on the pane repeated the
   tab and cost a row.
@@ -450,10 +458,12 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   template to every session (`outer_format` is diffed like the rest).
   Every option is diffed against what was last sent — starting from
   *unknown*, so a reconnect or a crashed run's frozen spinner is overwritten
-  rather than assumed — handed back on exit (`unseen` excepted), and a
-  crashed run's leftovers (`@forestui_managed`) are adopted and cleaned on
-  the next start. Killed outright, forestui leaves its last icons in place
-  until it next starts.
+  rather than assumed — and on exit untagged windows are handed back
+  (`unseen` excepted) while tagged ones only lose their icons. A crashed or
+  previous run's leftovers (`@forestui_managed`) are adopted on the next
+  start: re-applied if tagged or still a Claude window, cleaned otherwise.
+  Killed outright, forestui leaves its last icons in place until it next
+  starts.
 - **Summaries rotate; one session's icon does not.** A place that stands for
   several sessions — the outer title, a sidebar row with several sessions, a
   collapsed repository — shows every *distinct* indicator in turn
@@ -473,10 +483,11 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   defaults to auto: on only when forestui's environment names Windows Terminal
   (`WT_SESSION`), Ghostty or ConEmu. Settings has Auto/On/Off — over SSH the
   environment rarely says, so that is where On is for.
-- **Icon injection is top-level only.** `inject` puts the icon before the
+- **Injection is top-level only.** `inject` puts its references around the
   first `#W`/`#{window_name}`/`#{=N:window_name}` at nesting depth 0; inside a
-  conditional or comparison it would show on one branch or change what is
-  compared.
+  conditional or comparison they would show on one branch or change what is
+  compared. A format with no top-level name gets `before` at its front and
+  `after` at its end.
 - **Animation.** The frame is derived from the wall clock
   (`agent_status::frame_at`), so every surface shows the same frame; a new
   frame is pushed only while a session forestui displays (in a window on its
@@ -490,6 +501,52 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
 Claude's process name is its version under the native installer
 (`~/.local/share/claude/versions/2.1.337`), so both the hook's walk and
 `live::looks_like_claude` accept a bare version and a `claude …` command line.
+
+### Tab tags
+
+Every window forestui opens — Claude (any button), editor, terminal, files —
+is named after the worktree alone and stamped, by window id right after
+`new-window` returns, with three window options:
+
+- `@forestui_kind` — `claude`, `edit`, `term` or `files`. Names are unique
+  **within a kind only**: `edit|repo:wt` and `term|repo:wt` coexist, a second
+  Claude window is `repo:wt:2`. Unique across kinds would give Claude
+  sessions a `:3` because an editor was open.
+- `@forestui_tag` — what the tab draws: `claude`, `yolo`, a custom button's
+  `prefix` (the JSON key keeps its old name for config compatibility),
+  `edit`, `term`, `files`. Stamped on every open, resumes included, so a
+  session resumed with another button shows that button.
+- `@forestui_path` — where it was opened. The editor button finds its window
+  by kind + path, not by name, so a renamed editor tab is still reused; a
+  window called exactly `edit:<worktree>` with no kind (the previous
+  release's) counts too, for one release.
+
+The tab reads `<tag><separator><name>`, built by `tmux_status` from
+`Piece`s — the same pieces the Settings preview draws, so the two cannot
+disagree. Settings (Appearance) has the look: the tag dimmed or not, the icon
+`start` / `middle` / `end` (`middle` takes the separator's slot, so the tab's
+width never changes — which is why every separator offered is one column
+wide, and `:` is not offered), the separator and its colour (yellow, red and
+green are the agent states' colours, so they are not offered). On the active
+tab the separator and icon are drawn plain. The four settings are strings
+validated on load, not serde enums: an unknown value costs only itself. Save
+applies the look to every managed window through `agents_sync` alone; nothing
+reaches tmux before Save, so Cancel has nothing to undo.
+
+The engine keeps the tag of every window it knows (filled as forestui opens
+windows and from the seed at every connect). A tagged window is always
+managed, idle or not; an untagged one only while a Claude runs in it. A
+`%window-close` notice is **not** proof a window closed — tmux sends one for
+every window of a grouped session that closes, though each lives on in the
+rest of the group — so a tag is dropped only once a read of the session's
+windows shows it gone. On exit, tagged windows keep their formats, tag and
+separator, and only their icons go: tabs must not drop to identical bare
+names while forestui is closed. Under tmux older than 3.2 the tags are
+stamped but not drawn.
+
+The plugin under `assets/claude-plugin/` knows nothing of tags and must not
+be edited for them: `claude_plugin.rs` compares file digests, so any byte
+change marks every install "Outdated". Rename sync is still `#W` only.
 
 ### Terminal input modes
 
@@ -800,8 +857,8 @@ proactively, not only when asked.
 scenarios with exact keystrokes and expected output. The P0 cases are the
 regression suite — run the relevant ones after any behavioural change.
 
-UC-53–70 (except the retired UC-59), the flow cases UC-78–84/86, and the
-guards UC-90/96 are automated —
+UC-53–70 (except the retired UC-59), the flow cases UC-78–84/86, the
+guards UC-90/96 and the tab-tag cases UC-99–102 are automated —
 frames plus on-disk assertions (`ASSERTIONS.txt`). Capture a build and compare
 two builds with:
 

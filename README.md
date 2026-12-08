@@ -125,7 +125,7 @@ With the plugin installed, every Claude session reports what it is doing, and
 forestui shows it everywhere at once:
 
 ```
- 0:forestui  1:◐ yolo:forestui  2:! yolo:forestui:2  3:? claude:spike  4:✓ claude:fix-bug  5:✗ claude:broken
+ 0:forestui  1:yolo◐forestui  2:yolo!forestui:2  3:claude?spike  4:claude✓fix-bug  5:claude✗broken  6:edit|forestui
 ```
 
 | Icon | Meaning |
@@ -136,9 +136,21 @@ forestui shows it everywhere at once:
 | `✓` | finished while you were not looking; clears when you look |
 | `✗` | ended on an API error while you were not looking; clears when you look |
 
-The icon sits in front of the name in the tmux tab (coloured on inactive tabs,
-in the tab's own colour on the active one), in front of the worktree in the
-sidebar, and on the session card.
+Every tab forestui opens reads `<tag>|<name>`: the **tag** says what opened
+the window — `claude`, `yolo`, a custom button's tag, `edit`, `term`, `files`
+— and is drawn dimmed, never part of the name. The name is the worktree's
+(`myrepo:feature`), the same string as the Claude session and its Remote
+Control name. The icon takes the separator's place, so a tab never changes
+width as its agent starts and stops; it is coloured on inactive tabs and in
+the tab's own colour on the active one. The icon also sits in front of the
+worktree in the sidebar and on the session card.
+
+Settings → Appearance shapes the tabs, with a live preview: dim the tag or
+not, put the icon at the start, in the middle (the separator's slot) or at the
+end, and pick the separator (`|` by default, or `│ ┃ - · • › » /`, a blank,
+or any single one-column character) and its colour. Save applies it to every
+tab at once. Tabs keep their tags when forestui exits, and forestui picks
+them up again on its next start.
 
 Where one icon stands for several sessions — your terminal's window title, a
 sidebar row with more than one session, a collapsed repository — it does not
@@ -147,7 +159,7 @@ second each, in the order `!` `?` `✗` `✓` spinner, all of them in step. A
 finished session never hides one that is still working; the spinner keeps
 spinning during its turn.
 
-The window title reads `◐ forestui-forest (my-host)`: the icon, the forest,
+The window title reads `◐forestui-forest (my-host)`: the icon, the forest,
 and the machine's short hostname — untick Settings → Terminal → *Show
 hostname in title* to leave the hostname out.
 
@@ -271,8 +283,10 @@ that half.
 ### TUI Editor Integration
 
 When your default editor is a TUI editor (vim, nvim, helix, nano, etc.),
-forestui opens it in a new tmux window named `edit:<worktree>`. This keeps your
-editing session organized alongside forestui and any Claude sessions.
+forestui opens it in a new tmux window tagged `edit` and named after the
+worktree, or switches to the one already open there — even after you rename
+its tab. This keeps your editing session organized alongside forestui and any
+Claude sessions.
 
 Supported TUI editors: `vim`, `nvim`, `vi`, `emacs`, `nano`, `helix`, `hx`,
 `micro`, `kakoune`, `kak`
@@ -316,20 +330,25 @@ Settings are stored in `~/.config/forestui/settings.json`:
     }
   ],
   "remote_control": true,
-  "title_hostname": true
+  "title_hostname": true,
+  "tab_tag_dim": true,
+  "tab_icon_position": "middle",
+  "tab_separator": "|",
+  "tab_separator_colour": "colour75"
 }
 ```
 
 Press `s` in the app to open Settings. It has four tabs — **General**
-(editor, branch prefix), **Appearance** (theme, spinner style and speed),
+(editor, branch prefix), **Appearance** (theme, spinner style and speed, the
+tmux tab look),
 **Claude** (the Claude Code integration, Remote Control, custom buttons) and
 **Terminal** (hostname in the title, the activity ring). Click a tab, or
 press ←/→ on the tab bar, or Ctrl+←/→ from anywhere in the dialog; one Save
 keeps the changes on every tab.
 
 Custom Claude buttons add extra entries to the CLAUDE section of the detail
-pane. Each one opens a tmux window named `<prefix>:<worktree>` running its
-command verbatim. A command containing `--dangerously-skip-permissions` is
+pane. Each one opens a tmux window named after the worktree and tagged with
+the button's tag (`prefix` in the JSON), running its command verbatim. A command containing `--dangerously-skip-permissions` is
 styled red.
 
 ## Development

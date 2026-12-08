@@ -1,4 +1,4 @@
-claude stub --dangerously-skip-permissions --remote-control -n yolo:alpha:wt-a --session-id <uuid>
+claude stub --dangerously-skip-permissions --remote-control -n alpha:wt-a:2 --session-id <uuid>
 
 
 
@@ -41,4 +41,4 @@ claude stub --dangerously-skip-permissions --remote-control -n yolo:alpha:wt-a -
 
 
 
-[forestui-<1:edit:alpha:wt-a  2:term:alpha:wt-a  3:files:alpha:wt-a  4:claude:alpha:wt-a  5:yolo:alpha:wt-a*"<host>" <clock>
+[forestui-<1:edit|alpha:wt-a  2:term|alpha:wt-a  3:files|alpha:wt-a  4:claude|alpha:wt-a  5:yolo|alpha:wt-a:2*"<host>" <clock>

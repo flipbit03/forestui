@@ -5,8 +5,25 @@ PASS UC-90     mouse-enabled                                  expected=on       
 PASS UC-90     any-motion-for-hover                           expected=yes                          actual=yes
 PASS UC-57     custom-button-count-on-claude-tab              expected=yes                          actual=yes
 PASS UC-97     claude-stub-ran                                expected=yes                          actual=yes
-PASS UC-97     window-stamped-with-its-name                   expected=claude:alpha:wt-a            actual=claude:alpha:wt-a
+PASS UC-97     window-stamped-with-its-name                   expected=alpha:wt-a                   actual=alpha:wt-a
 PASS UC-98     shell-outlives-claude                          expected=yes                          actual=yes
+PASS UC-99     tab 1:edit|alpha:wt-a                          expected=yes                          actual=yes
+PASS UC-99     tab 2:term|alpha:wt-a                          expected=yes                          actual=yes
+PASS UC-99     tab 3:files|alpha:wt-a                         expected=yes                          actual=yes
+PASS UC-99     tab 4:claude|alpha:wt-a                        expected=yes                          actual=yes
+PASS UC-99     tab 5:yolo|alpha:wt-a:2                        expected=yes                          actual=yes
+PASS UC-99     tab 6:term|alpha:wt-a:2                        expected=yes                          actual=yes
+PASS UC-99     tab 7:opus|alpha:wt-a:3                        expected=yes                          actual=yes
+PASS UC-99     stamped 1 edit edit alpha:wt-a                 expected=yes                          actual=yes
+PASS UC-99     stamped 2 term term alpha:wt-a                 expected=yes                          actual=yes
+PASS UC-99     stamped 3 files files alpha:wt-a               expected=yes                          actual=yes
+PASS UC-99     stamped 4 claude claude alpha:wt-a             expected=yes                          actual=yes
+PASS UC-99     stamped 5 claude yolo alpha:wt-a:2             expected=yes                          actual=yes
+PASS UC-99     stamped 6 term term alpha:wt-a:2               expected=yes                          actual=yes
+PASS UC-99     stamped 7 claude opus alpha:wt-a:3             expected=yes                          actual=yes
+PASS UC-99     every-window-stamped-with-its-path             expected=7                            actual=7
+PASS UC-100    still-one-editor-window                        expected=1                            actual=1
+PASS UC-100    renamed-editor-selected                        expected=@1                           actual=@1
 PASS UC-78     wt-name                                        expected=wt-a-renamed                 actual=wt-a-renamed
 PASS UC-78     wt-dir-exists                                  expected=yes                          actual=yes
 PASS UC-78     old-dir-gone                                   expected=yes                          actual=yes
@@ -21,3 +38,13 @@ PASS UC-82     single-forestui-window                         expected=1        
 PASS UC-83     detail-follows-click                           expected=yes                          actual=yes
 PASS UC-84     terminal-window-opened                         expected=yes                          actual=yes
 PASS UC-86     modal-dismissed-by-click                       expected=no                           actual=no
+PASS UC-101    every-tab-took-the-separator                   expected=8                            actual=8
+PASS UC-101    saved-separator                                expected=┃                          actual=┃
+PASS UC-101    saved-position                                 expected=end                          actual=end
+PASS UC-101    status-line-shows-it                           expected=yes                          actual=yes
+PASS UC-101    cancel-left-every-tab                          expected=8                            actual=8
+PASS UC-101    cancel-left-the-file                           expected=┃                          actual=┃
+PASS UC-102    tabs-keep-their-look                           expected=8                            actual=8
+PASS UC-102    formats-kept                                   expected=8                            actual=8
+PASS UC-102    status-line-keeps-tags                         expected=yes                          actual=yes
+PASS UC-102    restart-adopts-every-tab                       expected=8                            actual=8
