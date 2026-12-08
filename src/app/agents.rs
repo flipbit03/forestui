@@ -43,9 +43,11 @@ pub enum AgentEvent {
     /// generation (a read that outlived its connection is dropped).
     View(Box<TmuxView>, u64),
     /// What a previous run left on this session's windows: windows carrying
-    /// forestui's formats, and unseen flags to restore.
+    /// forestui's formats, the tags of the windows forestui opened, and
+    /// unseen flags to restore.
     Seed {
         managed: Vec<String>,
+        tags: Vec<(String, String)>,
         unseen: Vec<(String, Indicator)>,
         generation: u64,
     },
@@ -76,8 +78,9 @@ pub struct TmuxView {
 struct Applied {
     /// The user formats the injected copies were built from.
     formats: Option<(String, String)>,
-    icon: Option<String>,
-    glyph: Option<String>,
+    /// What `@forestui_before`, `_after` and their `_active` twins were
+    /// last set to, in [`ts::TabValues::options`] order.
+    values: [Option<String>; 4],
     unseen: Option<String>,
 }
 
@@ -103,9 +106,18 @@ const RECENT_REPORT: Duration = Duration::from_secs(30);
 /// overrule it (see `Tracker::screen`).
 const REPORT_SETTLE: Duration = Duration::from_secs(3);
 
-/// What one window should show: its most urgent indicator, and the unseen
-/// flag to persist with the session it belongs to.
-type Desired = (Option<Indicator>, Option<(Indicator, String)>);
+/// What one window should show.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Desired {
+    /// The most urgent indicator of the sessions in it.
+    indicator: Option<Indicator>,
+    /// The unseen flag to persist, with the session it belongs to.
+    unseen: Option<(Indicator, String)>,
+    /// Whether a live Claude session runs in it. A tagged window without
+    /// one is still managed, idle — but its unseen flag is not this run's
+    /// to clear until this run set one.
+    live: bool,
+}
 
 /// The engine's state, owned by [`App`].
 #[derive(Debug, Default)]
@@ -163,15 +175,13 @@ pub struct Agents {
     owners: HashMap<String, uuid::Uuid>,
     /// The last screen check's digest per session.
     screen_digests: HashMap<String, u64>,
-    /// Claude windows forestui just opened, managed before the live scan
-    /// sees Claude running in them (its shell starts first). Dropped once a
-    /// scan claims the window, or after [`PENDING_GRACE`].
-    pending: HashMap<String, Instant>,
+    /// The tag of every window forestui opened on this tmux, by window id:
+    /// filled as forestui opens windows and from the seed at every connect,
+    /// emptied as windows close. A tagged window is always managed — its tab
+    /// shows the tag whether or not Claude runs in it — so a just-opened
+    /// Claude window has its look before the live scan sees Claude start.
+    tags: HashMap<String, String>,
 }
-
-/// How long a just-opened Claude window is treated as one without the live
-/// scan's confirmation — long enough for Claude to start and stamp it.
-const PENDING_GRACE: Duration = Duration::from_secs(20);
 
 impl Agents {
     /// Bytes waiting for forestui's own terminal.
@@ -246,6 +256,9 @@ impl App {
         // A new connection knows nothing of what the old one set; resending
         // everything is cheap and idempotent.
         agents.applied.clear();
+        // Re-read from the seed below: windows that closed while forestui
+        // was not connected sent no notice.
+        agents.tags.clear();
         agents.outer_sessions.clear();
         agents.outer_prefix = None;
         agents.outer_format = None;
@@ -270,12 +283,12 @@ impl App {
         self.scan_live_sessions();
     }
 
-    /// Treat a window forestui just opened for Claude as a Claude window
-    /// right away: its tab format from its first frame.
-    pub(super) fn agents_adopt_window(&mut self, window_id: &str) {
+    /// A window forestui just opened, with the tag it was stamped with:
+    /// managed right away, so its tab shows the tag from its first frame.
+    pub(super) fn agents_track_window(&mut self, window_id: &str, tag: &str) {
         self.agents
-            .pending
-            .insert(window_id.to_string(), Instant::now());
+            .tags
+            .insert(window_id.to_string(), tag.to_string());
         self.agents_sync();
         self.scan_live_sessions();
     }
@@ -286,21 +299,26 @@ impl App {
         let pane = pane.to_string();
         tokio::task::spawn_blocking(move || {
             let format = format!(
-                "#{{window_id}}\t#{{{}}}\t#{{{}}}\t#{{@claude_session_id}}",
+                "#{{window_id}}\t#{{{}}}\t#{{{}}}\t#{{{}}}\t#{{@claude_session_id}}",
                 ts::MANAGED,
+                ts::TAG,
                 ts::UNSEEN
             );
             let out = tmux_control::run(&["list-windows", "-t", &pane, "-F", &format])
                 .unwrap_or_default();
             let mut managed = Vec::new();
+            let mut tags = Vec::new();
             let mut unseen = Vec::new();
             for line in out.lines() {
                 let parts: Vec<&str> = line.split('\t').collect();
-                let [window, is_managed, flag, session] = parts[..] else {
+                let [window, is_managed, tag, flag, session] = parts[..] else {
                     continue;
                 };
                 if !is_managed.is_empty() {
                     managed.push(window.to_string());
+                }
+                if !tag.is_empty() {
+                    tags.push((window.to_string(), tag.to_string()));
                 }
                 // The flag names the session it was raised for; a window now
                 // holding a different session (resumed, restarted) drops it.
@@ -313,6 +331,7 @@ impl App {
             }
             tx.send(AppEvent::Agents(AgentEvent::Seed {
                 managed,
+                tags,
                 unseen,
                 generation,
             }));
@@ -365,14 +384,20 @@ impl App {
                 self.agents_sync();
             }
             AgentEvent::Seed {
-                managed, unseen, ..
+                managed,
+                tags,
+                unseen,
+                ..
             } => {
-                // Windows a crashed run left formatted are adopted as managed
-                // with nothing known applied: the next sync either re-applies
-                // them (still a Claude window) or hands them back.
+                // Windows an earlier run left formatted are adopted as managed
+                // with nothing known applied: the next sync re-applies them
+                // (tagged, or still a Claude window) or hands them back.
                 for window in managed {
                     self.agents.applied.entry(window).or_default();
                 }
+                // Merged, not replaced: a window opened since the connect
+                // may not have been listed yet.
+                self.agents.tags.extend(tags);
                 for (session, flag) in unseen {
                     self.agents.tracker.seed_unseen(&session, flag);
                 }
@@ -421,7 +446,7 @@ impl App {
             Notice::WindowClosed { window } => {
                 // tmux discards a closed window's options itself.
                 self.agents.applied.remove(&window);
-                self.agents.pending.remove(&window);
+                self.agents.tags.remove(&window);
                 self.scan_live_sessions();
             }
             Notice::WindowsChanged => self.scan_live_sessions(),
@@ -729,12 +754,14 @@ impl App {
             .collect();
     }
 
-    /// What each Claude window on forestui's tmux should show, and every
-    /// session's indicator for the outer summary — per session, not per
-    /// window, so two states sharing a window both rotate. forestui's own
-    /// window is left out of the first: a session in one of its panes still
-    /// counts towards the summary, but the tab stays the user's.
-    fn agents_desired(&mut self) -> (HashMap<String, Desired>, Vec<Indicator>) {
+    /// What each managed window on forestui's tmux should show — the
+    /// windows forestui opened (tagged) and any other window with a live
+    /// Claude session — and every session's indicator for the outer summary:
+    /// per session, not per window, so two states sharing a window both
+    /// rotate. forestui's own window is left out of the first: a session in
+    /// one of its panes still counts towards the summary, but the tab stays
+    /// the user's.
+    fn agents_desired(&self) -> (HashMap<String, Desired>, Vec<Indicator>) {
         let mut desired: HashMap<String, Desired> = HashMap::new();
         let mut everywhere: Vec<Indicator> = Vec::new();
         let own = self.agents.own_window.as_deref();
@@ -753,70 +780,63 @@ impl App {
                 .unseen(&live.session_id)
                 .map(|flag| (flag, live.session_id.clone()));
             let want = desired.entry(window_id.clone()).or_default();
-            want.0 = Indicator::most_urgent(want.0.into_iter().chain(indicator));
-            want.1 = want.1.take().or(unseen);
+            want.indicator = Indicator::most_urgent(want.indicator.into_iter().chain(indicator));
+            want.unseen = want.unseen.take().or(unseen);
+            want.live = true;
         }
-        // Just-opened windows the scan has not confirmed yet.
-        self.agents.pending.retain(|window, opened| {
-            !desired.contains_key(window)
-                && own != Some(window.as_str())
-                && opened.elapsed() < PENDING_GRACE
-        });
-        for window in self.agents.pending.keys() {
-            desired.entry(window.clone()).or_default();
+        for window in self.agents.tags.keys() {
+            if own != Some(window.as_str()) {
+                desired.entry(window.clone()).or_default();
+            }
         }
         (desired, everywhere)
     }
 
-    /// Bring tmux in line with the current picture: icons, formats, title
-    /// unseen flags, the outer title and the progress ring. Only what
-    /// differs from what tmux was last told is sent.
-    pub(super) fn agents_sync(&mut self) {
-        if !tmux_control::connected() {
-            return;
-        }
+    /// What the windows need sent to match the current picture — formats,
+    /// tab values, unseen flags, and hand-backs for windows no longer
+    /// managed — recorded as sent; and every session's indicator, for the
+    /// outer summary.
+    fn agents_window_commands(&mut self) -> (Vec<Vec<String>>, Vec<Indicator>) {
         let spinner = spinner(&self.settings.agent_spinner);
         let frame = self.agents.frame;
-
+        let look = ts::TabLook::from_settings(&self.settings);
         let (desired, everywhere) = self.agents_desired();
-
         let base = match &self.agents.base_formats {
             (Some(a), Some(b)) => Some((a.clone(), b.clone())),
             _ => None,
         };
-        for (window, (indicator, unseen)) in &desired {
+        let mut commands: Vec<Vec<String>> = Vec::new();
+        for (window, want) in &desired {
+            let tag = self.agents.tags.get(window).map(String::as_str);
             let applied = self.agents.applied.entry(window.clone()).or_default();
-            let mut commands: Vec<Vec<String>> = Vec::new();
             if let Some(base) = &base
                 && applied.formats.as_ref() != Some(base)
             {
                 commands.extend(ts::manage(window, base));
                 applied.formats = Some(base.clone());
             }
-            let glyph = indicator.map_or("", |i| i.glyph(spinner, frame));
-            let icon = ts::icon_value(*indicator, glyph);
-            if applied.icon.as_deref() != Some(icon.as_str()) {
-                commands.push(ts::set_or_unset(window, ts::ICON, &icon));
-                applied.icon = Some(icon);
-            }
-            let plain = ts::glyph_value(*indicator, glyph);
-            if applied.glyph.as_deref() != Some(plain.as_str()) {
-                commands.push(ts::set_or_unset(window, ts::GLYPH, &plain));
-                applied.glyph = Some(plain);
-            }
-            let value = unseen.as_ref().map_or(String::new(), |(flag, session)| {
-                ts::unseen_value(*flag, session)
-            });
-            if applied.unseen.as_deref() != Some(value.as_str()) {
-                commands.push(ts::set_or_unset(window, ts::UNSEEN, &value));
-                applied.unseen = Some(value);
-            }
-            for command in &commands {
-                send(command);
+            let icon = want.indicator.map(|i| (i, i.glyph(spinner, frame)));
+            let values = ts::tab_values(&look, tag, icon);
+            commands.extend(apply_values(window, &mut applied.values, &values));
+            // A window with no live session leaves a flag it may have from
+            // an earlier run alone — clearing it before the live scan has
+            // run would lose a tick the user has not seen — and clears only
+            // one this run set.
+            if want.live || applied.unseen.as_ref().is_some_and(|v| !v.is_empty()) {
+                let value = want
+                    .unseen
+                    .as_ref()
+                    .map_or(String::new(), |(flag, session)| {
+                        ts::unseen_value(*flag, session)
+                    });
+                if applied.unseen.as_deref() != Some(value.as_str()) {
+                    commands.push(ts::set_or_unset(window, ts::UNSEEN, &value));
+                    applied.unseen = Some(value);
+                }
             }
         }
-        // Windows that stopped being Claude windows — the session ended, or a
-        // crashed run left them formatted — go back to the user's settings.
+        // Untagged windows whose Claude session ended, or that an earlier
+        // run left formatted, go back to the user's settings.
         let stale: Vec<String> = self
             .agents
             .applied
@@ -826,10 +846,24 @@ impl App {
             .collect();
         for window in stale {
             self.agents.applied.remove(&window);
-            for command in ts::unmanage(&window, false) {
-                send(&command);
-            }
+            commands.extend(ts::unmanage(&window, false));
         }
+        (commands, everywhere)
+    }
+
+    /// Bring tmux in line with the current picture: icons, formats, title
+    /// unseen flags, the outer title and the progress ring. Only what
+    /// differs from what tmux was last told is sent.
+    pub(super) fn agents_sync(&mut self) {
+        if !tmux_control::connected() {
+            return;
+        }
+        let (commands, everywhere) = self.agents_window_commands();
+        for command in &commands {
+            send(command);
+        }
+        let spinner = spinner(&self.settings.agent_spinner);
+        let frame = self.agents.frame;
 
         // The outer terminal: every state anywhere on this tmux, in turn.
         let rotation = Indicator::rotation(everywhere);
@@ -858,8 +892,7 @@ impl App {
             }
             self.agents.outer_format = Some(format);
         }
-        let prefix = shown(&rotation, slot)
-            .map_or(String::new(), |i| format!("{} ", i.glyph(spinner, frame)));
+        let prefix = ts::outer_prefix(shown(&rotation, slot).map(|i| i.glyph(spinner, frame)));
         if self.agents.outer_prefix.as_deref() != Some(prefix.as_str()) {
             for session in &self.agents.outer_sessions {
                 if prefix.is_empty() {
@@ -899,6 +932,23 @@ impl App {
         }
     }
 
+    /// What exit sends for the windows: tagged windows back to their idle
+    /// look, every other window handed back.
+    fn agents_release_commands(&mut self) -> Vec<Vec<String>> {
+        let look = ts::TabLook::from_settings(&self.settings);
+        let mut commands = Vec::new();
+        for (window, applied) in &mut self.agents.applied {
+            match self.agents.tags.get(window) {
+                Some(tag) => {
+                    let idle = ts::tab_values(&look, Some(tag), None);
+                    commands.extend(apply_values(window, &mut applied.values, &idle));
+                }
+                None => commands.extend(ts::unmanage(window, true)),
+            }
+        }
+        commands
+    }
+
     /// Whether to send the outer terminal OSC 9;4 progress. A terminal that
     /// does not know 9;4 can show any OSC 9 as a desktop notification — a
     /// "4;3;0" toast every ten seconds — so "auto" only says yes for the
@@ -919,18 +969,20 @@ impl App {
         self.redraw = true;
     }
 
-    /// Hand every window, session and pane option back, for a clean exit.
-    /// Unseen flags stay: they are how the next run shows a tick the user has
-    /// not looked at yet. Waits (briefly) for tmux to acknowledge.
+    /// Hand every window, session and pane option back, for a clean exit —
+    /// except what the windows forestui opened need to keep their look:
+    /// their tags, formats and separators stay, and only the live icons go,
+    /// so the tabs do not drop to identical bare names while forestui is
+    /// closed. The next run adopts them. Unseen flags stay too: they are how
+    /// the next run shows a tick the user has not looked at yet. Waits
+    /// (briefly) for tmux to acknowledge.
     pub(super) fn agents_release(&mut self) {
         tmux_control::shutting_down();
         if !tmux_control::connected() {
             return;
         }
-        for window in self.agents.applied.keys() {
-            for command in ts::unmanage(window, true) {
-                send(&command);
-            }
+        for command in self.agents_release_commands() {
+            send(&command);
         }
         for session in &self.agents.outer_sessions {
             for option in ["set-titles", "set-titles-string", ts::OUTER] {
@@ -993,6 +1045,23 @@ fn resolved(path: &str) -> String {
         return String::new();
     }
     crate::state::resolve(path).to_string_lossy().into_owned()
+}
+
+/// The commands that bring a window's four tab values from `applied` to
+/// `values`, recording what was sent.
+fn apply_values(
+    window: &str,
+    applied: &mut [Option<String>; 4],
+    values: &ts::TabValues,
+) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    for (slot, (option, value)) in applied.iter_mut().zip(values.options()) {
+        if slot.as_deref() != Some(value) {
+            commands.push(ts::set_or_unset(window, option, value));
+            *slot = Some(value.to_string());
+        }
+    }
+    commands
 }
 
 fn strings(args: &[&str]) -> Vec<String> {
@@ -1171,9 +1240,9 @@ mod tests {
     }
 
     /// forestui's own window never gets icons, even holding a Claude
-    /// session or a just-opened entry: its tab is not an agent's, and its
-    /// formats are what the subscriptions read the user's from. The session
-    /// still counts towards the outer summary.
+    /// session or a tag: its tab is not an agent's, and its formats are what
+    /// the subscriptions read the user's from. The session still counts
+    /// towards the outer summary.
     #[tokio::test]
     async fn forestui_own_window_is_never_managed() {
         use crate::agent_status::AgentState;
@@ -1195,14 +1264,213 @@ mod tests {
                 .tracker
                 .observe(id, AgentState::Working, 1, false);
         }
-        app.agents.pending.insert("@1".into(), Instant::now());
-        app.agents.pending.insert("@3".into(), Instant::now());
+        app.agents.tags.insert("@1".into(), "claude".into());
+        app.agents.tags.insert("@3".into(), "edit".into());
 
         let (desired, everywhere) = app.agents_desired();
         let mut windows: Vec<&str> = desired.keys().map(String::as_str).collect();
         windows.sort_unstable();
         assert_eq!(windows, ["@2", "@3"]);
         assert_eq!(everywhere.len(), 2, "both sessions feed the summary");
+    }
+
+    /// An app with the user's formats known, a tagged editor window `@5`, a
+    /// tagged Claude window `@6` working, and an untagged window `@7` with a
+    /// Claude the user started by hand, also working.
+    fn engine() -> (tempfile::TempDir, App) {
+        use crate::agent_status::AgentState;
+        use crate::services::live::LiveSession;
+        let (dir, mut app) = crate::app::test_support::app_with_fixture();
+        app.agents.base_formats = (Some(" #I:#W ".into()), Some(" #I:#W* ".into()));
+        app.agents.tags.insert("@5".into(), "edit".into());
+        app.agents.tags.insert("@6".into(), "yolo".into());
+        for (id, window) in [("tagged", "@6"), ("by-hand", "@7")] {
+            app.live_sessions.insert(
+                id.into(),
+                LiveSession::new(
+                    id,
+                    LivePlace::Window {
+                        window_id: window.into(),
+                        window_name: window.into(),
+                    },
+                ),
+            );
+            app.agents
+                .tracker
+                .observe(id, AgentState::Working, 1, false);
+        }
+        (dir, app)
+    }
+
+    /// The commands that set `option` on `window`, among `commands`.
+    fn sets<'a>(commands: &'a [Vec<String>], window: &str, option: &str) -> Vec<&'a Vec<String>> {
+        commands
+            .iter()
+            .filter(|c| c.get(3).map(String::as_str) == Some(window))
+            .filter(|c| c.get(4).map(String::as_str) == Some(option))
+            .collect()
+    }
+
+    /// A tagged window is managed with or without a live Claude: idle, it
+    /// shows its tag and separator. An untagged window is managed only
+    /// while its Claude lives, and handed back when it leaves.
+    #[tokio::test]
+    async fn tagged_windows_stay_managed_and_untagged_ones_follow_claude() {
+        let (_dir, mut app) = engine();
+        let (commands, _) = app.agents_window_commands();
+        let look = ts::TabLook::default();
+        let idle_edit = ts::tab_values(&look, Some("edit"), None);
+        assert_eq!(
+            sets(&commands, "@5", ts::BEFORE),
+            [&ts::set_window("@5", ts::BEFORE, &idle_edit.before)]
+        );
+        assert!(
+            sets(&commands, "@5", "window-status-format")
+                .iter()
+                .any(|c| c[5].contains("#{@forestui_before}#W#{@forestui_after}")),
+            "the idle tagged window gets the formats"
+        );
+        let glyph =
+            Indicator::Working.glyph(spinner(&app.settings.agent_spinner), app.agents.frame);
+        let busy = ts::tab_values(&look, Some("yolo"), Some((Indicator::Working, glyph)));
+        assert_eq!(
+            sets(&commands, "@6", ts::BEFORE),
+            [&ts::set_window("@6", ts::BEFORE, &busy.before)]
+        );
+        let by_hand = ts::tab_values(&look, None, Some((Indicator::Working, glyph)));
+        assert_eq!(
+            sets(&commands, "@7", ts::BEFORE_ACTIVE),
+            [&ts::set_window(
+                "@7",
+                ts::BEFORE_ACTIVE,
+                &by_hand.before_active
+            )]
+        );
+        assert!(
+            sets(&commands, "@5", ts::UNSEEN).is_empty(),
+            "a window with no live session leaves a flag an earlier run left"
+        );
+
+        // Both Claudes leave.
+        app.live_sessions.clear();
+        let (commands, _) = app.agents_window_commands();
+        assert!(
+            commands.contains(&ts::unset_window("@7", "window-status-format")),
+            "the untagged window is handed back"
+        );
+        assert!(
+            !commands.contains(&ts::unset_window("@6", "window-status-format")),
+            "the tagged one is not"
+        );
+        let idle_yolo = ts::tab_values(&look, Some("yolo"), None);
+        assert_eq!(
+            sets(&commands, "@6", ts::BEFORE),
+            [&ts::set_window("@6", ts::BEFORE, &idle_yolo.before)]
+        );
+        assert!(app.agents.applied.contains_key("@5"));
+        assert!(app.agents.applied.contains_key("@6"));
+        assert!(!app.agents.applied.contains_key("@7"));
+
+        // A closed window loses its tag with it.
+        app.agents_notice(Notice::WindowClosed {
+            window: "@5".into(),
+        });
+        assert!(!app.agents.tags.contains_key("@5"));
+    }
+
+    /// A Settings change is a sync away from every tab: exactly the values
+    /// that differ are re-sent, nothing else.
+    #[tokio::test]
+    async fn a_tab_setting_resends_only_what_changed() {
+        let (_dir, mut app) = engine();
+        app.live_sessions.clear();
+        let _ = app.agents_window_commands();
+        let (again, _) = app.agents_window_commands();
+        assert!(again.is_empty(), "nothing changed, nothing sent: {again:?}");
+
+        // A new separator colour changes the inactive tabs' "before" only.
+        app.settings.tab_separator_colour = "colour140".into();
+        let (commands, _) = app.agents_window_commands();
+        let mut options: Vec<(&str, &str)> = commands
+            .iter()
+            .map(|c| (c[3].as_str(), c[4].as_str()))
+            .collect();
+        options.sort_unstable();
+        assert_eq!(options, [("@5", ts::BEFORE), ("@6", ts::BEFORE)]);
+        assert!(commands[0][5].contains("fg=colour140"));
+
+        // The end position moves nothing on idle tabs: no icon to move.
+        app.settings.tab_icon_position = "end".into();
+        let (commands, _) = app.agents_window_commands();
+        assert!(commands.is_empty(), "{commands:?}");
+
+        // A new separator reaches both variants of "before".
+        app.settings.tab_separator = "┃".into();
+        let (commands, _) = app.agents_window_commands();
+        assert_eq!(commands.len(), 4);
+        assert!(commands.iter().all(|c| c[5].contains('┃')));
+    }
+
+    /// Exit leaves the windows forestui opened their look — formats, tag,
+    /// separator, the managed marker — at their idle values, and hands every
+    /// other window back.
+    #[tokio::test]
+    async fn exit_keeps_tags_and_clears_only_icons() {
+        let (_dir, mut app) = engine();
+        let _ = app.agents_window_commands();
+        let commands = app.agents_release_commands();
+        let look = ts::TabLook::default();
+        let idle_yolo = ts::tab_values(&look, Some("yolo"), None);
+        assert_eq!(
+            sets(&commands, "@6", ts::BEFORE),
+            [&ts::set_window("@6", ts::BEFORE, &idle_yolo.before)],
+            "the working icon goes, the tag stays"
+        );
+        assert!(
+            sets(&commands, "@5", ts::BEFORE).is_empty(),
+            "an idle tagged window is already as it should be left"
+        );
+        for window in ["@5", "@6"] {
+            for option in [
+                "window-status-format",
+                "window-status-current-format",
+                ts::TAG,
+                ts::KIND,
+                ts::PATH,
+                ts::MANAGED,
+                ts::UNSEEN,
+            ] {
+                assert!(
+                    !commands.contains(&ts::unset_window(window, option)),
+                    "{window} loses {option}"
+                );
+            }
+        }
+        for option in ["window-status-format", ts::BEFORE, ts::MANAGED] {
+            assert!(
+                commands.contains(&ts::unset_window("@7", option)),
+                "the hand-started Claude's window keeps {option}"
+            );
+        }
+        assert!(!commands.contains(&ts::unset_window("@7", ts::UNSEEN)));
+    }
+
+    /// The seed adopts what an earlier run left: tags are merged into what
+    /// this run already knows, so a window opened since the connect stays.
+    #[tokio::test]
+    async fn the_seed_merges_tags() {
+        let (_dir, mut app) = crate::app::test_support::app_with_fixture();
+        app.agents.generation = Some(3);
+        app.agents.tags.insert("@9".into(), "term".into());
+        app.agents_event(AgentEvent::Seed {
+            managed: vec!["@4".into()],
+            tags: vec![("@4".into(), "opus".into())],
+            unseen: vec![],
+            generation: 3,
+        });
+        assert_eq!(app.agents.tags.get("@4").map(String::as_str), Some("opus"));
+        assert_eq!(app.agents.tags.get("@9").map(String::as_str), Some("term"));
+        assert!(app.agents.applied.contains_key("@4"));
     }
 
     #[test]

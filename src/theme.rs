@@ -532,3 +532,41 @@ pub fn agent(indicator: crate::agent_status::Indicator) -> Style {
     };
     Style::default().fg(colour)
 }
+
+/// A tmux colour as forestui can draw it, for previews of the tmux bar:
+/// `colourN` is the indexed colour, `#rrggbb` its RGB. Anything else — the
+/// empty "no colour of its own" included — is `None`.
+pub fn tmux_colour(colour: &str) -> Option<Color> {
+    if let Some(index) = colour.strip_prefix("colour") {
+        return index.parse::<u8>().ok().map(Color::Indexed);
+    }
+    let hex = colour.strip_prefix('#').filter(|h| h.len() == 6)?;
+    let byte = |at: usize| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok();
+    Some(Color::Rgb(byte(0)?, byte(2)?, byte(4)?))
+}
+
+/// The tmux colour an agent indicator is drawn in on an inactive tab.
+pub fn tmux_agent(indicator: crate::agent_status::Indicator) -> &'static str {
+    use crate::agent_status::Indicator;
+    match indicator {
+        Indicator::Working => TMUX_WORKING,
+        Indicator::Permission | Indicator::Question | Indicator::Error => TMUX_ATTENTION,
+        Indicator::Done => TMUX_DONE,
+    }
+}
+
+#[cfg(test)]
+mod tmux_colour_tests {
+    use super::*;
+
+    #[test]
+    fn tmux_colours_convert_for_previews() {
+        assert_eq!(tmux_colour("colour75"), Some(Color::Indexed(75)));
+        assert_eq!(tmux_colour("colour255"), Some(Color::Indexed(255)));
+        assert_eq!(tmux_colour("#12abEF"), Some(Color::Rgb(0x12, 0xab, 0xef)));
+        assert_eq!(tmux_colour(""), None);
+        assert_eq!(tmux_colour("colour256"), None);
+        assert_eq!(tmux_colour("#12345"), None);
+        assert_eq!(tmux_colour(TMUX_WORKING), Some(Color::Indexed(220)));
+    }
+}

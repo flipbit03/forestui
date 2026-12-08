@@ -10,8 +10,9 @@ use crate::app::{App, Direction, HitTarget, ModalClick};
 use crate::modal::{
     AddRepositoryModal, AddWorktreeModal, ClaudeIntegrationModal, ConfirmModal,
     CreateFromIssueModal, CustomButtonsModal, EDITORS, EditButtonModal, Modal, RenameSessionModal,
-    SPINNER, SettingsModal, SettingsTab, ThemePickerModal,
+    SPINNER, SettingsModal, SettingsTab, TabPickerKind, TabPickerModal, ThemePickerModal,
 };
+use crate::services::tmux_status as ts;
 use crate::theme;
 use crate::ui::widgets::{self, BUTTON_HEIGHT, TextInput};
 use crate::util;
@@ -79,6 +80,7 @@ pub fn render_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> Hits {
         Modal::EditButton(m) => edit_button(frame, m, area, &mut hits),
         Modal::ThemePicker(m) => theme_picker(frame, m, area, &mut hits),
         Modal::AgentPicker(m) => agent_picker(frame, m, area, &mut hits),
+        Modal::TabPicker(m) => tab_picker(frame, m, area, &mut hits),
         Modal::ClaudeIntegration(m) => claude_integration(frame, m, area, &mut hits),
         Modal::Confirm(m) => confirm(frame, m, area, &mut hits),
         Modal::RenameSession(m) => rename_session(frame, m, area, &mut hits),
@@ -723,7 +725,21 @@ struct SettingsSection {
 enum SectionBody {
     Controls(Vec<Control>),
     Prefix,
+    /// A line drawn for show, with nothing to focus: the tab preview.
+    Preview(Line<'static>),
 }
+
+impl SectionBody {
+    fn rows(&self) -> u16 {
+        match self {
+            SectionBody::Controls(_) | SectionBody::Prefix => BUTTON_HEIGHT,
+            SectionBody::Preview(_) => 1,
+        }
+    }
+}
+
+/// The focus a section with nothing to focus claims: none of the dialog's.
+const NO_FOCUS: usize = usize::MAX;
 
 /// How much of a page is drawn. A page that does not fit drops the gaps
 /// between sections first, then the help lines; the state lines stay.
@@ -774,7 +790,7 @@ impl SettingsSection {
 
     fn rows(&self, density: Density) -> u16 {
         let help = if density.help { self.help.len() } else { 0 };
-        1 + (self.info.len() + help) as u16 + BUTTON_HEIGHT
+        1 + (self.info.len() + help) as u16 + self.body.rows()
     }
 }
 
@@ -833,6 +849,8 @@ fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec
             let frame_now =
                 crate::agent_status::frame_at(crate::util::epoch_ms(), modal.agent_spinner_ms);
             let glyph = crate::agent_status::Indicator::Working.glyph(spinner, frame_now);
+            let look = modal.tab_look();
+            let position = modal.tab_icon_position;
             vec![
                 section(
                     "THEME",
@@ -866,6 +884,59 @@ fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec
                         SettingsModal::FOCUS_SPEED,
                     )]),
                     SettingsModal::FOCUS_SPEED,
+                ),
+                section(
+                    "TAB PREVIEW",
+                    &[
+                        "tmux tabs as these settings draw them: idle, working, done, the current tab.",
+                    ],
+                    SectionBody::Preview(tab_preview(&look, glyph)),
+                    NO_FOCUS,
+                ),
+                section(
+                    "TAB TAG",
+                    &[
+                        "What opened a window — claude, yolo, a custom button, edit, term, files — drawn before its name, never part of it.",
+                    ],
+                    SectionBody::Controls(vec![checkbox(
+                        "Dim the tag",
+                        modal.tab_tag_dim,
+                        focused(SettingsModal::FOCUS_TAB_DIM),
+                        SettingsModal::FOCUS_TAB_DIM,
+                    )]),
+                    SettingsModal::FOCUS_TAB_DIM,
+                ),
+                stated(
+                    "TAB ICON POSITION",
+                    &[position.help()],
+                    SectionBody::Controls(vec![cycle(
+                        position.slug(),
+                        focused(SettingsModal::FOCUS_TAB_POSITION),
+                        SettingsModal::FOCUS_TAB_POSITION,
+                    )]),
+                    SettingsModal::FOCUS_TAB_POSITION,
+                ),
+                section(
+                    "TAB SEPARATOR",
+                    &["Between the tag and the name. Always one column wide."],
+                    SectionBody::Controls(vec![control(
+                        &format!("{}…", separator_label(&modal.tab_separator)),
+                        focused(SettingsModal::FOCUS_TAB_SEPARATOR),
+                        theme::Variant::Normal,
+                        SettingsModal::FOCUS_TAB_SEPARATOR,
+                    )]),
+                    SettingsModal::FOCUS_TAB_SEPARATOR,
+                ),
+                section(
+                    "TAB SEPARATOR COLOUR",
+                    &["On inactive tabs. The current tab draws it in its own colour."],
+                    SectionBody::Controls(vec![control(
+                        &format!("{}…", colour_label(&modal.tab_separator_colour)),
+                        focused(SettingsModal::FOCUS_TAB_COLOUR),
+                        theme::Variant::Normal,
+                        SettingsModal::FOCUS_TAB_COLOUR,
+                    )]),
+                    SettingsModal::FOCUS_TAB_COLOUR,
                 ),
             ]
         }
@@ -1082,7 +1153,7 @@ fn settings_page(
         // header and control, and lose its text, rather than draw nothing.
         let bare = index == first && page.remaining() < section.rows(density);
         let rows = if bare {
-            1 + BUTTON_HEIGHT
+            1 + section.body.rows()
         } else {
             gap + section.rows(density)
         };
@@ -1112,10 +1183,92 @@ fn settings_page(
                 modal.focus,
                 SettingsModal::FOCUS_PREFIX,
             ),
+            SectionBody::Preview(line) => page.line(frame, line),
         }
         last = index;
     }
     (first > 0, last + 1 < total)
+}
+
+/// A separator as Settings names it: the preset's label and the character,
+/// or the custom character alone.
+fn separator_label(separator: &str) -> String {
+    match ts::SEPARATORS.iter().find(|(_, value)| *value == separator) {
+        Some((label, " ")) => label.to_string(),
+        Some((label, value)) => format!("{label} {value}"),
+        None => format!("custom {separator}"),
+    }
+}
+
+/// A separator colour as Settings names it.
+fn colour_label(colour: &str) -> String {
+    match ts::SEPARATOR_COLOURS
+        .iter()
+        .find(|(_, value)| *value == colour)
+    {
+        Some((label, "")) => label.to_string(),
+        Some((label, value)) => format!("{label} ({value})"),
+        None => format!("custom ({colour})"),
+    }
+}
+
+/// The sample tabs the Appearance page shows: one idle, one working (with
+/// `glyph`, the spinner's current frame), one done, all inactive, and the
+/// working one again as the current tab. Built from the same pieces the tmux
+/// values are, in the colours tmux would draw them.
+fn tab_preview(look: &ts::TabLook, glyph: &'static str) -> Line<'static> {
+    use crate::agent_status::Indicator;
+    let base = theme::secondary();
+    let samples = [
+        (None, false),
+        (Some((Indicator::Working, glyph)), false),
+        (Some((Indicator::Done, "✓")), false),
+        (Some((Indicator::Working, glyph)), true),
+    ];
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (index, (icon, active)) in samples.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("   "));
+        }
+        let text = if active {
+            base.add_modifier(Modifier::BOLD)
+        } else {
+            base
+        };
+        let (before, after) = ts::pieces(look.position, Some("yolo"), icon);
+        let piece = |piece: &ts::Piece<'_>| -> Span<'static> {
+            match *piece {
+                ts::Piece::Tag(tag) => Span::styled(
+                    tag.to_string(),
+                    if look.dim {
+                        text.add_modifier(Modifier::DIM)
+                    } else {
+                        text
+                    },
+                ),
+                ts::Piece::Separator => {
+                    let colour = (!active)
+                        .then(|| theme::tmux_colour(&look.colour))
+                        .flatten();
+                    Span::styled(look.separator.clone(), colour.map_or(text, |c| text.fg(c)))
+                }
+                ts::Piece::Icon(indicator, glyph) => {
+                    let colour = (!active)
+                        .then(|| theme::tmux_colour(theme::tmux_agent(indicator)))
+                        .flatten();
+                    Span::styled(glyph.to_string(), colour.map_or(text, |c| text.fg(c)))
+                }
+            }
+        };
+        spans.push(Span::styled("7:", text));
+        spans.extend(before.iter().map(piece));
+        spans.push(Span::styled("myrepo:feature", text));
+        spans.extend(after.iter().map(piece));
+        if active {
+            spans.push(Span::styled("*", text));
+        }
+    }
+    Line::from(spans)
 }
 
 /// The tab bar: one label per page, the current one filled (accent while the
@@ -1230,7 +1383,7 @@ fn custom_buttons(frame: &mut Frame, modal: &CustomButtonsModal, area: Rect, hit
             column.row(
                 frame,
                 hits,
-                Line::from(format!("   prefix: {}", entry.prefix)),
+                Line::from(format!("   tag: {}", entry.prefix)),
                 theme::muted(),
                 index,
                 index,
@@ -1275,7 +1428,7 @@ fn edit_button(frame: &mut Frame, modal: &EditButtonModal, area: Rect, hits: &mu
         theme::muted(),
     );
 
-    column.line(frame, widgets::section("TMUX PREFIX"));
+    column.line(frame, widgets::section("TAB TAG"));
     column.input(
         frame,
         hits,
@@ -1285,7 +1438,7 @@ fn edit_button(frame: &mut Frame, modal: &EditButtonModal, area: Rect, hits: &mu
     );
     column.text(
         frame,
-        "Window prefix: <prefix>:<worktree>. Auto-derived from label until you edit it.",
+        "Drawn dimmed in the tab before the window name, never part of the name. From the label until edited.",
         theme::muted(),
     );
 
@@ -1399,6 +1552,92 @@ fn agent_picker(
     column.text(
         frame,
         "↑/↓ choose · Enter apply · Esc cancel",
+        theme::muted(),
+    );
+}
+
+// ---------------------------------------------------------------- Tab picker
+
+fn tab_picker(frame: &mut Frame, modal: &TabPickerModal, area: Rect, hits: &mut Hits) {
+    let presets = modal.kind.presets();
+    let title = match modal.kind {
+        TabPickerKind::Separator => "Tab Separator",
+        TabPickerKind::Colour => "Tab Separator Colour",
+    };
+    // The rows, the custom input and its error line, a gap, the help.
+    let rect = widgets::centered_rect(52, CHROME + modal.len() as u16 + 3 + 1 + 1 + 1, area);
+    let mut column = dialog(frame, rect, title, theme::title());
+    let on_custom = modal.index == modal.custom_row();
+    // Each row draws its candidate the way the tab would: a separator in the
+    // chosen colour, a colour on the chosen separator (a bar when that is a
+    // blank, which no colour would show).
+    let sample = |value: &str| -> (String, Option<ratatui::style::Color>) {
+        match modal.kind {
+            TabPickerKind::Separator => (value.to_string(), theme::tmux_colour(&modal.colour)),
+            TabPickerKind::Colour => {
+                let shown = if modal.separator == " " {
+                    "|"
+                } else {
+                    modal.separator.as_str()
+                };
+                (shown.to_string(), theme::tmux_colour(value))
+            }
+        }
+    };
+    let custom_value = modal.custom.value();
+    let rows = presets
+        .iter()
+        .map(|(label, value)| (label.to_string(), Some(value.to_string())))
+        .chain(std::iter::once((
+            "custom…".to_string(),
+            modal
+                .kind
+                .error(custom_value)
+                .is_none()
+                .then(|| custom_value.to_string()),
+        )));
+    for (row, (label, value)) in rows.enumerate() {
+        let Some(line_rect) = column.take(1) else {
+            break;
+        };
+        let selected = row == modal.index;
+        let row_style = if selected {
+            theme::cursor()
+        } else {
+            theme::secondary()
+        };
+        let width = (line_rect.width as usize).saturating_sub(6);
+        let mut spans = vec![
+            Span::styled(if selected { " ▸ " } else { "   " }.to_string(), row_style),
+            Span::styled(format!("{label:<width$}"), row_style),
+        ];
+        if let Some(value) = value {
+            let (text, colour) = sample(&value);
+            spans.push(Span::styled(
+                text,
+                colour.map_or(row_style, |c| row_style.fg(c)),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), line_rect);
+        // A preset row commits on click, as Enter does; the custom row only
+        // takes the focus — committing it would submit whatever the input
+        // holds before anything was typed.
+        let click = if row == modal.custom_row() {
+            ModalClick::Focus
+        } else {
+            ModalClick::Activate
+        };
+        hits.push((line_rect, row, click));
+    }
+    if let Some(input_rect) = column.take(3) {
+        modal.custom.render(frame, input_rect, on_custom);
+        hits.push((input_rect, modal.custom_row(), ModalClick::Focus));
+    }
+    column.text(frame, modal.error.clone(), theme::destructive());
+    column.gap();
+    column.text(
+        frame,
+        "↑/↓ choose · type on custom… · Enter apply · Esc cancel",
         theme::muted(),
     );
 }
@@ -2184,12 +2423,146 @@ mod tests {
         assert!(m.page_reachable(), "{screen}");
     }
 
+    /// The preview draws the dialog's unsaved look: each position puts the
+    /// icon where tmux will, and the middle one keeps every tab's width.
+    #[test]
+    fn the_tab_preview_follows_the_position() {
+        let text = |position| {
+            let look = ts::TabLook {
+                position,
+                ..ts::TabLook::default()
+            };
+            tab_preview(&look, "◓")
+                .spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        assert_eq!(
+            text(ts::IconPosition::Middle),
+            "7:yolo|myrepo:feature   7:yolo◓myrepo:feature   7:yolo✓myrepo:feature   7:yolo◓myrepo:feature*"
+        );
+        assert_eq!(
+            text(ts::IconPosition::Start),
+            "7:yolo|myrepo:feature   7:◓yolo|myrepo:feature   7:✓yolo|myrepo:feature   7:◓yolo|myrepo:feature*"
+        );
+        assert_eq!(
+            text(ts::IconPosition::End),
+            "7:yolo|myrepo:feature   7:yolo|myrepo:feature◓   7:yolo|myrepo:feature✓   7:yolo|myrepo:feature◓*"
+        );
+
+        // In the real colours: a dim tag, a blue separator, a yellow spinner
+        // — and on the current tab, the separator and icon in its own.
+        let line = tab_preview(&ts::TabLook::default(), "◓");
+        let span = |text: &str, nth: usize| {
+            line.spans
+                .iter()
+                .filter(|s| s.content == text)
+                .nth(nth)
+                .unwrap_or_else(|| panic!("{text} #{nth}"))
+                .style
+        };
+        assert!(span("yolo", 0).add_modifier.contains(Modifier::DIM));
+        assert_eq!(span("|", 0).fg, theme::tmux_colour("colour75"));
+        assert_eq!(span("◓", 0).fg, theme::tmux_colour(theme::TMUX_WORKING));
+        assert_eq!(span("✓", 0).fg, theme::tmux_colour(theme::TMUX_DONE));
+        assert_eq!(
+            span("◓", 1).fg,
+            theme::secondary().fg,
+            "the current tab's icon is plain"
+        );
+        let undimmed = ts::TabLook {
+            dim: false,
+            colour: String::new(),
+            ..ts::TabLook::default()
+        };
+        let line = tab_preview(&undimmed, "◓");
+        let tag = line
+            .spans
+            .iter()
+            .find(|s| s.content == "yolo")
+            .map(|s| s.style);
+        assert!(tag.is_some_and(|s| !s.add_modifier.contains(Modifier::DIM)));
+        let bar = line
+            .spans
+            .iter()
+            .find(|s| s.content == "|")
+            .map(|s| s.style);
+        assert_eq!(bar.and_then(|s| s.fg), theme::secondary().fg);
+    }
+
+    /// The Appearance page shows the tab controls after the spinner, in
+    /// focus order, each clickable, with the preview above them.
+    #[test]
+    fn the_appearance_page_has_the_tab_controls_in_order() {
+        let mut modal = SettingsModal::new(&Settings::default());
+        modal.select_tab(SettingsTab::Appearance);
+        let wrapped = Modal::Settings(Box::new(modal));
+        let (screen, hits) = render_with_hits(&wrapped, 160, 80);
+        let needles = [
+            ("TAB PREVIEW", None),
+            ("7:yolo|myrepo:feature", None),
+            ("[x] Dim the tag", Some(SettingsModal::FOCUS_TAB_DIM)),
+            ("◂ middle ▸", Some(SettingsModal::FOCUS_TAB_POSITION)),
+            ("pipe |…", Some(SettingsModal::FOCUS_TAB_SEPARATOR)),
+            ("blue (colour75)…", Some(SettingsModal::FOCUS_TAB_COLOUR)),
+        ];
+        let mut last = 0;
+        for (needle, index) in needles {
+            let (column, row) = cell_of(&screen, needle);
+            assert!(row >= last, "{needle} out of order:\n{screen}");
+            last = row;
+            if let Some(index) = index {
+                assert_eq!(index_at(&hits, (column, row)), Some(index), "{needle}");
+            }
+        }
+        assert!(cell_of(&screen, "SPINNER SPEED").1 < cell_of(&screen, "TAB PREVIEW").1);
+        assert!(
+            screen.contains("The icon takes the separator's place"),
+            "the position says what it does:\n{screen}"
+        );
+    }
+
+    /// The pickers draw every preset and a custom input, record a click per
+    /// row — a preset commits, the custom row only focuses — and show why a
+    /// custom value is refused.
+    #[test]
+    fn the_tab_pickers_draw_presets_and_a_custom_input() {
+        let settings = SettingsModal::new(&Settings::default());
+        let mut picker = TabPickerModal::new(TabPickerKind::Separator, &settings);
+        assert_eq!(picker.index, 1, "opens on the current preset (pipe)");
+        picker.select(picker.custom_row());
+        picker.error = "must be one character".into();
+        let wrapped = Modal::TabPicker(Box::new(picker));
+        let (screen, hits) = render_with_hits(&wrapped, 100, 40);
+        for (label, _) in ts::SEPARATORS {
+            assert!(screen.contains(label), "{label}:\n{screen}");
+        }
+        assert!(screen.contains("must be one character"), "{screen}");
+        let at = cell_of(&screen, "heavy bar");
+        assert_eq!(index_at(&hits, at), Some(3));
+        assert_eq!(index_click(&hits, at), Some(ModalClick::Activate));
+        let at = cell_of(&screen, "custom…");
+        assert_eq!(index_click(&hits, at), Some(ModalClick::Focus));
+
+        let colours = Modal::TabPicker(Box::new(TabPickerModal::new(
+            TabPickerKind::Colour,
+            &settings,
+        )));
+        let screen = render(&colours, 100, 40);
+        for (label, _) in ts::SEPARATOR_COLOURS {
+            assert!(screen.contains(label), "{label}:\n{screen}");
+        }
+    }
+
     /// Help lines wrap at the box's width rather than being cut off.
     #[test]
     fn settings_help_lines_wrap_on_narrow_terminals() {
         let mut modal = SettingsModal::new(&Settings::default());
         modal.tab = SettingsTab::Appearance;
-        let screen = render(&Modal::Settings(Box::new(modal)), 60, 40);
+        // Tall enough for the whole page at full density, so the help lines
+        // are drawn and wrapping is what is tested.
+        let screen = render(&Modal::Settings(Box::new(modal)), 60, 80);
         let text: String = screen
             .lines()
             .map(|l| l.trim_matches(|c: char| c == '│' || c.is_whitespace()))
@@ -2282,8 +2655,9 @@ mod tests {
                 assert_eq!(index_at(&hits, at), Some(SettingsModal::FOCUS_TABS));
                 assert_eq!(index_click(&hits, at), Some(ModalClick::Row(row)));
             }
-            // A plain 80-column terminal still shows each page's controls whole.
-            let (narrow, narrow_hits) = render_with_hits(&settings, 80, 40);
+            // A plain 80-column terminal still shows each page's controls
+            // whole. (Height is the scroll test's business.)
+            let (narrow, narrow_hits) = render_with_hits(&settings, 80, 60);
             let Modal::Settings(m) = &settings else {
                 unreachable!()
             };

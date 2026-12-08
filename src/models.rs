@@ -13,7 +13,7 @@ pub const MAX_CLAUDE_COMMAND_LENGTH: usize = 200;
 pub const MAX_BUTTON_LABEL_LENGTH: usize = 20;
 pub const MAX_BUTTON_PREFIX_LENGTH: usize = 20;
 
-/// Derive a tmux-safe window prefix from a button label.
+/// Derive a tab tag from a button label.
 ///
 /// Lowercase, keep `[a-z0-9_-]`, collapse other runs to `-`, strip leading and
 /// trailing `-`, truncate to [`MAX_BUTTON_PREFIX_LENGTH`].
@@ -57,18 +57,18 @@ pub fn validate_button_label(label: &str) -> Option<String> {
 
 pub fn validate_button_prefix(prefix: &str) -> Option<String> {
     if prefix.is_empty() {
-        return Some("Prefix cannot be empty".into());
+        return Some("Tag cannot be empty".into());
     }
     if prefix.chars().count() > MAX_BUTTON_PREFIX_LENGTH {
         return Some(format!(
-            "Prefix too long (max {MAX_BUTTON_PREFIX_LENGTH} characters)"
+            "Tag too long (max {MAX_BUTTON_PREFIX_LENGTH} characters)"
         ));
     }
     let valid = prefix
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
     if !valid {
-        return Some("Prefix must be lowercase letters, digits, '-' or '_'".into());
+        return Some("Tag must be lowercase letters, digits, '-' or '_'".into());
     }
     None
 }
@@ -92,8 +92,9 @@ pub fn validate_claude_command(command: &str) -> Option<String> {
 
 /// A user-configured custom Claude command button.
 ///
-/// `label` is shown on the button. `prefix` is the tmux window prefix
-/// (`"yolodisc"` produces `yolodisc:<name>`). `command` runs as-is.
+/// `label` is shown on the button. `prefix` is the tab tag its windows carry
+/// (`"yolodisc"` draws `yolodisc|<name>`; the key keeps its old name so
+/// settings files load in both directions). `command` runs as-is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomClaudeButton {
     pub label: String,
@@ -332,6 +333,103 @@ pub struct Settings {
     /// it on, as `remote_control` does.
     #[serde(default = "default_true")]
     pub title_hostname: bool,
+    /// Draw the tab tag (the launcher a window was opened with) dimmed.
+    #[serde(default = "default_true", deserialize_with = "lenient_tab_tag_dim")]
+    pub tab_tag_dim: bool,
+    /// Where a tagged tab draws its agent icon: `start`, `middle` (in the
+    /// separator's slot, so the tab never changes width) or `end`.
+    ///
+    /// The four tab settings are strings checked on load, not serde enums:
+    /// an unknown variant would fail the whole file, and a value this build
+    /// does not like must cost only itself.
+    #[serde(
+        default = "default_tab_icon_position",
+        deserialize_with = "lenient_tab_icon_position"
+    )]
+    pub tab_icon_position: String,
+    /// The one-column character between a tab's tag and its name.
+    #[serde(
+        default = "default_tab_separator",
+        deserialize_with = "lenient_tab_separator"
+    )]
+    pub tab_separator: String,
+    /// The separator's tmux colour on inactive tabs; empty draws it in the
+    /// tab's own colour.
+    #[serde(
+        default = "default_tab_separator_colour",
+        deserialize_with = "lenient_tab_separator_colour"
+    )]
+    pub tab_separator_colour: String,
+}
+
+fn default_tab_icon_position() -> String {
+    crate::services::tmux_status::IconPosition::default()
+        .slug()
+        .into()
+}
+
+fn default_tab_separator() -> String {
+    crate::services::tmux_status::DEFAULT_SEPARATOR.into()
+}
+
+fn default_tab_separator_colour() -> String {
+    crate::services::tmux_status::DEFAULT_SEPARATOR_COLOUR.into()
+}
+
+/// Any JSON value, so a wrong type is a value to fall back from rather than
+/// an error that fails the whole settings file.
+fn any_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<serde_json::Value, D::Error> {
+    serde_json::Value::deserialize(deserializer)
+}
+
+fn lenient_tab_tag_dim<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    Ok(any_value(deserializer)?.as_bool().unwrap_or(true))
+}
+
+/// A string setting that `valid` accepts, or its default.
+fn lenient_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    valid: impl Fn(&str) -> bool,
+    default: fn() -> String,
+) -> Result<String, D::Error> {
+    Ok(any_value(deserializer)?
+        .as_str()
+        .filter(|value| valid(value))
+        .map_or_else(default, String::from))
+}
+
+fn lenient_tab_icon_position<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    lenient_string(
+        deserializer,
+        |v| crate::services::tmux_status::IconPosition::from_slug(v).is_some(),
+        default_tab_icon_position,
+    )
+}
+
+fn lenient_tab_separator<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    lenient_string(
+        deserializer,
+        |v| crate::services::tmux_status::separator_error(v).is_none(),
+        default_tab_separator,
+    )
+}
+
+fn lenient_tab_separator_colour<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    lenient_string(
+        deserializer,
+        |v| crate::services::tmux_status::colour_error(v).is_none(),
+        default_tab_separator_colour,
+    )
 }
 
 fn default_agent_spinner() -> String {
@@ -354,6 +452,10 @@ impl Default for Settings {
             agent_spinner_ms: default_agent_spinner_ms(),
             agent_terminal_progress: None,
             title_hostname: true,
+            tab_tag_dim: true,
+            tab_icon_position: default_tab_icon_position(),
+            tab_separator: default_tab_separator(),
+            tab_separator_colour: default_tab_separator_colour(),
         }
     }
 }
@@ -474,6 +576,58 @@ mod tests {
             command: "claude --dangerously-skip-permissions".into(),
         };
         assert!(b.is_yolo_style());
+    }
+
+    /// A file from the release before the tab settings loads them at their
+    /// defaults; a file with bad tab values loads everything else and the
+    /// defaults for just those; good values round-trip.
+    #[test]
+    fn tab_settings_load_leniently() {
+        let old: Settings =
+            serde_json::from_str(r#"{"default_editor": "nvim", "title_hostname": false}"#).unwrap();
+        assert_eq!(old.default_editor, "nvim");
+        assert!(old.tab_tag_dim);
+        assert_eq!(old.tab_icon_position, "middle");
+        assert_eq!(old.tab_separator, "|");
+        assert_eq!(old.tab_separator_colour, "colour75");
+
+        for (position, separator, colour) in [
+            ("diagonal", "ab", "colour256"),
+            ("diagonal", "😀", "#12345"),
+            ("diagonal", "#", "red"),
+        ] {
+            let json = format!(
+                r#"{{"default_editor": "hx", "tab_icon_position": "{position}",
+                    "tab_separator": "{separator}", "tab_separator_colour": "{colour}",
+                    "tab_tag_dim": "yes"}}"#
+            );
+            let bad: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(bad.default_editor, "hx", "the rest of the file loads");
+            assert_eq!(bad.tab_icon_position, "middle");
+            assert_eq!(bad.tab_separator, "|");
+            assert_eq!(bad.tab_separator_colour, "colour75");
+            assert!(bad.tab_tag_dim);
+        }
+        let wrong_types: Settings = serde_json::from_str(
+            r#"{"tab_icon_position": 3, "tab_separator": null, "tab_separator_colour": []}"#,
+        )
+        .unwrap();
+        assert_eq!(wrong_types.tab_icon_position, "middle");
+        assert_eq!(wrong_types.tab_separator, "|");
+
+        let chosen = Settings {
+            tab_tag_dim: false,
+            tab_icon_position: "end".into(),
+            tab_separator: " ".into(),
+            tab_separator_colour: String::new(),
+            ..Settings::default()
+        };
+        let back: Settings =
+            serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
+        assert!(!back.tab_tag_dim);
+        assert_eq!(back.tab_icon_position, "end");
+        assert_eq!(back.tab_separator, " ");
+        assert_eq!(back.tab_separator_colour, "");
     }
 
     #[test]

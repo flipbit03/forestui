@@ -164,7 +164,8 @@ impl App {
                 // `branch_prefix`, so a changed prefix has to rebuild the rows
                 // or they keep showing the old elision until something else does.
                 self.rebuild_rows();
-                // The spinner style may have changed.
+                // The spinner style or the tab look may have changed; the
+                // sync re-sends exactly the tab values that differ.
                 self.agents_sync();
             }
             // The picker already applied the theme live and `receive_child`
@@ -174,7 +175,9 @@ impl App {
             | ModalResult::CustomButtonSaved(_)
             | ModalResult::ThemeChosen(_)
             | ModalResult::SpinnerChosen(_)
-            | ModalResult::SpinnerSpeedChosen(_) => {}
+            | ModalResult::SpinnerSpeedChosen(_)
+            | ModalResult::TabSeparatorChosen(_)
+            | ModalResult::TabColourChosen(_) => {}
             ModalResult::Confirmed(action) => self.apply_confirmed(action),
             ModalResult::SessionRenamed {
                 path,
@@ -763,12 +766,17 @@ impl App {
 
         if tmux::is_inside_tmux() && tmux::is_tui_editor(&editor) {
             let name = self.state.tmux_window_name(path);
-            if tmux::create_editor_window(&name, path, &editor) {
-                self.notify(
-                    format!("Opened {editor} in edit:{name}"),
-                    Severity::Information,
-                );
-                return;
+            match tmux::create_editor_window(&name, path, &editor) {
+                Some(tmux::EditorWindow::Opened(window_id, window_name)) => {
+                    self.agents_track_window(&window_id, tmux::WindowKind::Edit.as_str());
+                    self.notify(
+                        format!("Opened {editor} in {window_name}"),
+                        Severity::Information,
+                    );
+                    return;
+                }
+                Some(tmux::EditorWindow::Reused) => return,
+                None => {}
             }
         }
 
@@ -792,9 +800,10 @@ impl App {
 
     fn open_in_terminal(&mut self, path: &str) {
         let name = self.state.tmux_window_name(path);
-        if tmux::create_shell_window(&name, path) {
+        if let Some((window_id, window_name)) = tmux::create_shell_window(&name, path) {
+            self.agents_track_window(&window_id, tmux::WindowKind::Term.as_str());
             self.notify(
-                format!("Opened terminal in term:{name}"),
+                format!("Opened terminal in {window_name}"),
                 Severity::Information,
             );
         } else {
@@ -804,8 +813,9 @@ impl App {
 
     fn open_in_file_manager(&mut self, path: &str) {
         let name = self.state.tmux_window_name(path);
-        if tmux::create_mc_window(&name, path) {
-            self.notify(format!("Opened mc in files:{name}"), Severity::Information);
+        if let Some((window_id, window_name)) = tmux::create_mc_window(&name, path) {
+            self.agents_track_window(&window_id, tmux::WindowKind::Files.as_str());
+            self.notify(format!("Opened mc in {window_name}"), Severity::Information);
         } else {
             self.notify("Failed to create mc window", Severity::Error);
         }
@@ -819,31 +829,24 @@ impl App {
         custom: Option<CustomClaudeButton>,
         seed_name: Option<String>,
     ) {
-        let opening_name = tmux::opening_window_name(
-            seed_name.as_deref(),
-            &self.state.tmux_window_name(path),
+        let opening_name =
+            tmux::opening_window_name(seed_name.as_deref(), &self.state.tmux_window_name(path));
+        let launch = tmux::ClaudeLaunch {
+            resume_session_id,
             yolo,
-            custom.as_ref().map(|b| b.prefix.as_str()),
-        );
-        let window = tmux::create_claude_window(
-            &opening_name,
-            path,
-            tmux::ClaudeLaunch {
-                resume_session_id,
-                yolo,
-                custom_command: custom.as_ref().map(|b| b.command.as_str()),
-                custom_prefix: custom.as_ref().map(|b| b.prefix.as_str()),
-                remote_control: self.settings.remote_control
-                    && crate::services::claude_cli::remote_control_supported(),
-            },
-        );
+            custom_command: custom.as_ref().map(|b| b.command.as_str()),
+            custom_prefix: custom.as_ref().map(|b| b.prefix.as_str()),
+            remote_control: self.settings.remote_control
+                && crate::services::claude_cli::remote_control_supported(),
+        };
+        let window = tmux::create_claude_window(&opening_name, path, launch);
 
         match window {
             Some((window_id, window_name)) => {
-                // Dress the window as a Claude window now, before the live
-                // scan can see Claude running in it: its tab format is in
-                // place from the first frame.
-                self.agents_adopt_window(&window_id);
+                // Dress the window now, before the live scan can see Claude
+                // running in it: its tag and tab format are in place from
+                // the first frame.
+                self.agents_track_window(&window_id, launch.tag());
                 let verb = if resume_session_id.is_some() {
                     "Resuming"
                 } else {

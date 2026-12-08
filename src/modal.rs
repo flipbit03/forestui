@@ -174,6 +174,11 @@ pub enum ModalResult {
     /// The spinner-speed picker committed a frame duration from
     /// `agent_status::SPEEDS_MS`.
     SpinnerSpeedChosen(u64),
+    /// The tab-separator picker committed a validated separator.
+    TabSeparatorChosen(String),
+    /// The separator-colour picker committed a validated tmux colour (empty:
+    /// the tab's own colour).
+    TabColourChosen(String),
     Confirmed(ConfirmAction),
     /// The rename-session dialog committed a name. `live_window_id` decides
     /// the mechanism: a live session is renamed through its tmux window (the
@@ -197,6 +202,7 @@ pub enum Modal {
     EditButton(Box<EditButtonModal>),
     ThemePicker(ThemePickerModal),
     AgentPicker(AgentPickerModal),
+    TabPicker(Box<TabPickerModal>),
     ClaudeIntegration(ClaudeIntegrationModal),
     Confirm(ConfirmModal),
     RenameSession(RenameSessionModal),
@@ -221,6 +227,7 @@ impl Modal {
             Modal::EditButton(m) => m.handle_key(key),
             Modal::ThemePicker(m) => m.handle_key(key),
             Modal::AgentPicker(m) => m.handle_key(key),
+            Modal::TabPicker(m) => m.handle_key(key),
             Modal::ClaudeIntegration(m) => m.handle_key(key),
             Modal::Confirm(m) => m.handle_key(key),
             Modal::RenameSession(m) => m.handle_key(key),
@@ -241,6 +248,12 @@ impl Modal {
             }
             (Modal::Settings(parent), ModalResult::SpinnerSpeedChosen(ms)) => {
                 parent.agent_spinner_ms = *ms;
+            }
+            (Modal::Settings(parent), ModalResult::TabSeparatorChosen(separator)) => {
+                parent.tab_separator = separator.clone();
+            }
+            (Modal::Settings(parent), ModalResult::TabColourChosen(colour)) => {
+                parent.tab_separator_colour = colour.clone();
             }
             (Modal::CustomButtons(parent), ModalResult::CustomButtonSaved(button)) => {
                 parent.apply_edit((**button).clone());
@@ -265,6 +278,7 @@ impl Modal {
             Modal::EditButton(m) => m.focus = index.min(EditButtonModal::FIELDS - 1),
             Modal::ThemePicker(m) => m.select(index),
             Modal::AgentPicker(m) => m.select(index),
+            Modal::TabPicker(m) => m.select(index),
             Modal::ClaudeIntegration(m) => m.set_focus(index),
             Modal::CustomButtons(m) => {
                 if !m.buttons.is_empty() {
@@ -299,6 +313,7 @@ impl Modal {
             }
             Modal::ThemePicker(m) => m.select(row),
             Modal::AgentPicker(m) => m.select(row),
+            Modal::TabPicker(m) => m.select(row),
             // The tab bar's "rows" are its tabs.
             Modal::Settings(m) => m.select_tab(SettingsTab::from_index(row)),
             _ => {}
@@ -921,6 +936,10 @@ impl SettingsTab {
                 SettingsModal::FOCUS_THEME,
                 SettingsModal::FOCUS_SPINNER,
                 SettingsModal::FOCUS_SPEED,
+                SettingsModal::FOCUS_TAB_DIM,
+                SettingsModal::FOCUS_TAB_POSITION,
+                SettingsModal::FOCUS_TAB_SEPARATOR,
+                SettingsModal::FOCUS_TAB_COLOUR,
             ],
             Self::Claude => &[
                 SettingsModal::FOCUS_INTEGRATION,
@@ -953,6 +972,15 @@ pub struct SettingsModal {
     pub agent_terminal_progress: Option<bool>,
     /// The machine's short name in the outer terminal title.
     pub title_hostname: bool,
+    /// The tab look. Nothing reaches tmux until Save: the preview on the
+    /// Appearance page is drawn by forestui itself, so Cancel has nothing
+    /// to undo.
+    pub tab_tag_dim: bool,
+    pub tab_icon_position: crate::services::tmux_status::IconPosition,
+    /// Always a valid separator and colour: the settings file's values are
+    /// checked on load, and the pickers only return valid ones.
+    pub tab_separator: String,
+    pub tab_separator_colour: String,
     /// The short hostname, read once when the dialog opens, for the help
     /// text that previews the title — never from the draw path.
     pub hostname: Option<String>,
@@ -995,8 +1023,12 @@ impl SettingsModal {
     pub const FOCUS_MANAGE: usize = 8;
     pub const FOCUS_HOSTNAME: usize = 9;
     pub const FOCUS_PROGRESS: usize = 10;
-    pub const FOCUS_SAVE: usize = 11;
-    pub const FOCUS_CANCEL: usize = 12;
+    pub const FOCUS_TAB_DIM: usize = 11;
+    pub const FOCUS_TAB_POSITION: usize = 12;
+    pub const FOCUS_TAB_SEPARATOR: usize = 13;
+    pub const FOCUS_TAB_COLOUR: usize = 14;
+    pub const FOCUS_SAVE: usize = 15;
+    pub const FOCUS_CANCEL: usize = 16;
 
     pub fn new(settings: &Settings) -> Self {
         // Resolve an unknown slug to the default once, here, so the dialog
@@ -1004,6 +1036,7 @@ impl SettingsModal {
         let theme_slug = crate::theme::by_slug(&settings.theme_name)
             .unwrap_or(&crate::theme::THEMES[0])
             .slug;
+        let look = crate::services::tmux_status::TabLook::from_settings(settings);
         Self {
             editor_index: EDITORS
                 .iter()
@@ -1018,6 +1051,10 @@ impl SettingsModal {
             agent_spinner_ms: crate::agent_status::speed(settings.agent_spinner_ms),
             agent_terminal_progress: settings.agent_terminal_progress,
             title_hostname: settings.title_hostname,
+            tab_tag_dim: look.dim,
+            tab_icon_position: look.position,
+            tab_separator: look.separator,
+            tab_separator_colour: look.colour,
             hostname: crate::util::short_hostname(),
             integration_status: crate::services::claude_plugin::status(),
             tab: SettingsTab::General,
@@ -1088,6 +1125,20 @@ impl SettingsModal {
             agent_spinner_ms: self.agent_spinner_ms,
             agent_terminal_progress: self.agent_terminal_progress,
             title_hostname: self.title_hostname,
+            tab_tag_dim: self.tab_tag_dim,
+            tab_icon_position: self.tab_icon_position.slug().to_string(),
+            tab_separator: self.tab_separator.clone(),
+            tab_separator_colour: self.tab_separator_colour.clone(),
+        }
+    }
+
+    /// The tab look this dialog would save, for its preview.
+    pub fn tab_look(&self) -> crate::services::tmux_status::TabLook {
+        crate::services::tmux_status::TabLook {
+            dim: self.tab_tag_dim,
+            position: self.tab_icon_position,
+            separator: self.tab_separator.clone(),
+            colour: self.tab_separator_colour.clone(),
         }
     }
 
@@ -1151,6 +1202,10 @@ impl SettingsModal {
                 };
                 return ModalOutcome::None;
             }
+            (Self::FOCUS_TAB_POSITION, KeyCode::Left | KeyCode::Right) => {
+                self.tab_icon_position = self.tab_icon_position.step(key.code == KeyCode::Right);
+                return ModalOutcome::None;
+            }
             _ => {}
         }
 
@@ -1179,6 +1234,23 @@ impl SettingsModal {
                 self.title_hostname = !self.title_hostname;
                 ModalOutcome::None
             }
+            (Self::FOCUS_TAB_DIM, KeyCode::Enter | KeyCode::Char(' ')) => {
+                self.tab_tag_dim = !self.tab_tag_dim;
+                ModalOutcome::None
+            }
+            (Self::FOCUS_TAB_POSITION, KeyCode::Enter | KeyCode::Char(' ')) => {
+                self.tab_icon_position = self.tab_icon_position.step(true);
+                ModalOutcome::None
+            }
+            (Self::FOCUS_TAB_SEPARATOR, KeyCode::Enter) => {
+                ModalOutcome::Push(Box::new(Modal::TabPicker(Box::new(TabPickerModal::new(
+                    TabPickerKind::Separator,
+                    self,
+                )))))
+            }
+            (Self::FOCUS_TAB_COLOUR, KeyCode::Enter) => ModalOutcome::Push(Box::new(
+                Modal::TabPicker(Box::new(TabPickerModal::new(TabPickerKind::Colour, self))),
+            )),
             (Self::FOCUS_SPINNER, KeyCode::Enter) => {
                 ModalOutcome::Push(Box::new(Modal::AgentPicker(AgentPickerModal::styles(
                     self.agent_spinner,
@@ -1292,6 +1364,128 @@ impl AgentPickerModal {
                     }
                 });
             }
+            _ => {}
+        }
+        ModalOutcome::None
+    }
+}
+
+// ------------------------------------------------------------- Tab pickers
+
+/// What a [`TabPickerModal`] chooses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabPickerKind {
+    Separator,
+    Colour,
+}
+
+impl TabPickerKind {
+    /// The presets, `(label, value)`.
+    pub fn presets(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Separator => crate::services::tmux_status::SEPARATORS,
+            Self::Colour => crate::services::tmux_status::SEPARATOR_COLOURS,
+        }
+    }
+
+    /// Why `value` cannot be chosen, or `None`.
+    pub fn error(self, value: &str) -> Option<&'static str> {
+        match self {
+            Self::Separator => crate::services::tmux_status::separator_error(value),
+            Self::Colour => crate::services::tmux_status::colour_error(value),
+        }
+    }
+}
+
+/// A list of separator or colour presets, each drawn as it would look, and a
+/// last `custom…` row with a one-line input for anything else. Enter commits
+/// to the Settings dialog underneath, which still has to be saved; invalid
+/// custom input is refused here, with the reason under the input.
+#[derive(Debug)]
+pub struct TabPickerModal {
+    pub kind: TabPickerKind,
+    /// Highlighted row: a preset, or [`TabPickerModal::custom_row`].
+    pub index: usize,
+    pub custom: TextInput,
+    pub error: String,
+    /// The dialog's separator and colour, so each row is drawn in context:
+    /// separators in the chosen colour, colours on the chosen separator.
+    pub separator: String,
+    pub colour: String,
+}
+
+impl TabPickerModal {
+    pub fn new(kind: TabPickerKind, settings: &SettingsModal) -> Self {
+        let current = match kind {
+            TabPickerKind::Separator => &settings.tab_separator,
+            TabPickerKind::Colour => &settings.tab_separator_colour,
+        };
+        let presets = kind.presets();
+        let preset = presets.iter().position(|(_, value)| value == current);
+        let placeholder = match kind {
+            TabPickerKind::Separator => "one character",
+            TabPickerKind::Colour => "colour0–colour255 or #rrggbb",
+        };
+        Self {
+            kind,
+            index: preset.unwrap_or(presets.len()),
+            custom: TextInput::new(if preset.is_some() {
+                String::new()
+            } else {
+                current.clone()
+            })
+            .with_placeholder(placeholder),
+            error: String::new(),
+            separator: settings.tab_separator.clone(),
+            colour: settings.tab_separator_colour.clone(),
+        }
+    }
+
+    /// The `custom…` row's index, after every preset.
+    pub fn custom_row(&self) -> usize {
+        self.kind.presets().len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.custom_row() + 1
+    }
+
+    pub fn select(&mut self, index: usize) {
+        self.index = index.min(self.len() - 1);
+    }
+
+    fn submit(&mut self) -> ModalOutcome {
+        let value = match self.kind.presets().get(self.index) {
+            Some((_, value)) => value.to_string(),
+            None => self.custom.value().to_string(),
+        };
+        if let Some(error) = self.kind.error(&value) {
+            self.error = error.to_string();
+            return ModalOutcome::None;
+        }
+        ModalOutcome::Submit(match self.kind {
+            TabPickerKind::Separator => ModalResult::TabSeparatorChosen(value),
+            TabPickerKind::Colour => ModalResult::TabColourChosen(value),
+        })
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> ModalOutcome {
+        if is_escape(key) {
+            return ModalOutcome::Close;
+        }
+        // On the custom row the input takes every editing key; the arrows
+        // up and down still leave it.
+        if self.index == self.custom_row() && edit_input(&mut self.custom, key) {
+            self.error.clear();
+            return ModalOutcome::None;
+        }
+        let len = self.len();
+        match key.code {
+            KeyCode::Up | KeyCode::BackTab => self.index = wrap_dec(self.index, len),
+            KeyCode::Down | KeyCode::Tab => self.index = (self.index + 1) % len,
+            KeyCode::Home => self.index = 0,
+            KeyCode::End => self.index = len - 1,
+            KeyCode::Enter => return self.submit(),
             _ => {}
         }
         ModalOutcome::None
@@ -1574,7 +1768,7 @@ impl EditButtonModal {
             return ModalOutcome::None;
         }
         if self.other_prefixes.contains(&prefix) {
-            self.error = "Another button already uses this prefix".into();
+            self.error = "Another button already uses this tag".into();
             return ModalOutcome::None;
         }
 
@@ -2246,6 +2440,133 @@ mod tests {
 
     /// Edits on one page survive turning to another, and Save carries every
     /// page; the hostname checkbox toggles like Remote Control does.
+    fn saved(outcome: ModalOutcome) -> Settings {
+        match outcome {
+            ModalOutcome::Submit(ModalResult::SettingsSaved(settings)) => *settings,
+            other => panic!("not saved: {other:?}"),
+        }
+    }
+
+    /// The tab-look controls: the checkbox toggles, the position cycles both
+    /// ways and on Enter, the pickers open, and Save carries all of it.
+    #[test]
+    fn settings_tab_controls_edit_and_save() {
+        let mut modal = SettingsModal::new(&Settings::default());
+        modal.select_tab(SettingsTab::Appearance);
+        modal.focus = SettingsModal::FOCUS_TAB_DIM;
+        modal.handle_key(key(KeyCode::Char(' ')));
+        assert!(!modal.tab_tag_dim);
+        modal.focus = SettingsModal::FOCUS_TAB_POSITION;
+        modal.handle_key(key(KeyCode::Right));
+        assert_eq!(modal.tab_icon_position.slug(), "end");
+        modal.handle_key(key(KeyCode::Enter));
+        assert_eq!(modal.tab_icon_position.slug(), "start");
+        modal.handle_key(key(KeyCode::Left));
+        assert_eq!(modal.tab_icon_position.slug(), "end");
+        modal.focus = SettingsModal::FOCUS_TAB_SEPARATOR;
+        assert!(matches!(
+            modal.handle_key(key(KeyCode::Enter)),
+            ModalOutcome::Push(m) if matches!(*m, Modal::TabPicker(ref p) if p.kind == TabPickerKind::Separator)
+        ));
+        modal.focus = SettingsModal::FOCUS_TAB_COLOUR;
+        assert!(matches!(
+            modal.handle_key(key(KeyCode::Enter)),
+            ModalOutcome::Push(m) if matches!(*m, Modal::TabPicker(ref p) if p.kind == TabPickerKind::Colour)
+        ));
+        modal.focus = SettingsModal::FOCUS_SAVE;
+        let settings = saved(modal.handle_key(key(KeyCode::Enter)));
+        assert!(!settings.tab_tag_dim);
+        assert_eq!(settings.tab_icon_position, "end");
+        assert_eq!(settings.tab_separator, "|");
+        assert_eq!(settings.tab_separator_colour, "colour75");
+    }
+
+    /// A picker's choice goes back into the dialog, and only Save carries
+    /// it out; Cancel and Esc carry nothing.
+    #[test]
+    fn tab_pickers_return_to_the_dialog() {
+        let mut settings = Modal::Settings(Box::new(SettingsModal::new(&Settings::default())));
+        let Modal::Settings(dialog) = &settings else {
+            unreachable!()
+        };
+        let mut picker = TabPickerModal::new(TabPickerKind::Separator, dialog);
+        picker.handle_key(key(KeyCode::Down));
+        picker.handle_key(key(KeyCode::Down));
+        let ModalOutcome::Submit(result) = picker.handle_key(key(KeyCode::Enter)) else {
+            panic!("heavy bar is a preset")
+        };
+        settings.receive_child(&result);
+
+        let Modal::Settings(dialog) = &settings else {
+            unreachable!()
+        };
+        let mut picker = TabPickerModal::new(TabPickerKind::Colour, dialog);
+        assert_eq!(picker.index, 4, "opens on blue");
+        picker.handle_key(key(KeyCode::End));
+        for event in typed("#ff8800") {
+            picker.handle_key(event);
+        }
+        let ModalOutcome::Submit(result) = picker.handle_key(key(KeyCode::Enter)) else {
+            panic!("a valid custom colour")
+        };
+        settings.receive_child(&result);
+
+        let Modal::Settings(dialog) = &mut settings else {
+            unreachable!()
+        };
+        assert_eq!(dialog.tab_separator, "┃");
+        assert_eq!(dialog.tab_separator_colour, "#ff8800");
+        // A colour the picker does not offer opens on the custom row with
+        // the value in the input.
+        let reopened = TabPickerModal::new(TabPickerKind::Colour, dialog);
+        assert_eq!(reopened.index, reopened.custom_row());
+        assert_eq!(reopened.custom.value(), "#ff8800");
+
+        dialog.focus = SettingsModal::FOCUS_CANCEL;
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Enter)),
+            ModalOutcome::Close
+        ));
+        dialog.focus = SettingsModal::FOCUS_SAVE;
+        let saved = saved(dialog.handle_key(key(KeyCode::Enter)));
+        assert_eq!(saved.tab_separator, "┃");
+        assert_eq!(saved.tab_separator_colour, "#ff8800");
+    }
+
+    /// Custom input that tmux could not take is refused in the picker, with
+    /// the reason, and typing again clears it.
+    #[test]
+    fn tab_pickers_refuse_invalid_custom_input() {
+        let dialog = SettingsModal::new(&Settings::default());
+        let mut picker = TabPickerModal::new(TabPickerKind::Separator, &dialog);
+        picker.select(picker.custom_row());
+        for (input, message) in [
+            ("ab", "must be one character"),
+            ("#", "# is not allowed"),
+            ("界", "must be 1 column wide"),
+        ] {
+            picker.custom.set_value(input);
+            assert!(matches!(
+                picker.handle_key(key(KeyCode::Enter)),
+                ModalOutcome::None
+            ));
+            assert_eq!(picker.error, message, "{input}");
+        }
+        picker.handle_key(key(KeyCode::Backspace));
+        assert!(picker.error.is_empty());
+
+        let mut picker = TabPickerModal::new(TabPickerKind::Colour, &dialog);
+        picker.select(picker.custom_row());
+        picker.custom.set_value("red");
+        picker.handle_key(key(KeyCode::Enter));
+        assert_eq!(picker.error, "colour0–colour255 or #rrggbb");
+        // Esc leaves without a value.
+        assert!(matches!(
+            picker.handle_key(key(KeyCode::Esc)),
+            ModalOutcome::Close
+        ));
+    }
+
     #[test]
     fn settings_edits_survive_tab_switches_and_save_together() {
         let mut modal = SettingsModal::new(&Settings::default());
