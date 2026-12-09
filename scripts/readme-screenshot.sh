@@ -30,6 +30,14 @@ ROWS=52
 for tool in tu jq git tmux cargo; do
   command -v "$tool" >/dev/null 2>&1 || { echo "missing: $tool" >&2; exit 1; }
 done
+# tu 1.6.0 draws the spinner glyphs (◐◓◑◒, braille) and the dimmed tab tags
+# with its own fonts. An older tu draws boxes and full-brightness tags, and
+# would commit them into the README.
+TU_VERSION="$(tu --version | awk '{print $2}')"
+if [ "$(printf '%s\n1.6.0\n' "$TU_VERSION" | sort -V | head -1)" != "1.6.0" ]; then
+  echo "tu $TU_VERSION is too old: 1.6.0 or newer draws the spinner glyphs (tu self update)" >&2
+  exit 1
+fi
 
 echo "Building forestui from $CHECKOUT ..."
 (cd "$CHECKOUT" && cargo build --release --quiet)
@@ -246,17 +254,6 @@ select_pane 'Worktree: +auth'       # its live card is spinning
 # Let the staged turns finish and the startup toasts expire.
 sleep 9
 
-FONT=""
-for candidate in /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf \
-  /Library/Fonts/DejaVuSansMono.ttf "$HOME/Library/Fonts/DejaVuSansMono.ttf"; do
-  [ -f "$candidate" ] && FONT="$candidate" && break
-done
-# tu's bundled font has no ◐◓◑◒; DejaVu Sans Mono does.
 mkdir -p "$(dirname "$OUT")"
-if [ -n "$FONT" ]; then
-  tu screenshot --name "$SESS" --png --no-cursor --font "$FONT" -o "$OUT" >/dev/null
-else
-  echo "note: DejaVu Sans Mono not found; spinner glyphs may render as boxes" >&2
-  tu screenshot --name "$SESS" --png --no-cursor -o "$OUT" >/dev/null
-fi
+tu screenshot --name "$SESS" --png --no-cursor -o "$OUT" >/dev/null
 echo "Wrote $OUT"

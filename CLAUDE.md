@@ -856,7 +856,8 @@ worktrees, earlier sessions on the cards, and a stub `claude` per window that
 writes the heartbeat and transcript a real session would and then holds one
 agent state each (working, permission, question, finished and failed while
 out of sight) — on a private tmux server under `tu`, with a neutral tmux theme
-(no hostname, no clock) and DejaVu Sans Mono for the glyphs, then removes all
+(no hostname, no clock), drawn with tu's own fonts — tu 1.6.0 or newer, which
+draws the spinner glyphs; the script refuses an older one — then removes all
 of it. Run it after a visible UI change and commit the PNG with the change.
 
 **Visual/behavioural verification:** forestui is a TUI app — lint, typecheck and

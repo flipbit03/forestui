@@ -236,9 +236,11 @@ SBX=$(tu scrollback --name sbx | grep -o "/tmp/fui-sandbox\.[A-Za-z0-9]*" | head
   ```
   Detaching the first terminal ends `sandbox.sh` there; with another terminal
   still attached it keeps the sandbox alive and prints the cleanup command.
-- **Screenshots** for humans: tu's bundled font lacks `◐◓◑◒` and braille —
-  pass `--font /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf` (circles;
-  braille still missing) or trust the text frame.
+- **Screenshots** need tu 1.6.0 or newer and no `--font`: tu draws the
+  spinner glyphs (`◐◓◑◒`, braille) itself, and PNGs show dim, bold and the
+  tags' colours. An older tu draws boxes and full-brightness tags — run
+  `tu self update` (from 1.6.0 on, a daemon left over from an older tu is
+  restarted by itself when idle).
 
 **Cleanup — this run's sandbox only.** `tu kill` sends SIGKILL, so the
 script's own cleanup never runs. Remove the sandbox by the path you recorded:
