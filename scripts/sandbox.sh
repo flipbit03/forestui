@@ -96,7 +96,14 @@ if [ -n "$CLEANUP" ]; then
   fi
   sock="$(sandbox_socket "$resolved")"
   [ -S "$sock" ] && tmux -S "$sock" kill-server >/dev/null 2>&1 || true
-  rm -rf "$resolved"
+  # A Claude still exiting from the killed server can write into the tree
+  # while it is being removed, and the marker is gone after a first partial
+  # pass — so retry here rather than leave a directory `--cleanup` refuses.
+  for _ in 1 2 3 4 5; do
+    rm -rf "$resolved" 2>/dev/null && break
+    sleep 1
+  done
+  [ -e "$resolved" ] && { echo "could not remove $resolved" >&2; exit 1; }
   echo "Removed $resolved"
   exit 0
 fi
