@@ -488,7 +488,7 @@ impl App {
                 if std::mem::replace(&mut self.agents.own_viewed, own_viewed) != own_viewed
                     && own_viewed
                 {
-                    self.reconcile_all();
+                    self.reconcile_on_return();
                 }
             }
             AgentEvent::Seed {

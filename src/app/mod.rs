@@ -1541,7 +1541,7 @@ impl App {
                 // Not `reload_detail`: that is for a *new* selection and resets
                 // the focus index and scroll, which would yank the pane out
                 // from under someone who just switched back to the window.
-                self.reconcile_all();
+                self.reconcile_on_return();
             }
             _ => {}
         }

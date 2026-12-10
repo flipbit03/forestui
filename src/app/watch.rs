@@ -290,6 +290,12 @@ fn start_watcher(tx: EventTx) -> Result<RecommendedWatcher, String> {
     let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let raw = match event {
             Ok(event) if event.need_rescan() => Raw::Lost(None),
+            // inotify also reports *opening* and *reading* a watched folder
+            // or file — including forestui's own scans (`git worktree list`
+            // opens `.git/HEAD`, a live scan lists the heartbeat folder), so
+            // forwarding them made every scan trigger the next. Only a close
+            // after writing is a change.
+            Ok(event) if is_access_only(&event.kind) => return,
             Ok(event) => Raw::Paths(event.paths),
             Err(error) => Raw::Lost(Some(error.to_string())),
         };
@@ -301,6 +307,13 @@ fn start_watcher(tx: EventTx) -> Result<RecommendedWatcher, String> {
         .spawn(move || batch(&raw_rx, &tx))
         .map_err(|e| e.to_string())?;
     Ok(watcher)
+}
+
+/// Whether an event only says something was opened or read — never a change.
+fn is_access_only(kind: &notify::EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode, EventKind};
+    matches!(kind, EventKind::Access(access)
+        if !matches!(access, AccessKind::Close(AccessMode::Write)))
 }
 
 /// The batching loop: block for the first event of a burst, gather the rest
@@ -365,6 +378,8 @@ impl App {
         if std::mem::replace(&mut self.watch.failure_reported, true) {
             return;
         }
+        // The events that report this repaint only through what they change.
+        self.redraw = true;
         self.notify(
             format!(
                 "Live folder updates are unavailable: {reason}. forestui will refresh \
@@ -562,7 +577,9 @@ impl App {
             // renamed or recreated — and a watch follows the old inode, so it
             // is dead even if a folder of that name is back already. Forget
             // it, so the rewatch below adds it afresh.
-            if self.watch.watched.remove(path) {
+            // Linux only: an inotify watch follows the inode, while FSEvents
+            // watches by path and may name a folder for changes inside it.
+            if cfg!(target_os = "linux") && self.watch.watched.remove(path) {
                 if let Some(watcher) = self.watch.watcher.as_mut() {
                     let _ = watcher.unwatch(path);
                 }
@@ -602,6 +619,22 @@ impl App {
         self.reconcile_all();
     }
 
+    /// The reconcile for a switch back to forestui. One switch can arrive
+    /// both as terminal focus and as tmux showing its window again, so a
+    /// return within [`RECONCILE_GAP`] of the last reconcile shares it. `r`
+    /// and lost events always reconcile — they are not a duplicate of
+    /// anything.
+    pub(super) fn reconcile_on_return(&mut self) {
+        if self
+            .watch
+            .last_reconcile
+            .is_some_and(|at| at.elapsed() < RECONCILE_GAP)
+        {
+            return;
+        }
+        self.reconcile_all();
+    }
+
     /// Whether heartbeats reach the app as events. When they cannot — the
     /// watcher would not start, or the heartbeat folder could not be watched
     /// — the agent engine falls back to its old per-tick `stat` of that one
@@ -619,16 +652,6 @@ impl App {
     /// The reconcile run at startup, on focus return and on `r`: everything a
     /// missed event could have left stale, and every watch re-registered.
     pub(super) fn reconcile_all(&mut self) {
-        // One switch back to forestui can arrive both as terminal focus and
-        // as tmux showing its window again; a reconcile already run moments
-        // ago has nothing new to find.
-        if self
-            .watch
-            .last_reconcile
-            .is_some_and(|at| at.elapsed() < RECONCILE_GAP)
-        {
-            return;
-        }
         self.watch.last_reconcile = Some(std::time::Instant::now());
         self.refresh_visible_sessions();
         self.scan_live_sessions();
@@ -730,6 +753,24 @@ mod tests {
                 .any(|(_, f)| f == &root.join("gone")),
             "a hidden workspace is still a target, through its parent"
         );
+    }
+
+    /// Opening or reading is not a change — forestui's own scans do both —
+    /// but closing after a write is.
+    #[test]
+    fn reads_are_not_changes() {
+        use notify::event::{AccessKind, AccessMode, CreateKind, EventKind};
+        assert!(is_access_only(&EventKind::Access(AccessKind::Open(
+            AccessMode::Any
+        ))));
+        assert!(is_access_only(&EventKind::Access(AccessKind::Read)));
+        assert!(is_access_only(&EventKind::Access(AccessKind::Close(
+            AccessMode::Read
+        ))));
+        assert!(!is_access_only(&EventKind::Access(AccessKind::Close(
+            AccessMode::Write
+        ))));
+        assert!(!is_access_only(&EventKind::Create(CreateKind::Folder)));
     }
 
     #[test]

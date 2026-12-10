@@ -233,7 +233,11 @@ an overflowed queue (a `Rescan` event, which carries no path) or a watcher
 error, `AppEvent::FsLost`, which reconciles everything; that is why it does
 not use a debouncer crate, which drops such events. The fold maps each path
 to a refresh with the pure `watch::classify`, which works from paths alone —
-FSEvents coalesces kinds into flags. Every watch is non-recursive: the
+FSEvents coalesces kinds into flags. Events that only say something was
+*opened or read* are dropped in the callback (`is_access_only`): inotify
+reports those too, and forestui's own scans read the folders they watch
+(`git worktree list` opens `.git/HEAD`), so forwarding them made every scan
+trigger the next — an idle loop no frame would ever show. Every watch is non-recursive: the
 heartbeat directory (live scan), Claude's projects directory and the selected
 pane's session folders (session scan), each repository's git common dir, its
 `worktrees/` and every `worktrees/<name>/` (worktree scan — only `HEAD` and
@@ -261,7 +265,8 @@ a workspace's root costs one `stat` and nothing more).
   that changed — `App::reconcile_all` catches: at startup, on terminal focus
   return, when tmux reports forestui's own window becoming the viewed one (the
   only signal under `--no-focus-events`), and on `r`; it also drops and
-  re-adds every watch. Triggers within 2s share one reconcile. An event naming
+  re-adds every watch. The two return triggers share one reconcile within
+  2s (`reconcile_on_return`); `r` and lost events always reconcile. An event naming
   a watched folder itself (removed, renamed, recreated) drops that watch at
   once so the rewatch adds it afresh — an inotify watch follows the inode.
 - **Failure** is said **once** per run; a folder that vanished between the

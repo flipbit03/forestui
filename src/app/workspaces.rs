@@ -599,6 +599,32 @@ mod tests {
         assert!(!app.missing_homes.contains("here"));
     }
 
+    /// Two triggers of one switch back share a reconcile; `r` and lost
+    /// events never wait for the gap.
+    #[tokio::test]
+    async fn only_a_return_shares_a_recent_reconcile() {
+        use ratatui::crossterm::event::Event;
+        let (_dir, mut app, id, _) = with_workspace();
+        app.handle_event(crate::event::AppEvent::Term(Event::FocusGained));
+        app.workspace_scans_in_flight.clear();
+        app.handle_event(crate::event::AppEvent::Term(Event::FocusGained));
+        assert!(
+            !app.workspace_scans_in_flight.contains(&id),
+            "a second return shares it"
+        );
+        app.run_binding('r');
+        assert!(
+            app.workspace_scans_in_flight.contains(&id),
+            "r always reconciles"
+        );
+        app.workspace_scans_in_flight.clear();
+        app.handle_event(crate::event::AppEvent::FsLost(None));
+        assert!(
+            app.workspace_scans_in_flight.contains(&id),
+            "lost events always do"
+        );
+    }
+
     #[tokio::test]
     async fn focus_return_rescans_workspaces() {
         let (_dir, mut app, id, _) = with_workspace();
