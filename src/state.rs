@@ -560,6 +560,118 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    use crate::models::Workspace;
+
+    fn with_workspace(state: &mut AppState, name: &str, path: &str) -> Uuid {
+        let workspace = Workspace::new(name.into(), path.into());
+        let id = workspace.id;
+        state.add_workspace(workspace);
+        id
+    }
+
+    #[test]
+    fn workspaces_round_trip_and_older_files_still_load() {
+        let (dir, mut state) = temp_state();
+        let id = with_workspace(&mut state, "acme", "/w/acme");
+        let reloaded = AppState::load_from(dir.path().join(".forestui-config.json"));
+        assert_eq!(reloaded.workspaces().len(), 1);
+        assert_eq!(reloaded.workspaces()[0].id, id);
+        assert_eq!(reloaded.workspaces()[0].name, "acme");
+
+        // A file from before workspaces existed loads with none.
+        let old = dir.path().join("old.json");
+        std::fs::write(&old, r#"{"repositories":[]}"#).unwrap();
+        assert!(AppState::load_from(old).workspaces().is_empty());
+        // A key this build does not know is ignored, not fatal.
+        let newer = dir.path().join("newer.json");
+        std::fs::write(
+            &newer,
+            r#"{"repositories":[],"workspaces":[{"name":"a","path":"/a","colour":"red"}],"later":1}"#,
+        )
+        .unwrap();
+        assert_eq!(AppState::load_from(newer).workspaces()[0].name, "a");
+    }
+
+    #[test]
+    fn the_hidden_set_is_never_written() {
+        let (dir, mut state) = temp_state();
+        let id = with_workspace(&mut state, "acme", "/w/acme");
+        state.hidden_workspaces.insert(id);
+        state.add_workspace(Workspace::new("other".into(), "/w/other".into()));
+        let raw = std::fs::read_to_string(dir.path().join(".forestui-config.json")).unwrap();
+        assert!(!raw.contains("hidden"), "{raw}");
+        assert_eq!(state.visible_workspaces().count(), 1);
+        assert_eq!(state.workspaces().len(), 2);
+    }
+
+    #[test]
+    fn selected_path_for_every_selection() {
+        let (_dir, mut state) = temp_state();
+        let repo = Repository::new("demo".into(), "/r/demo".into());
+        let repo_id = repo.id;
+        state.add_repository(repo);
+        let worktree = Worktree::new("wt".into(), "feat/wt".into(), "/f/demo/wt".into());
+        let worktree_id = worktree.id;
+        state.add_worktree(repo_id, worktree);
+        let ws = with_workspace(&mut state, "acme", "/w/acme");
+
+        assert_eq!(state.selected_path(), None);
+        state.select_repository(repo_id);
+        assert_eq!(state.selected_path().as_deref(), Some("/r/demo"));
+        state.select_worktree(repo_id, worktree_id);
+        assert_eq!(state.selected_path().as_deref(), Some("/f/demo/wt"));
+        state.select_workspace(ws);
+        assert_eq!(state.selected_path().as_deref(), Some("/w/acme"));
+        assert!(state.selected_repository().is_none());
+    }
+
+    #[test]
+    fn removing_a_workspace_drops_its_pins_and_selection() {
+        let (_dir, mut state) = temp_state();
+        let ws = with_workspace(&mut state, "acme", "/w/acme");
+        state.toggle_pin("/w/acme", "s1");
+        state.select_workspace(ws);
+        state.remove_workspace(ws);
+        assert!(state.workspaces().is_empty());
+        assert!(state.pinned_for("/w/acme").is_empty());
+        assert_eq!(state.selection, Selection::None);
+    }
+
+    /// Issue #74 D14: worktree, then repository, then workspace root, then a
+    /// folder inside a workspace — and never the `session` fallback there.
+    #[test]
+    fn window_names_for_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let ws_dir = real.join("acme");
+        let api = ws_dir.join("api");
+        std::fs::create_dir_all(api.join("src")).unwrap();
+        std::fs::create_dir_all(real.join("acme-other")).unwrap();
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        let mut state = AppState::load_from(real.join("cfg.json"));
+        with_workspace(&mut state, "acme", &s(&ws_dir));
+        assert_eq!(state.tmux_window_name(&s(&ws_dir)), "acme");
+        assert_eq!(state.tmux_window_name(&s(&api)), "acme:api");
+        assert_eq!(state.tmux_window_name(&s(&api.join("src"))), "acme:api/src");
+        assert_eq!(
+            state.tmux_window_name(&s(&real.join("acme-other"))),
+            "session",
+            "a sibling sharing the prefix is not inside"
+        );
+        // A repository tracked inside the workspace names its own windows.
+        let repo = Repository::new("api".into(), s(&api));
+        let repo_id = repo.id;
+        state.add_repository(repo);
+        assert_eq!(state.tmux_window_name(&s(&api)), "api");
+        let wt = Worktree::new("feat".into(), "feat".into(), s(&api.join("src")));
+        state.add_worktree(repo_id, wt);
+        assert_eq!(state.tmux_window_name(&s(&api.join("src"))), "api:feat");
+        // A hidden workspace names nothing.
+        let id = state.workspaces()[0].id;
+        state.hidden_workspaces.insert(id);
+        assert_eq!(state.tmux_window_name(&s(&ws_dir)), "session");
+    }
+
     use super::*;
 
     fn temp_state() -> (tempfile::TempDir, AppState) {

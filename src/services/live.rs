@@ -491,7 +491,19 @@ mod tests {
                 Some(pane) => cmd.env("TMUX_PANE", pane),
                 None => cmd.env_remove("TMUX_PANE"),
             };
-            let mut child = cmd.spawn().expect("the script runs");
+            // Another test thread forking while this one had a script open
+            // for writing leaves the file busy for an instant (ETXTBSY);
+            // that is the test harness racing itself, so wait it out.
+            let mut child = (0..50)
+                .find_map(|_| match cmd.spawn() {
+                    Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        None
+                    }
+                    other => Some(other),
+                })
+                .expect("the script stayed busy")
+                .expect("the script runs");
             use std::io::Write;
             child
                 .stdin

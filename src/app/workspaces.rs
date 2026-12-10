@@ -240,6 +240,327 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::detail::{Action, DetailItem, DetailNode};
+    use crate::app::test_support::{app_with_fixture, key};
+    use crate::app::{Focus, SidebarRow};
+    use ratatui::crossterm::event::KeyCode;
+
+    /// The fixture app plus a workspace `acme` holding repositories `api` and
+    /// `web` and a plain folder `notes`, selected and scanned.
+    fn with_workspace() -> (tempfile::TempDir, App, Uuid, std::path::PathBuf) {
+        let (dir, mut app) = app_with_fixture();
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("acme");
+        for child in ["api/.git", "web/.git", "notes"] {
+            std::fs::create_dir_all(root.join(child)).unwrap();
+        }
+        app.add_workspace(root.to_string_lossy().to_string(), "acme".into());
+        let id = app.state.workspaces()[0].id;
+        let children = child_repositories(&root);
+        app.fold_workspace_scanned(id, children);
+        (dir, app, id, root)
+    }
+
+    fn sections(app: &App) -> Vec<&'static str> {
+        crate::app::detail::content(app)
+            .into_iter()
+            .filter_map(|node| match node {
+                DetailNode::Section(name) => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn workspace_rows_follow_every_repository_row() {
+        let (_dir, mut app, id, _) = with_workspace();
+        app.handle_key(key(KeyCode::Char('A')));
+        let kinds: Vec<&str> = app
+            .rows
+            .iter()
+            .map(|row| match row {
+                SidebarRow::Repository { .. } => "repo",
+                SidebarRow::Worktree { .. } => "wt",
+                SidebarRow::Workspace { .. } => "ws",
+                SidebarRow::ArchivedHeader => "archived",
+                SidebarRow::ArchivedWorktree { .. } => "old",
+            })
+            .collect();
+        assert_eq!(kinds, ["repo", "wt", "wt", "ws", "archived", "old"]);
+        assert_eq!(app.state.selection, Selection::Workspace(id));
+        assert_eq!(
+            app.rows[app.sidebar_index].selection(),
+            Some(Selection::Workspace(id))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_workspace_pane_is_the_claude_half() {
+        let (_dir, app, _, _) = with_workspace();
+        assert_eq!(
+            sections(&app),
+            [
+                "WORKSPACE",
+                "LOCATION",
+                "START IN",
+                "OPEN IN",
+                "CLAUDE: NEW SESSION",
+                "CLAUDE: RECENT SESSIONS",
+                "MANAGE"
+            ]
+        );
+        let items = app.detail_items();
+        assert_eq!(items[0], DetailItem::Action(Action::StartIn));
+        assert_eq!(
+            items[1..4],
+            [
+                DetailItem::Action(Action::Editor),
+                DetailItem::Action(Action::Terminal),
+                DetailItem::Action(Action::Files),
+            ]
+        );
+        assert_eq!(
+            items.last(),
+            Some(&DetailItem::Action(Action::RemoveWorkspace))
+        );
+        for git_only in [Action::Sync, Action::AddWorktree, Action::RefreshIssues] {
+            assert!(!items.contains(&DetailItem::Action(git_only)));
+        }
+        let text: String = crate::app::detail::content(&app)
+            .into_iter()
+            .filter_map(|node| match node {
+                DetailNode::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Workspace: acme"), "{text}");
+        assert!(text.contains("2 repositories inside"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn start_in_cycles_and_drives_every_launch_folder() {
+        let (_dir, mut app, id, root) = with_workspace();
+        let at = |p: &std::path::Path| Some(p.to_string_lossy().to_string());
+        assert_eq!(app.launch_dir(), at(&root));
+        app.cycle_start_in();
+        assert_eq!(app.start_in_choice(id), Some("api"));
+        assert_eq!(app.launch_dir(), at(&root.join("api")));
+        app.cycle_start_in();
+        assert_eq!(app.start_in_choice(id), Some("web"));
+        app.cycle_start_in();
+        assert_eq!(app.start_in_choice(id), None, "back to the root");
+
+        // A chosen child that disappears falls back to the root.
+        app.cycle_start_in();
+        std::fs::remove_dir_all(root.join("api")).unwrap();
+        assert_eq!(app.launch_dir(), None, "never launch into a missing folder");
+        app.fold_workspace_scanned(id, child_repositories(&root));
+        assert_eq!(app.start_in_choice(id), None);
+        assert_eq!(app.launch_dir(), at(&root));
+
+        // Elsewhere the launch folder is the selection's own path.
+        let repo_id = app.state.repositories()[0].id;
+        app.state.select_repository(repo_id);
+        assert_eq!(app.launch_dir(), app.state.selected_path());
+    }
+
+    #[tokio::test]
+    async fn a_missing_folder_hides_the_row_and_its_return_shows_it() {
+        let (_dir, mut app, id, root) = with_workspace();
+        app.fold_workspace_scanned(id, None);
+        assert!(app.state.hidden_workspaces.contains(&id));
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r, SidebarRow::Workspace { .. }))
+        );
+        assert_ne!(
+            app.state.selection,
+            Selection::Workspace(id),
+            "selection moved off"
+        );
+        assert!(app.state.find_workspace(id).is_some(), "the entry is kept");
+
+        app.fold_workspace_scanned(id, child_repositories(&root));
+        assert!(!app.state.hidden_workspaces.contains(&id));
+        assert!(
+            app.rows
+                .iter()
+                .any(|r| matches!(r, SidebarRow::Workspace { .. }))
+        );
+        assert_eq!(
+            app.state.find_workspace(id).map(|w| w.name.as_str()),
+            Some("acme")
+        );
+    }
+
+    #[tokio::test]
+    async fn keys_that_do_not_apply_to_a_workspace_do_nothing() {
+        let (_dir, mut app, _, _) = with_workspace();
+        app.focus = Focus::Sidebar;
+        for hidden in ['w', 'h'] {
+            app.run_binding(hidden);
+            assert!(app.modals.is_empty(), "{hidden} opened something");
+        }
+        // `d` asks to remove the workspace, never to delete files.
+        app.run_binding('d');
+        match app.modals.last() {
+            Some(crate::modal::Modal::Confirm(confirm)) => {
+                assert_eq!(confirm.title, "Remove Workspace");
+                assert!(
+                    confirm.message.contains("not touched"),
+                    "{}",
+                    confirm.message
+                );
+            }
+            other => panic!("expected the remove confirm, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_workspace_leaves_its_folder() {
+        let (_dir, mut app, id, root) = with_workspace();
+        app.remove_workspace(id);
+        assert!(app.state.workspaces().is_empty());
+        assert!(root.join("api").is_dir(), "the folder is never touched");
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r, SidebarRow::Workspace { .. }))
+        );
+    }
+
+    /// Issue #74 D17: a session in a repository inside a workspace lights both
+    /// rows; one in a plain folder inside only the workspace; a sibling that
+    /// shares the prefix neither.
+    #[tokio::test]
+    async fn live_status_belongs_to_every_owning_row() {
+        use crate::services::live::{LivePlace, LiveSession};
+        let (_dir, mut app, ws, root) = with_workspace();
+        let api = crate::models::Repository::new(
+            "api".into(),
+            root.join("api").to_string_lossy().to_string(),
+        );
+        let api_id = api.id;
+        app.state.add_repository(api);
+        std::fs::create_dir_all(root.with_file_name("acme-other")).unwrap();
+        for (id, cwd) in [
+            ("in-api", root.join("api")),
+            ("in-notes", root.join("notes")),
+            ("sibling", root.with_file_name("acme-other")),
+        ] {
+            let mut live = LiveSession::new(id, LivePlace::Elsewhere { pid: 1 });
+            live.cwd = cwd.to_string_lossy().to_string();
+            app.live_sessions.insert(id.into(), live);
+            app.agents
+                .tracker
+                .observe(id, crate::agent_status::AgentState::Working, 1, false);
+        }
+        app.rebuild_rows();
+        app.agents_index_owners();
+        assert!(
+            app.agent_glyph_for_rows(&[api_id]).is_some(),
+            "the repository row"
+        );
+        assert!(
+            app.agent_glyph_for_rows(&[ws]).is_some(),
+            "the workspace row"
+        );
+        let owners = |id: &str| app.agents_owners_of(id);
+        assert_eq!(owners("in-api"), vec![api_id, ws]);
+        assert_eq!(owners("in-notes"), vec![ws]);
+        assert!(owners("sibling").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_sidebar_draws_the_workspace_mark_in_the_twisty_slot() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_dir, mut app, _, _) = with_workspace();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let row_of = |needle: &str| {
+            (0..buffer.area.height)
+                .find(|&y| {
+                    let line: String = (0..40)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect();
+                    line.contains(needle)
+                })
+                .unwrap_or_else(|| panic!("{needle} not drawn"))
+        };
+        let column_of = |y: u16, needle: &str| {
+            (0..40u16)
+                .find(|&x| buffer[(x, y)].symbol().starts_with(needle))
+                .unwrap_or_else(|| panic!("{needle} not on row {y}"))
+        };
+        let ws_row = row_of("acme");
+        let repo_row = row_of("demo");
+        assert_eq!(
+            buffer[(0, ws_row)].symbol(),
+            crate::ui::sidebar::WORKSPACE_MARK
+        );
+        assert_eq!(
+            column_of(ws_row, "a"),
+            column_of(repo_row, "d"),
+            "the workspace name lines up with the repository name"
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_return_rescans_workspaces() {
+        let (_dir, mut app, id, _) = with_workspace();
+        app.workspace_scans_in_flight.clear();
+        app.handle_event(crate::event::AppEvent::Term(
+            ratatui::crossterm::event::Event::FocusGained,
+        ));
+        assert!(app.workspace_scans_in_flight.contains(&id));
+    }
+
+    /// Issue #74 D21: a watcher that cannot start, or cannot watch a folder,
+    /// says so once per run and never more.
+    #[tokio::test]
+    async fn a_watch_failure_is_reported_once() {
+        let (_dir, mut app, _, _) = with_workspace();
+        let before = app.notifications.len();
+        app.handle_event(crate::event::AppEvent::WatchFailed("ENOSPC".into()));
+        app.handle_event(crate::event::AppEvent::WatchFailed("ENOSPC".into()));
+        assert_eq!(app.notifications.len(), before + 1);
+        assert!(app.notifications[before].text.contains("ENOSPC"));
+    }
+
+    #[test]
+    fn the_workspace_mark_fills_the_twisty_slot_exactly() {
+        use unicode_width::UnicodeWidthStr;
+        assert_eq!(crate::ui::sidebar::WORKSPACE_MARK.width(), 2);
+    }
+
+    /// A workspace name reaches a shell (`-n`) and tmux. Whatever it holds
+    /// stays literal text.
+    #[test]
+    fn a_hostile_workspace_name_stays_data() {
+        let hostile = "it's $(touch /tmp/forestui-ws-pwned); `id` ; x";
+        let launch = crate::services::tmux::ClaudeLaunch {
+            resume_session_id: None,
+            yolo: false,
+            custom_command: None,
+            custom_prefix: None,
+            remote_control: false,
+        };
+        let line = crate::services::tmux::claude_command_line(&launch, hostile, None);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("set -- {line}; printf %s \"$3\""))
+            .output()
+            .expect("the shell runs");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), hostile, "{line}");
+        assert!(!std::path::Path::new("/tmp/forestui-ws-pwned").exists());
+        // The modal refuses a newline outright.
+        assert!(crate::models::validate_workspace_name("a\nb").is_some());
+    }
 
     #[test]
     fn child_repositories_lists_git_children_sorted() {

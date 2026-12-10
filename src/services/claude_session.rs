@@ -1962,6 +1962,59 @@ mod tests {
         file
     }
 
+    /// A workspace lists every session recorded at or below it (issue #74
+    /// D15) — and not one from a sibling whose folder name merely extends
+    /// its slug, nor one recorded elsewhere under a matching folder.
+    #[test]
+    fn a_workspace_lists_sessions_from_every_folder_below_it() {
+        let root = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(root.path()).unwrap();
+        let base = real.join("projects");
+        let ws = real.join("acme");
+        let api = ws.join("api");
+        let deep = api.join("src");
+        let other = real.join("acme-other");
+        for dir in [&ws, &api, &deep, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let folder = |p: &Path| base.join(claude_folder_name(&p.to_string_lossy()));
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        transcript(&folder(&ws), "root", &s(&ws));
+        transcript(&folder(&api), "api", &s(&api));
+        transcript(&folder(&deep), "deep", &s(&deep));
+        transcript(&folder(&other), "sibling", &s(&other));
+        // Filed under the workspace's own folder name but recorded at the
+        // sibling: the recorded directory decides.
+        transcript(&folder(&ws), "misfiled", &s(&other));
+
+        let ws_path = s(&ws);
+        assert_eq!(
+            ids(sessions_under_in(&base, &ws_path, 10)),
+            ["api", "deep", "root"]
+        );
+        // A second call with nothing changed is answered from the cache.
+        assert_eq!(
+            peek_sessions(&under_key(&ws_path), 10).map(ids),
+            Some(vec!["api".into(), "deep".into(), "root".into()])
+        );
+        // The pane's own listing is untouched by the workspace mode: it
+        // keeps trusting its own folder, as it always has (`owns`).
+        assert_eq!(ids(sessions_in(&base, &ws_path, 10)), ["misfiled", "root"]);
+        // A pinned session is found in whichever folder below it sits.
+        assert!(refresh_one_under_in(&base, &ws_path, "deep").is_some());
+        assert!(refresh_one_under_in(&base, &ws_path, "sibling").is_none());
+    }
+
+    #[test]
+    fn is_within_needs_a_path_boundary() {
+        assert!(is_within("/w/acme", "/w/acme"));
+        assert!(is_within("/w/acme/api", "/w/acme"));
+        assert!(is_within("/w/acme/api", "/w/acme/"));
+        assert!(!is_within("/w/acme-other", "/w/acme"));
+        assert!(!is_within("/w", "/w/acme"));
+        assert!(!is_within("/w/acme", ""));
+    }
+
     fn ids(sessions: Vec<ClaudeSession>) -> Vec<String> {
         let mut ids: Vec<String> = sessions.into_iter().map(|s| s.id).collect();
         ids.sort();

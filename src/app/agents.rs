@@ -873,6 +873,16 @@ impl App {
             .collect();
     }
 
+    /// The rows a live session belongs to, for tests.
+    #[cfg(test)]
+    pub(super) fn agents_owners_of(&self, session_id: &str) -> Vec<uuid::Uuid> {
+        self.agents
+            .owners
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// What each managed window on forestui's tmux should show — the
     /// windows forestui opened (tagged) and any other window with a live
     /// Claude session — and every session's indicator for the outer summary:
