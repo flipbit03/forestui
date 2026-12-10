@@ -38,7 +38,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) -> Option<HoverReveal>
 
     if app.rows.is_empty() {
         let lines = vec![
-            Line::from(Span::styled("No repositories", theme::muted())),
+            Line::from(Span::styled(
+                "No repositories or workspaces",
+                theme::muted(),
+            )),
             Line::from(Span::styled("Press [a] to add one", theme::muted())),
         ];
         frame.render_widget(Paragraph::new(lines), inner);
@@ -138,9 +141,16 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) -> Option<HoverReveal>
     // keeps its columns — hovering must never make the text jump.
     let mut spans = line.spans;
     if let Some(first) = spans.first_mut() {
-        let mut chars = first.content.chars();
-        chars.next();
-        *first = Span::styled(chars.as_str().to_string(), first.style);
+        // A workspace row starts with a two-column emoji instead; chomping it
+        // whole would pull the name a column left, so its second column
+        // stays as a blank.
+        if first.content == WORKSPACE_MARK {
+            *first = Span::styled(" ".to_string(), first.style);
+        } else {
+            let mut chars = first.content.chars();
+            chars.next();
+            *first = Span::styled(chars.as_str().to_string(), first.style);
+        }
     }
     let line = Line::from(spans);
     let width = (line.width() as u16).saturating_add(2);
@@ -173,6 +183,11 @@ pub fn draw_hover_reveal(frame: &mut Frame, reveal: HoverReveal) {
 
 /// Cells the `▾`/`▸` twisty and its trailing space occupy.
 const TWISTY_WIDTH: u16 = 2;
+
+/// What a workspace row draws in the twisty slot (issue #74 D9). Two columns
+/// wide by `unicode-width`, exactly the slot, so names stay aligned with the
+/// repository rows above. Only ever drawn here — never sent to tmux.
+pub const WORKSPACE_MARK: &str = "📁";
 
 fn draw_gh_status(frame: &mut Frame, app: &App, area: Rect) {
     let style = match app.gh_status.as_str() {
@@ -219,7 +234,9 @@ fn row_icon(app: &App, row: &SidebarRow) -> Option<Icon> {
             }
             app.agent_glyph_for_rows(&ids)
         }
-        SidebarRow::Worktree { id, .. } => app.agent_glyph_for_rows(&[*id]),
+        SidebarRow::Worktree { id, .. } | SidebarRow::Workspace { id, .. } => {
+            app.agent_glyph_for_rows(&[*id])
+        }
         _ => None,
     }
 }
@@ -266,6 +283,12 @@ fn row_line(row: &SidebarRow, icon: Option<Icon>) -> Line<'static> {
                 (true, true) => "▶ ",
             };
             let mut spans = vec![Span::styled(twisty, theme::muted())];
+            spans.extend(icon_spans(icon));
+            spans.push(Span::styled(name.clone(), theme::title()));
+            Line::from(spans)
+        }
+        SidebarRow::Workspace { name, .. } => {
+            let mut spans = vec![Span::styled(WORKSPACE_MARK, theme::muted())];
             spans.extend(icon_spans(icon));
             spans.push(Span::styled(name.clone(), theme::title()));
             Line::from(spans)

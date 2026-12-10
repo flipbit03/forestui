@@ -342,8 +342,8 @@ impl App {
         }
 
         let hides_selection = collapsing
-            && self.state.selection.repository_id == Some(id)
-            && self.state.selection.worktree_id.is_some();
+            && self.state.selection.repository_id() == Some(id)
+            && self.state.selection.worktree_id().is_some();
         if hides_selection {
             self.state.select_repository(id);
             self.rebuild_rows();

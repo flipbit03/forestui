@@ -29,13 +29,19 @@ pub enum Action {
     ClaudeCustom(usize),
     ResumeSession(usize),
     ResumeYolo(usize),
-    ResumeCustom { button: usize, session: usize },
+    ResumeCustom {
+        button: usize,
+        session: usize,
+    },
     RenameSession(usize),
     TogglePinSession(usize),
     DeleteSession(usize),
     RefreshIssues,
     CreateFromIssue(usize),
     RemoveRepository,
+    /// Advance a workspace's START IN choice (issue #74 D13).
+    StartIn,
+    RemoveWorkspace,
     Archive,
     Unarchive,
     Delete,
@@ -144,6 +150,8 @@ pub fn content(app: &App) -> Vec<DetailNode> {
         worktree(&mut nodes, app);
     } else if app.state.selection.is_repository() {
         repository(&mut nodes, app);
+    } else if app.state.selection.is_workspace() {
+        workspace(&mut nodes, app);
     }
     nodes
 }
@@ -249,6 +257,65 @@ fn repository(nodes: &mut Vec<DetailNode>, app: &App) {
         vec![ControlSpec::new(
             Action::RemoveRepository,
             "Remove Repository",
+            theme::Variant::Destructive,
+        )],
+    );
+    bottom_padding(nodes);
+}
+
+/// The Claude half of the repository pane on a plain folder (issue #74 D11):
+/// no branch, Git Pull, worktrees, rename or issues.
+fn workspace(nodes: &mut Vec<DetailNode>, app: &App) {
+    let Some(workspace) = app.state.selected_workspace() else {
+        return;
+    };
+    nodes.push(DetailNode::Section("WORKSPACE"));
+    text(
+        nodes,
+        format!("Workspace: {}", workspace.name),
+        theme::title(),
+    );
+    let count = match app.workspace_children.get(&workspace.id) {
+        Some(children) => super::workspaces::count_line(children.len()),
+        None => "Scanning…".to_string(),
+    };
+    text(nodes, count, theme::secondary());
+
+    nodes.push(DetailNode::Rule);
+    nodes.push(DetailNode::Section("LOCATION"));
+    nodes.push(DetailNode::PathBox {
+        path: workspace.path.clone(),
+        style: theme::secondary(),
+    });
+
+    nodes.push(DetailNode::Rule);
+    nodes.push(DetailNode::Section("START IN"));
+    let choice = match app.start_in_choice(workspace.id) {
+        Some(child) => format!("{child}/"),
+        None => format!("{}/", workspace.name),
+    };
+    controls(
+        nodes,
+        vec![ControlSpec::new(
+            Action::StartIn,
+            format!("{choice} ▸"),
+            theme::Variant::Normal,
+        )],
+    );
+
+    nodes.push(DetailNode::Rule);
+    open_in(nodes);
+    nodes.push(DetailNode::Rule);
+    claude(nodes, app);
+    sessions(nodes, app);
+
+    nodes.push(DetailNode::Rule);
+    nodes.push(DetailNode::Section("MANAGE"));
+    controls(
+        nodes,
+        vec![ControlSpec::new(
+            Action::RemoveWorkspace,
+            "Remove Workspace",
             theme::Variant::Destructive,
         )],
     );
@@ -466,6 +533,19 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
             title_line.push(("◆ ".to_string(), theme::accent()));
         }
         title_line.push((crate::util::truncate(&session.title, 60), theme::primary()));
+        // On a workspace pane, where the session was started, when that is
+        // not the workspace root (issue #74 D15) — and whether it still exists.
+        let home_missing = app.session_subdir(session).is_some()
+            && session
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| !crate::util::path_exists(cwd));
+        if let Some(subdir) = app.session_subdir(session) {
+            title_line.push((format!("  in {subdir}"), theme::muted()));
+            if home_missing {
+                title_line.push((" (directory missing)".to_string(), theme::destructive()));
+            }
+        }
         // A map hit means a claude process is running this session right now —
         // a window whose Claude exited never enters the map, because that
         // session is free again (see `services/live.rs`).
@@ -587,6 +667,14 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
             button,
             session: index,
         }));
+        // A session whose folder is gone cannot be resumed: Claude finds it
+        // by that folder. The controls keep their slots.
+        if home_missing {
+            for control in &mut launch {
+                control.enabled = false;
+                control.variant = theme::Variant::Normal;
+            }
+        }
         let manage = vec![
             ControlSpec::new(
                 Action::RenameSession(index),

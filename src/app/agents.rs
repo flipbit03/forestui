@@ -20,7 +20,7 @@
 //! ([`Applied`]), so a frame that changes nothing sends nothing.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use super::App;
 use crate::agent_status::{
@@ -170,17 +170,20 @@ pub struct Agents {
     /// Bytes for forestui's own terminal (the OSC 9;4 passthrough), written
     /// by the main loop after the next frame.
     terminal_out: String,
-    live_dir_mtime: Option<SystemTime>,
     /// A report landed while a scan was already running; scan again after.
-    rescan: bool,
+    pub(super) rescan: bool,
+    /// Whether forestui's own window was being looked at in the last view,
+    /// so a switch back to it can be told from staying on it.
+    own_viewed: bool,
     last_screen_check: Option<Instant>,
     screen_in_flight: bool,
     last_view_poll: Option<Instant>,
     view_in_flight: bool,
-    /// Which sidebar row each live session belongs to (a repository or
-    /// worktree id), by its working directory. Worked out when the live
+    /// Which sidebar rows each live session belongs to, by its working
+    /// directory: the deepest repository or worktree holding it, plus every
+    /// workspace that contains it (issue #74 D17). Worked out when the live
     /// picture changes, never while drawing — it resolves paths on disk.
-    owners: HashMap<String, uuid::Uuid>,
+    owners: HashMap<String, Vec<uuid::Uuid>>,
     /// The last screen check's digest per session.
     screen_digests: HashMap<String, u64>,
     /// The tag of every window forestui opened on this tmux, by window id:
@@ -471,6 +474,19 @@ impl App {
                 self.agents.view = Some(*view);
                 self.agents_mark_seen();
                 self.agents_sync();
+                // Someone switched back to forestui's own window: the focus
+                // return that terminal focus events report, seen from tmux —
+                // the only signal under `--no-focus-events` (issue #74 D19).
+                let own_viewed = self
+                    .agents
+                    .own_window
+                    .as_deref()
+                    .is_some_and(|own| self.agents.viewed(own));
+                if std::mem::replace(&mut self.agents.own_viewed, own_viewed) != own_viewed
+                    && own_viewed
+                {
+                    self.reconcile_all();
+                }
             }
             AgentEvent::Seed {
                 managed,
@@ -666,19 +682,8 @@ impl App {
             self.agents_connect();
         }
 
-        // A hook just wrote a heartbeat: the directory's mtime moves on every
-        // rename into it. One `stat` a tick is the whole cost of noticing.
-        let mtime = std::fs::metadata(crate::services::live::live_dir())
-            .and_then(|m| m.modified())
-            .ok();
-        if mtime.is_some() && mtime != self.agents.live_dir_mtime {
-            self.agents.live_dir_mtime = mtime;
-            if self.live_scan_in_flight {
-                self.agents.rescan = true;
-            } else {
-                self.scan_live_sessions();
-            }
-        }
+        // Heartbeats are noticed by the folder watch (`app/watch.rs`), not by
+        // re-reading the directory here.
 
         let now = crate::util::epoch_ms();
         let frame = frame_at(now, speed(self.settings.agent_spinner_ms));
@@ -819,17 +824,20 @@ impl App {
             .agents
             .owners
             .iter()
-            .filter(|(_, owner)| rows.contains(owner))
+            .filter(|(_, owners)| owners.iter().any(|owner| rows.contains(owner)))
             .filter_map(|(session, _)| self.agents.tracker.indicator(session));
         let indicator = shown(&Indicator::rotation(indicators), self.agents.slot)?;
         let spinner = spinner(&self.settings.agent_spinner);
         Some((indicator, indicator.glyph(spinner, self.agents.frame)))
     }
 
-    /// Map every live session onto the repository or worktree it runs in.
-    /// A session is counted for the deepest tracked path containing its
+    /// Map every live session onto the rows it belongs to. A session is
+    /// counted for the deepest tracked repository or worktree containing its
     /// working directory, so a repository does not repeat the states of
-    /// worktrees that live inside it.
+    /// worktrees that live inside it — and, apart from that, for every
+    /// visible workspace that contains it (issue #74 D17): a workspace is the
+    /// "everything inside" view, so it shows a session a repository inside
+    /// it shows too.
     pub(super) fn agents_index_owners(&mut self) {
         let mut rows: Vec<(String, uuid::Uuid)> = Vec::new();
         for repo in self.state.repositories() {
@@ -839,14 +847,28 @@ impl App {
             }
         }
         let paths: Vec<String> = rows.iter().map(|(path, _)| path.clone()).collect();
+        let workspaces: Vec<(String, uuid::Uuid)> = self
+            .state
+            .visible_workspaces()
+            .map(|w| (resolved(&w.path), w.id))
+            .collect();
         self.agents.owners = self
             .live_sessions
             .values()
             .filter_map(|live| {
                 let cwd = resolved(&live.cwd);
-                let owner = deepest_owner(&cwd, &paths)?;
-                let id = rows.iter().find(|(path, _)| path == owner)?.1;
-                Some((live.session_id.clone(), id))
+                let mut owners: Vec<uuid::Uuid> = deepest_owner(&cwd, &paths)
+                    .and_then(|owner| rows.iter().find(|(path, _)| path == owner))
+                    .map(|(_, id)| *id)
+                    .into_iter()
+                    .collect();
+                owners.extend(
+                    workspaces
+                        .iter()
+                        .filter(|(root, _)| crate::services::claude_session::is_within(&cwd, root))
+                        .map(|(_, id)| *id),
+                );
+                (!owners.is_empty()).then(|| (live.session_id.clone(), owners))
             })
             .collect();
     }
@@ -1356,7 +1378,7 @@ mod tests {
 
         // Owned by a row, it shows there.
         let row = app.state.repositories()[0].id;
-        app.agents.owners.insert("far".into(), row);
+        app.agents.owners.insert("far".into(), vec![row]);
         assert!(app.agents_spinner_visible());
     }
 

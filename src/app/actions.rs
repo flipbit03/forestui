@@ -117,7 +117,7 @@ impl App {
         match effect {
             ModalEffect::ClaudePlugin(action) => self.run_claude_plugin_action(action),
             ModalEffect::Fetch(repo_path) => {
-                let repo_id = self.state.selection.repository_id.unwrap_or_default();
+                let repo_id = self.state.selection.repository_id().unwrap_or_default();
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     if let Err(error) = git::fetch(&repo_path).await {
@@ -133,6 +133,7 @@ impl App {
     fn apply_modal_result(&mut self, result: ModalResult) {
         match result {
             ModalResult::RepositoryAdded { path } => self.add_repository(path),
+            ModalResult::WorkspaceAdded { path, name } => self.add_workspace(path, name),
             ModalResult::WorktreeCreated {
                 repo_id,
                 name,
@@ -230,16 +231,17 @@ impl App {
             // that announces it.
             None => {
                 let tx = self.tx.clone();
+                let home = self.session_home_by_id(&path, &session_id);
                 tokio::spawn(async move {
                     let (read_path, read_id, rename_name) =
-                        (path.clone(), session_id.clone(), name.clone());
+                        (home.clone(), session_id.clone(), name.clone());
                     let result = tokio::task::spawn_blocking(move || {
                         claude_session::rename_session(&read_path, &read_id, &rename_name)
                     })
                     .await
                     .unwrap_or_else(|_| Err("the rename task panicked".to_string()));
                     let session = if result.is_ok() {
-                        let (p, id) = (path.clone(), session_id.clone());
+                        let (p, id) = (home, session_id.clone());
                         tokio::task::spawn_blocking(move || claude_session::refresh_one(&p, &id))
                             .await
                             .ok()
@@ -260,6 +262,7 @@ impl App {
 
     fn apply_confirmed(&mut self, action: ConfirmAction) {
         match action {
+            ConfirmAction::RemoveWorkspace(id) => self.remove_workspace(id),
             ConfirmAction::RemoveRepository(repo_id) => {
                 self.state.remove_repository(repo_id);
                 self.rebuild_rows();
@@ -278,7 +281,8 @@ impl App {
                 title,
             } => {
                 let tx = self.tx.clone();
-                let (task_path, task_id) = (path.clone(), session_id.clone());
+                let task_path = self.session_home_by_id(&path, &session_id);
+                let task_id = session_id.clone();
                 tokio::spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         // The guard that disabled Del read a map up to a sweep
@@ -331,7 +335,8 @@ impl App {
                 // Confirmed with the fork warning on screen; the guard is
                 // deliberately not consulted again.
                 let custom = custom_button.and_then(|index| self.custom_button(index));
-                self.start_claude(&path, Some(&session_id), yolo, custom, seed);
+                let home = self.session_home_by_id(&path, &session_id);
+                self.start_claude(&home, Some(&session_id), yolo, custom, seed);
             }
         }
     }
@@ -431,14 +436,14 @@ impl App {
     }
 
     pub(super) fn action_add_worktree(&mut self) {
-        match self.state.selection.repository_id {
+        match self.state.selection.repository_id() {
             Some(repo_id) => self.load_branches_then(repo_id, BranchTarget::AddWorktree),
             None => self.notify("Select a repository first", Severity::Warning),
         }
     }
 
     pub(super) fn action_toggle_archive(&mut self) {
-        let Some(worktree_id) = self.state.selection.worktree_id else {
+        let Some(worktree_id) = self.state.selection.worktree_id() else {
             return;
         };
         let archived = self
@@ -453,7 +458,15 @@ impl App {
     }
 
     pub(super) fn action_delete(&mut self) {
-        if let Some((_repo, worktree)) = self.state.selected_worktree() {
+        if let Some(workspace) = self.state.selected_workspace() {
+            let name = workspace.name.clone();
+            let id = workspace.id;
+            self.modals.push(Modal::Confirm(ConfirmModal::new(
+                "Remove Workspace",
+                format!("Remove '{name}' from forestui? The folder is not touched."),
+                ConfirmAction::RemoveWorkspace(id),
+            )));
+        } else if let Some((_repo, worktree)) = self.state.selected_worktree() {
             let name = worktree.name.clone();
             let id = worktree.id;
             if self.removals_in_flight.contains(&id) {
@@ -484,6 +497,34 @@ impl App {
             .as_ref()
             .and_then(|s| s.get(index))
             .map(|s| s.id.clone())
+    }
+
+    /// Where the listed session `session_id` lives, for acting on it: its own
+    /// folder on a workspace pane, the pane's path elsewhere.
+    fn session_home_by_id(&self, pane_path: &str, session_id: &str) -> String {
+        self.sessions
+            .iter()
+            .flatten()
+            .find(|s| s.id == session_id)
+            .map(|s| self.session_home(pane_path, s))
+            .unwrap_or_else(|| pane_path.to_string())
+    }
+
+    /// The folder to resume session `index` in: where it was started. `None`
+    /// (with a warning) when that folder is gone.
+    fn resume_dir(&mut self, index: usize, pane_path: &str) -> Option<String> {
+        let home = self
+            .session_at(index)
+            .map(|s| self.session_home(pane_path, s))
+            .unwrap_or_else(|| pane_path.to_string());
+        if home != pane_path && !crate::util::path_exists(&home) {
+            self.notify(
+                format!("Directory no longer exists: {home}"),
+                Severity::Error,
+            );
+            return None;
+        }
+        Some(home)
     }
 
     fn session_at(&self, index: usize) -> Option<&crate::models::ClaudeSession> {
@@ -588,44 +629,72 @@ impl App {
             return;
         }
 
+        // New windows open where START IN points on a workspace (issue #74
+        // D13); everywhere else that is the selected path itself.
+        let opens_window = matches!(
+            action,
+            Action::Editor
+                | Action::Terminal
+                | Action::Files
+                | Action::ClaudeNew
+                | Action::ClaudeYolo
+                | Action::ClaudeCustom(_)
+        );
+        let launch = if opens_window {
+            match self.launch_dir() {
+                Some(dir) => dir,
+                None => {
+                    self.notify("The START IN folder no longer exists", Severity::Warning);
+                    return;
+                }
+            }
+        } else {
+            path.clone()
+        };
+
         match action {
             Action::Sync => self.sync(path),
             Action::AddWorktree => self.action_add_worktree(),
-            Action::Editor => self.open_in_editor(&path),
-            Action::Terminal => self.open_in_terminal(&path),
-            Action::Files => self.open_in_file_manager(&path),
-            Action::ClaudeNew => self.start_claude(&path, None, false, None, None),
-            Action::ClaudeYolo => self.start_claude(&path, None, true, None, None),
+            Action::Editor => self.open_in_editor(&launch),
+            Action::Terminal => self.open_in_terminal(&launch),
+            Action::Files => self.open_in_file_manager(&launch),
+            Action::ClaudeNew => self.start_claude(&launch, None, false, None, None),
+            Action::ClaudeYolo => self.start_claude(&launch, None, true, None, None),
             Action::ClaudeCustom(index) => {
                 if let Some(button) = self.custom_button(index) {
-                    self.start_claude(&path, None, false, Some(button), None);
+                    self.start_claude(&launch, None, false, Some(button), None);
                 }
             }
             Action::ResumeSession(index) => {
                 if !self.guard_open_session(index, &path, false, None)
                     && let Some(id) = self.session_id(index)
+                    && let Some(home) = self.resume_dir(index, &path)
                 {
                     let seed = self.session_window_name(index);
-                    self.start_claude(&path, Some(&id), false, None, seed);
+                    self.start_claude(&home, Some(&id), false, None, seed);
                 }
             }
             Action::ResumeYolo(index) => {
                 if !self.guard_open_session(index, &path, true, None)
                     && let Some(id) = self.session_id(index)
+                    && let Some(home) = self.resume_dir(index, &path)
                 {
                     let seed = self.session_window_name(index);
-                    self.start_claude(&path, Some(&id), true, None, seed);
+                    self.start_claude(&home, Some(&id), true, None, seed);
                 }
             }
             Action::ResumeCustom { button, session } => {
                 if !self.guard_open_session(session, &path, false, Some(button))
                     && let (Some(id), Some(button)) =
                         (self.session_id(session), self.custom_button(button))
+                    && let Some(home) = self.resume_dir(session, &path)
                 {
                     let seed = self.session_window_name(session);
-                    self.start_claude(&path, Some(&id), false, Some(button), seed);
+                    self.start_claude(&home, Some(&id), false, Some(button), seed);
                 }
             }
+            Action::StartIn => self.cycle_start_in(),
+            Action::RemoveWorkspace => self.action_delete(),
             Action::RenameSession(index) => self.action_rename_session(index, &path),
             Action::TogglePinSession(index) => self.action_toggle_pin(index, &path),
             Action::DeleteSession(index) => self.action_delete_session(index, &path),
@@ -649,7 +718,7 @@ impl App {
                 // across the branch load could resolve to a different issue —
                 // or to another repository's issue entirely, which then built a
                 // worktree in the wrong repository.
-                if let Some(repo_id) = self.state.selection.repository_id
+                if let Some(repo_id) = self.state.selection.repository_id()
                     && let Some(issue) = self.issues.as_ref().and_then(|i| i.get(index)).cloned()
                 {
                     self.pending_issue = Some(issue);

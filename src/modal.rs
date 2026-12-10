@@ -96,6 +96,8 @@ pub enum ConfirmAction {
     RemoveRepository(Uuid),
     /// Permanently delete a Claude session's transcript. No undo — the dialog
     /// says so, and that is the design: a trash can nobody empties is clutter.
+    /// Stop tracking a workspace; its folder is never touched.
+    RemoveWorkspace(Uuid),
     DeleteClaudeSession {
         path: String,
         session_id: String,
@@ -131,6 +133,7 @@ impl ConfirmAction {
             ConfirmAction::DeleteWorktree(_)
             | ConfirmAction::RemoveRepository(_)
             | ConfirmAction::DeleteClaudeSession { .. } => "Delete",
+            ConfirmAction::RemoveWorkspace(_) => "Remove",
             ConfirmAction::SwitchToWindow { .. } => "Switch",
             ConfirmAction::ForceResume { .. } => "Resume anyway",
         }
@@ -148,6 +151,10 @@ impl ConfirmAction {
 pub enum ModalResult {
     RepositoryAdded {
         path: String,
+    },
+    WorkspaceAdded {
+        path: String,
+        name: String,
     },
     WorktreeCreated {
         repo_id: Uuid,
@@ -272,7 +279,12 @@ impl Modal {
     pub fn set_focus(&mut self, index: usize) -> bool {
         match self {
             Modal::Settings(m) => return m.focus_control(index),
-            Modal::AddRepository(m) => m.focus = index.min(AddRepositoryModal::FIELDS - 1),
+            Modal::AddRepository(m) => {
+                if index == AddRepositoryModal::FOCUS_NAME && !m.shows_name() {
+                    return false;
+                }
+                m.focus = index.min(AddRepositoryModal::FIELDS - 1)
+            }
             Modal::AddWorktree(m) => m.focus = index.min(m.field_count() - 1),
             Modal::CreateFromIssue(m) => m.focus = index.min(CreateFromIssueModal::FIELDS - 1),
             Modal::EditButton(m) => m.focus = index.min(EditButtonModal::FIELDS - 1),
@@ -372,11 +384,48 @@ fn edit_input(input: &mut TextInput, key: KeyEvent) -> bool {
 
 // ---------------------------------------------------------------- Add repository
 
+/// What a path in the add modal would become (issue #74 D5): a folder with
+/// `.git` can only be a repository, any other directory only a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddKind {
+    Repository,
+    Workspace,
+}
+
+/// The add modal's verdict on what has been typed so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddStatus {
+    pub message: String,
+    /// What the path resolves to, once it names an existing directory.
+    pub kind: Option<AddKind>,
+    pub valid: bool,
+}
+
+/// One thing the forest already tracks, as the add modal checks against it.
+#[derive(Debug, Clone)]
+pub struct TrackedEntry {
+    pub resolved: PathBuf,
+    pub kind: &'static str,
+    pub name: String,
+}
+
+/// The one "Add" modal behind `a`. The path decides the kind; a workspace also
+/// gets a Name field, prefilled with the folder name and following the path
+/// until the user edits it.
 #[derive(Debug)]
 pub struct AddRepositoryModal {
     pub path: TextInput,
+    pub name: TextInput,
+    /// Set once the user types into the Name field: from then on the name is
+    /// theirs and no longer follows the path.
+    pub name_edited: bool,
     /// One of the `FOCUS_*` constants; see [`AddRepositoryModal`].
     pub focus: usize,
+    /// Paths already tracked (repositories, worktrees, workspaces — hidden
+    /// ones too), resolved.
+    pub tracked: Vec<TrackedEntry>,
+    /// Names already used by repositories and workspaces, with their kind.
+    pub names: Vec<(String, &'static str)>,
 }
 
 impl Default for AddRepositoryModal {
@@ -389,50 +438,173 @@ impl AddRepositoryModal {
     /// The focus ring, in the order `ui/modals.rs` draws it. These are the
     /// single definition of the contract between the two files: the renderer
     /// records a click region against the same constant `handle_key` matches on.
+    /// `FOCUS_NAME` is skipped while the path is not a workspace.
     pub const FOCUS_PATH: usize = 0;
-    pub const FOCUS_ADD: usize = 1;
-    pub const FOCUS_CANCEL: usize = 2;
+    pub const FOCUS_NAME: usize = 1;
+    pub const FOCUS_ADD: usize = 2;
+    pub const FOCUS_CANCEL: usize = 3;
     pub const FIELDS: usize = Self::FOCUS_CANCEL + 1;
 
     pub fn new() -> Self {
         Self {
             path: TextInput::new("").with_placeholder("Enter path or paste from clipboard..."),
+            name: TextInput::new(""),
+            name_edited: false,
             focus: Self::FOCUS_PATH,
+            tracked: Vec::new(),
+            names: Vec::new(),
         }
     }
 
-    /// Validation message shown under the input, and whether the path is usable.
-    pub fn status(&self) -> (String, bool) {
+    /// A modal that knows what the forest already tracks, for the duplicate
+    /// path and name checks.
+    pub fn for_state(state: &crate::state::AppState) -> Self {
+        let mut modal = Self::new();
+        for repo in state.repositories() {
+            modal.tracked.push(TrackedEntry {
+                resolved: crate::state::resolve(&repo.source_path),
+                kind: "repository",
+                name: repo.name.clone(),
+            });
+            modal.names.push((repo.name.clone(), "repository"));
+            for worktree in &repo.worktrees {
+                modal.tracked.push(TrackedEntry {
+                    resolved: crate::state::resolve(&worktree.path),
+                    kind: "worktree",
+                    name: format!("{}:{}", repo.name, worktree.name),
+                });
+            }
+        }
+        for workspace in state.workspaces() {
+            modal.tracked.push(TrackedEntry {
+                resolved: crate::state::resolve(&workspace.path),
+                kind: "workspace",
+                name: workspace.name.clone(),
+            });
+            modal.names.push((workspace.name.clone(), "workspace"));
+        }
+        modal
+    }
+
+    /// The folder name of the typed path, the Name field's default.
+    fn folder_name(&self) -> String {
+        let path = util::expanduser(self.path.value().trim_end_matches('/'));
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+
+    /// The workspace name that would be added: the user's, once they edited
+    /// it, else the folder name.
+    pub fn effective_name(&self) -> String {
+        if self.name_edited {
+            self.name.value().trim().to_string()
+        } else {
+            self.folder_name()
+        }
+    }
+
+    /// Whether the Name field is on screen and in the focus ring.
+    pub fn shows_name(&self) -> bool {
+        self.evaluate().kind == Some(AddKind::Workspace)
+    }
+
+    /// Validation message shown under the input, the kind the path resolves
+    /// to, and whether it can be added.
+    pub fn evaluate(&self) -> AddStatus {
+        let fail = |message: String, kind| AddStatus {
+            message,
+            kind,
+            valid: false,
+        };
         let raw = self.path.value();
         if raw.is_empty() {
-            return (String::new(), false);
+            return fail(String::new(), None);
         }
         let path = util::expanduser(raw);
         if !path.exists() {
-            return ("Path does not exist".into(), false);
+            return fail("Path does not exist".into(), None);
         }
         if !path.is_dir() {
-            return ("Path is not a directory".into(), false);
+            return fail("Path is not a directory".into(), None);
         }
-        if !path.join(".git").exists() {
-            return ("Not a git repository".into(), false);
+        let resolved = crate::state::resolve(raw);
+        let kind = if path.join(".git").exists() {
+            AddKind::Repository
+        } else {
+            AddKind::Workspace
+        };
+        if let Some(entry) = self.tracked.iter().find(|t| t.resolved == resolved) {
+            return fail(
+                format!("Already tracked as {} '{}'", entry.kind, entry.name),
+                Some(kind),
+            );
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        (format!("Repository: {name}"), true)
+        match kind {
+            AddKind::Repository => AddStatus {
+                message: format!("Adds a Repository: {}", self.folder_name()),
+                kind: Some(kind),
+                valid: true,
+            },
+            AddKind::Workspace => {
+                let name = self.effective_name();
+                if let Some(problem) = crate::models::validate_workspace_name(&name) {
+                    return fail(problem, Some(kind));
+                }
+                if let Some((_, used_by)) = self.names.iter().find(|(n, _)| *n == name) {
+                    return fail(
+                        format!("Name already in use by {used_by} '{name}'"),
+                        Some(kind),
+                    );
+                }
+                AddStatus {
+                    message: "Adds a Workspace".into(),
+                    kind: Some(kind),
+                    valid: true,
+                }
+            }
+        }
     }
 
     fn submit(&self) -> ModalOutcome {
-        let (_, valid) = self.status();
-        if !valid {
+        let status = self.evaluate();
+        if !status.valid {
             return ModalOutcome::None;
         }
         let path = util::expanduser(self.path.value())
             .to_string_lossy()
             .to_string();
-        ModalOutcome::Submit(ModalResult::RepositoryAdded { path })
+        match status.kind {
+            Some(AddKind::Workspace) => ModalOutcome::Submit(ModalResult::WorkspaceAdded {
+                path,
+                name: self.effective_name(),
+            }),
+            _ => ModalOutcome::Submit(ModalResult::RepositoryAdded { path }),
+        }
+    }
+
+    /// Keep the Name field showing the folder name while the user has not
+    /// made the name their own.
+    fn follow_path(&mut self) {
+        if !self.name_edited {
+            let name = self.folder_name();
+            if self.name.value() != name {
+                self.name.set_value(name);
+            }
+        }
+    }
+
+    /// Move the focus one step, skipping the Name field while it is hidden.
+    fn step_focus(&mut self, key: KeyEvent) -> bool {
+        let ring: Vec<usize> = (0..Self::FIELDS)
+            .filter(|&f| f != Self::FOCUS_NAME || self.shows_name())
+            .collect();
+        let mut index = ring.iter().position(|&f| f == self.focus).unwrap_or(0);
+        if !cycle_focus(&mut index, ring.len(), key) {
+            return false;
+        }
+        self.focus = ring[index];
+        true
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> ModalOutcome {
@@ -441,13 +613,25 @@ impl AddRepositoryModal {
         }
         // While editing the path, arrows move the cursor rather than the focus.
         if self.focus == Self::FOCUS_PATH && edit_input(&mut self.path, key) {
+            self.follow_path();
             return ModalOutcome::None;
         }
-        if cycle_focus(&mut self.focus, Self::FIELDS, key) {
+        if self.focus == Self::FOCUS_NAME {
+            let before = self.name.value().to_string();
+            if edit_input(&mut self.name, key) {
+                if self.name.value() != before {
+                    self.name_edited = true;
+                }
+                return ModalOutcome::None;
+            }
+        }
+        if self.step_focus(key) {
             return ModalOutcome::None;
         }
         match (self.focus, key.code) {
-            (Self::FOCUS_PATH | Self::FOCUS_ADD, KeyCode::Enter) => self.submit(),
+            (Self::FOCUS_PATH | Self::FOCUS_NAME | Self::FOCUS_ADD, KeyCode::Enter) => {
+                self.submit()
+            }
             (Self::FOCUS_CANCEL, KeyCode::Enter) => ModalOutcome::Close,
             _ => ModalOutcome::None,
         }
@@ -2123,24 +2307,150 @@ mod tests {
     }
 
     #[test]
-    fn add_repository_requires_a_git_directory() {
+    fn add_modal_decides_the_kind_from_the_path() {
         let dir = tempfile::tempdir().unwrap();
         let mut modal = AddRepositoryModal::new();
         modal
             .path
             .set_value(dir.path().to_string_lossy().to_string());
-        assert_eq!(modal.status().0, "Not a git repository");
-        assert!(matches!(
-            modal.handle_key(key(KeyCode::Enter)),
-            ModalOutcome::None
-        ));
+        // A plain folder is a workspace, named after itself.
+        let status = modal.evaluate();
+        assert_eq!(status.message, "Adds a Workspace");
+        assert_eq!(status.kind, Some(AddKind::Workspace));
+        assert!(status.valid);
+        let folder = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        match modal.handle_key(key(KeyCode::Enter)) {
+            ModalOutcome::Submit(ModalResult::WorkspaceAdded { name, .. }) => {
+                assert_eq!(name, folder)
+            }
+            other => panic!("expected a workspace, got {other:?}"),
+        }
 
+        // With `.git` it can only be a repository (issue #74 D8).
         std::fs::create_dir(dir.path().join(".git")).unwrap();
-        assert!(modal.status().1);
+        let status = modal.evaluate();
+        assert_eq!(status.kind, Some(AddKind::Repository));
+        assert_eq!(status.message, format!("Adds a Repository: {folder}"));
         assert!(matches!(
             modal.handle_key(key(KeyCode::Enter)),
             ModalOutcome::Submit(ModalResult::RepositoryAdded { .. })
         ));
+
+        // A subfolder of a repository without its own `.git` is a workspace.
+        std::fs::create_dir(dir.path().join("services")).unwrap();
+        modal
+            .path
+            .set_value(dir.path().join("services").to_string_lossy().to_string());
+        assert_eq!(modal.evaluate().kind, Some(AddKind::Workspace));
+    }
+
+    #[test]
+    fn add_modal_path_messages_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut modal = AddRepositoryModal::new();
+        assert_eq!(modal.evaluate().message, "");
+        modal
+            .path
+            .set_value(dir.path().join("nope").to_string_lossy().to_string());
+        assert_eq!(modal.evaluate().message, "Path does not exist");
+        std::fs::write(dir.path().join("file"), "x").unwrap();
+        modal
+            .path
+            .set_value(dir.path().join("file").to_string_lossy().to_string());
+        assert_eq!(modal.evaluate().message, "Path is not a directory");
+    }
+
+    #[test]
+    fn add_modal_refuses_tracked_paths_however_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("acme");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut modal = AddRepositoryModal::new();
+        modal.tracked.push(TrackedEntry {
+            resolved: crate::state::resolve(&real.to_string_lossy()),
+            kind: "workspace",
+            name: "acme".into(),
+        });
+        for spelling in [
+            real.to_string_lossy().to_string(),
+            format!("{}/", real.to_string_lossy()),
+            link.to_string_lossy().to_string(),
+        ] {
+            modal.path.set_value(spelling.clone());
+            let status = modal.evaluate();
+            assert_eq!(
+                status.message, "Already tracked as workspace 'acme'",
+                "{spelling}"
+            );
+            assert!(!status.valid);
+        }
+    }
+
+    #[test]
+    fn add_modal_checks_the_workspace_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut modal = AddRepositoryModal::new();
+        modal.names.push(("demo".into(), "repository"));
+        modal.names.push(("gone".into(), "workspace"));
+        modal
+            .path
+            .set_value(dir.path().to_string_lossy().to_string());
+        let mut name = |value: &str| {
+            modal.name_edited = true;
+            modal.name.set_value(value);
+            modal.evaluate().message
+        };
+        assert_eq!(name("   "), "Name cannot be empty");
+        assert_eq!(name(&"x".repeat(41)), "Name too long (max 40 characters)");
+        assert_eq!(name("a\u{7}b"), "Name cannot contain control characters");
+        assert_eq!(name("demo"), "Name already in use by repository 'demo'");
+        // A hidden workspace still holds its name.
+        assert_eq!(name("gone"), "Name already in use by workspace 'gone'");
+        assert_eq!(name("acme"), "Adds a Workspace");
+    }
+
+    #[test]
+    fn the_workspace_name_follows_the_path_until_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_string_lossy().to_string();
+        std::fs::create_dir(dir.path().join("acme")).unwrap();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        let mut modal = AddRepositoryModal::new();
+        for event in typed(&format!("{base}/acme")) {
+            modal.handle_key(event);
+        }
+        assert_eq!(modal.name.value(), "acme");
+        // Tab reaches the Name field, which is shown for a workspace.
+        modal.handle_key(key(KeyCode::Tab));
+        assert_eq!(modal.focus, AddRepositoryModal::FOCUS_NAME);
+        for event in typed("-x") {
+            modal.handle_key(event);
+        }
+        assert_eq!(modal.effective_name(), "acme-x");
+        // Back on the path, the edited name stays the user's.
+        modal.handle_key(key(KeyCode::BackTab));
+        modal.path.set_value(format!("{base}/other"));
+        assert_eq!(modal.effective_name(), "acme-x");
+    }
+
+    #[test]
+    fn the_name_field_is_skipped_for_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let mut modal = AddRepositoryModal::new();
+        modal
+            .path
+            .set_value(dir.path().to_string_lossy().to_string());
+        modal.handle_key(key(KeyCode::Tab));
+        assert_eq!(modal.focus, AddRepositoryModal::FOCUS_ADD);
+        assert!(!Modal::AddRepository(modal).set_focus(AddRepositoryModal::FOCUS_NAME));
     }
 
     #[test]

@@ -81,6 +81,27 @@ pub async fn get_current_branch(path: &str) -> GitResult<String> {
     })
 }
 
+/// The repository's git common dir (`.git` for a normal checkout), absolute
+/// — where git keeps `HEAD` and `worktrees/`, which forestui watches for
+/// worktrees and branches changing. `None` when git cannot say.
+pub async fn common_dir(path: &str) -> Option<std::path::PathBuf> {
+    let dir = expand(path);
+    let (code, stdout, _) = run_git(&["rev-parse", "--git-common-dir"], Some(&dir))
+        .await
+        .ok()?;
+    if code != 0 || stdout.is_empty() {
+        return None;
+    }
+    // Older gits print it relative to the working directory.
+    let common = std::path::PathBuf::from(&stdout);
+    let common = if common.is_absolute() {
+        common
+    } else {
+        dir.join(common)
+    };
+    Some(std::fs::canonicalize(&common).unwrap_or(common))
+}
+
 pub async fn list_remotes(path: &str) -> GitResult<Vec<String>> {
     let dir = expand(path);
     let (code, stdout, stderr) = run_git(&["remote"], Some(&dir)).await?;

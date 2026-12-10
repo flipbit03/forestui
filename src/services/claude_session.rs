@@ -508,6 +508,178 @@ fn sessions_in(base: &Path, path: &str, limit: usize) -> Vec<ClaudeSession> {
     sessions
 }
 
+// ------------------------------------------------------------- workspaces
+
+/// The cache key a workspace's "everything under it" listing is kept under,
+/// apart from the same path's own-folder listing. NUL cannot occur in a path.
+fn under_key(path: &str) -> String {
+    format!("\0under:{path}")
+}
+
+/// The folders that hold a pane's sessions right now, for the watcher: the
+/// path's own folder (and borrowed ones), or — `under`, for a workspace —
+/// every folder that could hold a session below it.
+pub fn session_dirs(path: &str, under: bool) -> Vec<PathBuf> {
+    let base = claude_projects_dir();
+    let resolved = resolved_string(path);
+    let mut dirs = if under {
+        under_dirs(&base, &resolved)
+    } else {
+        let mut dirs = vec![own_dir(&base, &resolved)];
+        dirs.extend(borrowed_dirs_in(&base, &resolved));
+        dirs
+    };
+    dirs.retain(|d| d.is_dir());
+    dirs.into_iter()
+        .map(|d| std::fs::canonicalize(&d).unwrap_or(d))
+        .collect()
+}
+
+/// The names a project folder created later must have to hold this pane's
+/// sessions: its own folder name, and for a workspace the `<slug>-` prefix.
+pub fn session_folder_names(path: &str, under: bool) -> (String, Option<String>) {
+    let resolved = resolved_string(path);
+    let own = claude_folder_name(&resolved);
+    let prefix = under.then(|| {
+        let mut prefix = format!("{}-", claude_slug(&resolved));
+        prefix.truncate(MAX_FOLDER_LEN);
+        prefix
+    });
+    (own, prefix)
+}
+
+/// [`peek_sessions`] for a workspace's listing ([`get_sessions_under`]).
+pub fn peek_sessions_under(path: &str, limit: usize) -> Option<Vec<ClaudeSession>> {
+    peek_sessions(&under_key(path), limit)
+}
+
+/// Whether `cwd` (as Claude records it: resolved) is `root` or inside it. The
+/// `/` boundary keeps `/w/acme` from holding `/w/acme-other`.
+pub fn is_within(cwd: &str, root: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    !root.is_empty()
+        && (cwd == root
+            || cwd
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// Every project folder that could hold a session recorded at `resolved` or
+/// below it: the path's own folder and every folder whose name extends its
+/// slug with a `-`. The match is lossy (`/w/acme-other` and `/w/acme.x` both
+/// qualify), which is why each transcript's recorded `cwd` decides.
+fn under_dirs(base: &Path, resolved: &str) -> Vec<PathBuf> {
+    let own = claude_folder_name(resolved);
+    let mut prefix = format!("{}-", claude_slug(resolved));
+    // A folder name past the limit is truncated and hashed, so only its
+    // first MAX_FOLDER_LEN characters can be compared.
+    prefix.truncate(MAX_FOLDER_LEN);
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name == own || name.starts_with(&prefix))
+        })
+        .map(|entry| entry.path())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// Whether a transcript belongs under the workspace at `resolved`: recorded
+/// at or below it, or — with no recorded directory to say otherwise — sitting
+/// in the workspace's own folder.
+fn under_owns(base: &Path, resolved: &str, file: &Path, cwd: Option<&str>) -> bool {
+    match cwd {
+        Some(cwd) => is_within(cwd, resolved),
+        None => file.parent() == Some(own_dir(base, resolved).as_path()),
+    }
+}
+
+/// Sessions started in the workspace folder or anywhere below it, newest
+/// first, capped at `limit` (issue #74 D15). Cached like
+/// [`get_sessions_for_path`]: an unchanged set of folders and transcripts is
+/// never re-parsed.
+pub fn get_sessions_under(path: &str, limit: usize) -> Vec<ClaudeSession> {
+    sessions_under_in(&claude_projects_dir(), path, limit)
+}
+
+fn sessions_under_in(base: &Path, path: &str, limit: usize) -> Vec<ClaudeSession> {
+    let resolved = resolved_string(path);
+    let dirs = under_dirs(base, &resolved);
+    let key = (under_key(path), limit);
+    let current = dirs
+        .iter()
+        .map(|dir| fingerprint(dir))
+        .fold((0, None), |(count, newest): Fingerprint, (more, theirs)| {
+            (count + more, newest.max(theirs))
+        });
+    if let Some(entry) = cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&key).cloned())
+        && entry.fingerprint == current
+    {
+        return entry.sessions;
+    }
+    let sessions = read_sessions_dirs(&dirs, limit, &|file, session| {
+        under_owns(base, &resolved, file, session.cwd.as_deref())
+    });
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert(
+            key,
+            CacheEntry {
+                fingerprint: current,
+                sessions: sessions.clone(),
+                elsewhere: Vec::new(),
+            },
+        );
+    }
+    sessions
+}
+
+/// [`refresh_one`] for a session listed under a workspace: found in any of
+/// the workspace's folders, and kept only while it is still recorded inside.
+pub fn refresh_one_under(path: &str, session_id: &str) -> Option<ClaudeSession> {
+    refresh_one_under_in(&claude_projects_dir(), path, session_id)
+}
+
+fn refresh_one_under_in(base: &Path, path: &str, session_id: &str) -> Option<ClaudeSession> {
+    let resolved = resolved_string(path);
+    let name = format!("{session_id}.jsonl");
+    let file = under_dirs(base, &resolved)
+        .into_iter()
+        .map(|dir| dir.join(&name))
+        .find(|file| file.exists())?;
+    let modified = std::fs::metadata(&file).and_then(|m| m.modified()).ok()?;
+    parse_cached(&file, modified)
+        .filter(|session| under_owns(base, &resolved, &file, session.cwd.as_deref()))
+}
+
+/// [`get_sessions_with_pins`] for a workspace's listing.
+pub fn get_sessions_under_with_pins(
+    path: &str,
+    limit: usize,
+    pinned: &[String],
+) -> Vec<ClaudeSession> {
+    let mut sessions = get_sessions_under(path, limit);
+    for id in pinned {
+        if sessions.iter().any(|s| &s.id == id) {
+            continue;
+        }
+        if let Some(session) = refresh_one_under(path, id) {
+            sessions.push(session);
+        }
+    }
+    sort_sessions(&mut sessions, pinned);
+    sessions
+}
+
 /// Re-read one transcript. `None` means it is gone or no longer has any
 /// messages, which is how a session that was deleted while forestui was in the
 /// background leaves the list.

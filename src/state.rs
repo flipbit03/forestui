@@ -3,7 +3,7 @@
 //! Stored as `.forestui-config.json` inside the forest directory itself, which
 //! is what makes multiple independent forests possible.
 
-use crate::models::{AppStateData, Repository, Selection, Worktree};
+use crate::models::{AppStateData, Repository, Selection, Workspace, Worktree};
 use crate::services::git::WorktreeInfo;
 use crate::services::settings::get_forest_path;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,11 @@ pub(crate) fn resolve(path: &str) -> PathBuf {
 
 pub struct AppState {
     repositories: Vec<Repository>,
+    workspaces: Vec<Workspace>,
+    /// Workspaces whose folder is missing right now (issue #74 D18): hidden
+    /// from the sidebar, kept in the config, shown again when the folder
+    /// returns. Runtime only — never written to the file.
+    pub hidden_workspaces: std::collections::HashSet<Uuid>,
     /// Pinned Claude sessions per path, in pin order — see
     /// [`crate::models::AppStateData::pinned_sessions`].
     pinned_sessions: std::collections::HashMap<String, Vec<String>>,
@@ -95,6 +100,8 @@ impl AppState {
 
         Self {
             repositories: data.repositories,
+            workspaces: data.workspaces,
+            hidden_workspaces: std::collections::HashSet::new(),
             pinned_sessions: data.pinned_sessions,
             selection: Selection::default(),
             show_archived: false,
@@ -110,6 +117,7 @@ impl AppState {
         let data = AppStateData {
             repositories: self.repositories.clone(),
             pinned_sessions: self.pinned_sessions.clone(),
+            workspaces: self.workspaces.clone(),
         };
         self.save_error = match serde_json::to_string_pretty(&data) {
             Ok(json) => crate::util::write_atomically(&self.config_path, &json)
@@ -138,10 +146,77 @@ impl AppState {
 
     pub fn remove_repository(&mut self, repo_id: Uuid) {
         self.repositories.retain(|r| r.id != repo_id);
-        if self.selection.repository_id == Some(repo_id) {
+        if self.selection.repository_id() == Some(repo_id) {
             self.selection = Selection::default();
         }
         self.save();
+    }
+
+    // ---------------------------------------------------------- workspaces
+
+    /// Every tracked workspace, hidden ones included, in insertion order.
+    pub fn workspaces(&self) -> &[Workspace] {
+        &self.workspaces
+    }
+
+    /// The workspaces the sidebar shows: those whose folder exists.
+    pub fn visible_workspaces(&self) -> impl Iterator<Item = &Workspace> {
+        self.workspaces
+            .iter()
+            .filter(|w| !self.hidden_workspaces.contains(&w.id))
+    }
+
+    pub fn add_workspace(&mut self, workspace: Workspace) {
+        self.workspaces.push(workspace);
+        self.save();
+    }
+
+    /// Stop tracking a workspace. The folder is never touched; its pins go,
+    /// as a removed repository's do not linger either.
+    pub fn remove_workspace(&mut self, workspace_id: Uuid) {
+        if let Some(workspace) = self.find_workspace(workspace_id) {
+            let path = workspace.path.clone();
+            self.pinned_sessions.remove(&path);
+        }
+        self.workspaces.retain(|w| w.id != workspace_id);
+        self.hidden_workspaces.remove(&workspace_id);
+        if self.selection.workspace_id() == Some(workspace_id) {
+            self.selection = Selection::default();
+        }
+        self.save();
+    }
+
+    pub fn find_workspace(&self, workspace_id: Uuid) -> Option<&Workspace> {
+        self.workspaces.iter().find(|w| w.id == workspace_id)
+    }
+
+    pub fn select_workspace(&mut self, workspace_id: Uuid) {
+        self.selection = Selection::Workspace(workspace_id);
+    }
+
+    pub fn selected_workspace(&self) -> Option<&Workspace> {
+        self.selection
+            .workspace_id()
+            .and_then(|id| self.find_workspace(id))
+    }
+
+    /// The visible workspace whose folder holds `path` most closely, and the
+    /// path relative to it (`""` at the root). Containment is checked on
+    /// resolved paths with a `/` boundary, so `acme` never holds `acme-other`.
+    pub fn workspace_containing(&self, path: &str) -> Option<(&Workspace, String)> {
+        let target = resolve(path);
+        self.visible_workspaces()
+            .filter_map(|w| {
+                let root = resolve(&w.path);
+                let rest = target.strip_prefix(&root).ok()?;
+                Some((
+                    w,
+                    root.components().count(),
+                    rest.to_string_lossy().into_owned(),
+                ))
+            })
+            .max_by_key(|(_, depth, _)| *depth)
+            .map(|(w, _, rest)| (w, rest))
     }
 
     pub fn find_repository(&self, repo_id: Uuid) -> Option<&Repository> {
@@ -312,10 +387,10 @@ impl AppState {
             return None;
         }
         // The pruned worktree can be the one on screen.
-        if let Some(selected) = self.selection.worktree_id
-            && removed_ids.contains(&selected)
+        if let Selection::Worktree { repo, worktree } = self.selection
+            && removed_ids.contains(&worktree)
         {
-            self.selection.worktree_id = None;
+            self.selection = Selection::Repository(repo);
         }
         self.save();
         Some(outcome)
@@ -325,11 +400,10 @@ impl AppState {
         for repo in &mut self.repositories {
             repo.worktrees.retain(|w| w.id != worktree_id);
         }
-        if self.selection.worktree_id == Some(worktree_id) {
-            self.selection = Selection {
-                repository_id: self.selection.repository_id,
-                worktree_id: None,
-            };
+        if let Selection::Worktree { repo, worktree } = self.selection
+            && worktree == worktree_id
+        {
+            self.selection = Selection::Repository(repo);
         }
         self.save();
     }
@@ -350,28 +424,25 @@ impl AppState {
     }
 
     pub fn select_repository(&mut self, repo_id: Uuid) {
-        self.selection = Selection {
-            repository_id: Some(repo_id),
-            worktree_id: None,
-        };
+        self.selection = Selection::Repository(repo_id);
     }
 
     pub fn select_worktree(&mut self, repo_id: Uuid, worktree_id: Uuid) {
-        self.selection = Selection {
-            repository_id: Some(repo_id),
-            worktree_id: Some(worktree_id),
+        self.selection = Selection::Worktree {
+            repo: repo_id,
+            worktree: worktree_id,
         };
     }
 
     pub fn selected_repository(&self) -> Option<&Repository> {
         self.selection
-            .repository_id
+            .repository_id()
             .and_then(|id| self.find_repository(id))
     }
 
     pub fn selected_worktree(&self) -> Option<(&Repository, &Worktree)> {
         self.selection
-            .worktree_id
+            .worktree_id()
             .and_then(|id| self.find_worktree(id))
     }
 
@@ -447,15 +518,21 @@ impl AppState {
             .any(|r| r.worktrees.iter().any(|w| w.is_archived))
     }
 
-    /// Path of the currently selected repository or worktree.
+    /// Path of the currently selected repository, worktree or workspace.
     pub fn selected_path(&self) -> Option<String> {
+        if let Some(workspace) = self.selected_workspace() {
+            return Some(workspace.path.clone());
+        }
         if let Some((_repo, worktree)) = self.selected_worktree() {
             return Some(worktree.path.clone());
         }
         self.selected_repository().map(|r| r.source_path.clone())
     }
 
-    /// tmux window name for a path: `repo:worktree`, or just `repo`.
+    /// tmux window name for a path: `repo:worktree`, `repo`, `workspace`, or
+    /// `workspace:<relative path>` for a folder inside a workspace (issue #74
+    /// D14). An exact repository or worktree wins over a workspace that
+    /// happens to contain it.
     pub fn tmux_window_name(&self, path: &str) -> String {
         for repo in &self.repositories {
             for worktree in &repo.worktrees {
@@ -463,9 +540,19 @@ impl AppState {
                     return format!("{}:{}", repo.name, worktree.name);
                 }
             }
+        }
+        for repo in &self.repositories {
             if repo.source_path == path {
                 return repo.name.clone();
             }
+        }
+        if let Some((workspace, rest)) = self.workspace_containing(path) {
+            let rest = rest.trim_matches('/');
+            return if rest.is_empty() {
+                workspace.name.clone()
+            } else {
+                format!("{}:{rest}", workspace.name)
+            };
         }
         "session".to_string()
     }
@@ -518,8 +605,8 @@ mod tests {
 
         state.select_worktree(repo_id, wt_id);
         state.remove_worktree(wt_id);
-        assert_eq!(state.selection.worktree_id, None);
-        assert_eq!(state.selection.repository_id, Some(repo_id));
+        assert_eq!(state.selection.worktree_id(), None);
+        assert_eq!(state.selection.repository_id(), Some(repo_id));
 
         state.remove_repository(repo_id);
         assert_eq!(state.selection, Selection::default());

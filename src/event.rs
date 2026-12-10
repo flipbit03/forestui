@@ -87,6 +87,23 @@ pub enum AppEvent {
         session: Box<Option<ClaudeSession>>,
         result: Result<(), String>,
     },
+    /// A workspace's folder was checked: whether it exists, and its direct
+    /// children that hold a git repository (issue #74 D12, D18). `None`
+    /// children means the folder is missing.
+    WorkspaceScanned {
+        id: Uuid,
+        children: Option<Vec<String>>,
+    },
+    /// Something changed on disk under a watched folder (issue #74 D19);
+    /// the fold works out what to refresh.
+    Fs(Vec<std::path::PathBuf>),
+    /// The filesystem watcher could not start or could not watch a folder.
+    WatchFailed(String),
+    /// A repository's git common dir was resolved, for its watches.
+    GitCommonDir {
+        repo_id: Uuid,
+        dir: Option<std::path::PathBuf>,
+    },
     /// GitHub issues for a repository finished loading.
     Issues {
         path: String,
