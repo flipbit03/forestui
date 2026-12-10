@@ -1686,6 +1686,106 @@ with heartbeat-writing stubs and a real Claude under `scripts/sandbox.sh`:
 working and done in `middle`, `start` and `end`, the done tick clearing when
 the window is viewed, the separator back in its slot.
 
+## Area O — Workspaces (added to the sweep)
+
+Issue #74 added a second kind of sidebar entry: a **workspace**, a plain folder
+(usually holding several repositories) tracked for running agents in, with no
+git features. It also moved every folder check off timers and onto filesystem
+events. The fixture holds `<ROOT>/work/acme` (repositories `api` and `web`, a
+plain folder `notes`), a sibling `acme-other`, a plain `second`, an untracked
+repository `<ROOT>/src/delta`, and three transcripts recording their own `cwd`:
+at the `acme` root, in `acme/api`, and in `acme-other`. The workspace is added
+through the modal in UC-103, so every frame before it is unchanged; the block
+removes it again (and closes its windows) before UC-101. Rust only.
+
+### UC-103 — The add modal decides the kind from the path
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** `a`, type `<ROOT>/src/delta`; `Ctrl+U`, type `<ROOT>/work/acme`; `Enter`.
+**Expected:** for `delta`, `Adds a Repository: delta`, button `Add Repository`,
+no Name field. For `acme`, `Adds a Workspace`, a `Workspace Name` field
+pre-filled `acme`, button `Add Workspace`. `Enter` adds and selects it — the
+pane reads `Workspace: acme` and `.forestui-config.json` has
+`workspaces[0].name == "acme"`.
+**Fails if:** a git folder can be added as a workspace, or a plain folder is
+refused as "Not a git repository".
+
+### UC-104 — Duplicates are refused
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** `a`; type `<ROOT>/work/acme`, then the same with a trailing `/`; then
+`<ROOT>/work/second`, `Tab` to the Name field, `Ctrl+U`, type `beta`. `Esc`.
+**Expected:** `Already tracked as workspace 'acme'` for both spellings;
+`Name already in use by repository 'beta'` for the name.
+
+### UC-105 — The workspace row and its pane
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** capture at 140x80 with the workspace selected; at the end of the
+block, `d` on the workspace and `y`.
+**Expected:** the sidebar row `📁 acme` sits below every repository row; the
+pane's sections are WORKSPACE, LOCATION, START IN, OPEN IN, CLAUDE: NEW
+SESSION, CLAUDE: RECENT SESSIONS, MANAGE (`Remove Workspace`) in that order,
+with no Git Pull, Branch line or issues. `d` asks "Remove 'acme' from forestui?
+The folder is not touched."; `y` drops it from the config and the folder stays.
+
+### UC-106 — The footer shows the keys that apply
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** read the footer with the workspace, the repository `beta` and the
+worktree `wt-a-renamed` selected.
+**Expected:** `a Add` everywhere. Workspace: no `w Add Worktree`, no
+`h Archive`, `n Claude` present. Repository: `w Add Worktree`, no `h Archive`.
+Worktree: every key.
+
+### UC-107 — Repository count and START IN
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** click the START IN control three times.
+**Expected:** `2 repositories inside`; the control reads `acme/ ▸`, `api/ ▸`,
+`web/ ▸`, `acme/ ▸`.
+
+### UC-108 — Launches start where START IN points
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** `n` at the root; START IN `api/`, `n`; then `t`.
+**Expected:** windows `acme` (kind `claude`, tag `claude`, `@forestui_path` and
+pane path the root), `acme:api` (Claude, path `acme/api`) and a `term` window
+`acme:api` whose pane path is `acme/api`.
+
+### UC-109 — Sessions from every folder inside, resumed where they began
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** read RECENT SESSIONS; click `Claude` on the `api` session's card.
+**Expected:** the root session and the `api` one (marked `in api/`) are
+listed; the `acme-other` one is not. The resume opens `acme:api:2` with its
+pane in `acme/api`.
+
+### UC-110 — A vanished folder hides its row, and it comes back
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** `mv acme acme.bak` while forestui is on screen; then move it back.
+**Expected:** the row disappears within 3s with no keypress and returns the
+same way, still named `acme` (the config entry was kept throughout).
+
+### UC-111 — Child repositories change live
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** `git init acme/infra`; then `rm -rf acme/infra`.
+**Expected:** `3 repositories inside`, then `2 repositories inside`, with no
+keypress.
+
+### UC-112 — External worktrees show without the 30s sweep
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** `git worktree add` a worktree of `beta` from a shell outside
+forestui; then `git worktree remove` it.
+**Expected:** the sidebar row `└─ ext` appears within 3s with no keypress, and
+goes the same way — git's admin folder is watched; nothing polls it.
+
+### UC-113 — Heartbeats still drive the agent status
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** with a stand-in process named `claude-hb` alive, write a heartbeat
+for it (`cwd` `acme/api`, `status` `working`); then `idle`.
+**Expected:** the workspace row shows the spinner within 3s, and loses it when
+the report changes — with the per-tick `stat` of the heartbeat directory gone.
+
+### UC-114 — A session inside a repository inside a workspace shows on both
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** add `acme/api` as a repository (UC-113's heartbeat running).
+**Expected:** both the `api` repository row and the `acme` workspace row show
+the working spinner.
+
 ## Known visual divergences (accepted, not defects)
 
 These are consequences of the immediate-mode port and are **not** treated as
@@ -1727,6 +1827,7 @@ composite shows a difference not listed above, treat it as a regression.
 | Hand-driven, unscripted | 71–77 | 4 |
 | Flows & mouse | 78–89 | 8 |
 | Visual parity | 90–94 (93 retired) | 1 |
+| Workspaces (issue #74) | 103–114 | 12 |
 
 **96 numbered use cases, 3 retired with the `?` binding (UC-26, 59, 93) —
 93 active · 52 P0 · 78 executed live · 17 written from source only.**
@@ -1735,6 +1836,7 @@ UC-01–52 were written against the Python build on 2026-08-14 (35 executed).
 UC-53–70 are the automated sweep and have been executed against **both** builds
 (UC-59 has since retired and is no longer captured);
 UC-71–76 were hand-driven against the Rust build; UC-77 is blocked on `gh` auth.
+UC-103–114 (workspaces, issue #74) are automated in the sweep, Rust only.
 
 Written from source, never driven live: UC-02, 03, 05, 15, 18, 19, 25, 35, 37, 38,
 41, 44, 45, 46, 47, 51, 52. Everything else in this file was transcribed from a real

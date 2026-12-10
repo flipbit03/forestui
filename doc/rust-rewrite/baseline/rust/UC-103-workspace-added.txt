@@ -1,0 +1,44 @@
+                                                              forestui v<version>
+                                  │
+     gh cli: ok (sweep-user)      │
+──────────────────────────────────│  WORKSPACE
+▼ alpha                           │  Workspace: acme
+└─ wt-a-renamed [feat/wt-a-v2]    │  2 repositories inside
+  beta                            │
+▼ gamma                           │  ──────────────────────────────────────────────────────────────────────────────────────────────────
+└─ gamma-imported [feat/imported] │
+📁 acme                            │  LOCATION
+                                  │  ┌─────────────────────────────────┐
+                                  │  │ <ROOT>/work/acme │
+                                  │  └─────────────────────────────────┘
+                                  │
+                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────────
+                                  │
+                                  │  START IN
+                                  │
+                                  │  ┌─────────┐
+                                  │  │ acme/ ▸ │
+                                  │  └─────────┘
+                                  │
+                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────────
+                                  │
+                                  │  OPEN IN
+                                  │
+                                  │  ┌────────┐ ┌──────────┐ ┌───────┐
+                                  │  │ Editor │ │ Terminal │ │ Files │
+                                  │  └────────┘ └──────────┘ └───────┘
+                                  │
+                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────────
+                                  │
+                                  │  CLAUDE: NEW SESSION
+                                  │
+                                  │  ┌────────┐ ┌──────┐ ┌──────┐
+                                  │  │ Claude │ │ YOLO │ │ Opus │
+                                  │  └────────┘ └──────┘ └──────┘
+                                  │
+                                  │  CLAUDE: RECENT SESSIONS
+                                  │
+                                  │  ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
+                                  │  │ plan the domains migration across repos                            ┌────────┐ ┌──────┐ ┌──────┐│
+ a Add  q Quit  e Editor  t Terminal  o Files  n Claude  y YOLO  d Delete  s Settings  r Refresh  A Archived
+[forestui-0:forestui-dev-<hhmm>* 1:edit|alpha:wt-a  2:term|alpha:wt-a  3:files|alpha:wt-a  4:claude|alpha:wt-a >"<host>" <clock>

@@ -54,6 +54,8 @@ TMUXDIR="$(mktemp -d /tmp/fuisweepXXXX)"
 ROOT="$(mktemp -d /tmp/fui-sweep.XXXXXX)"
 
 cleanup() {
+  # UC-113's stand-in Claude process, if the run stopped before it ended.
+  [ -n "${HB_PID:-}" ] && kill "$HB_PID" >/dev/null 2>&1
   tu kill --name "$SESS" >/dev/null 2>&1
   tu kill --name "$SESS-b" >/dev/null 2>&1
   tu kill --name "$SESS-c" >/dev/null 2>&1
@@ -198,6 +200,38 @@ SESSION
 # Repository only. Seeding the worktree too pushes Textual's RENAME inputs off
 # a 70-row screen, and the rename flow then clicks on nothing.
 seed_sessions "$ROOT/src/alpha" 3
+
+# Workspaces (issue #74, UC-103..114): a plain folder `acme` holding the
+# repositories `api` and `web` and a plain folder `notes`, a sibling
+# `acme-other` whose Claude folder name merely extends acme's, a second plain
+# folder for the name check, and an untracked repository `delta` for the
+# add modal's repository detection. Added through the modal in UC-103, so
+# every frame before it is unchanged.
+WS="$ROOT/work/acme"
+mkdir -p "$WS/notes" "$ROOT/work/acme-other" "$ROOT/work/second"
+for name in api web; do
+  git -c init.defaultBranch=main init -q "$WS/$name"
+  echo "# $name" > "$WS/$name/README.md"
+  git -C "$WS/$name" add -A
+  git -C "$WS/$name" -c user.name=Test -c user.email=t@e.com commit -qm "init $name"
+done
+git -c init.defaultBranch=main init -q "$ROOT/src/delta"
+# One session at the workspace root, one inside `api`, one in the sibling.
+# Each records its own cwd, the way Claude does.
+seed_cwd_session() { # dir id text
+  local resolved folder dir
+  resolved="$(cd "$1" && pwd -P)"
+  folder="$(printf '%s' "$resolved" | LC_ALL=C sed 's/[^a-zA-Z0-9]/-/g')"
+  dir="$ROOT/home/.claude/projects/$folder"
+  mkdir -p "$dir"
+  cat > "$dir/$2.jsonl" <<SESSION
+{"type":"user","cwd":"$resolved","sessionId":"$2","timestamp":"2026-08-05T10:00:00Z","message":{"content":"$3"}}
+{"type":"assistant","cwd":"$resolved","timestamp":"2026-08-05T10:00:05Z","message":{"content":[{"type":"text","text":"on it"}]}}
+SESSION
+}
+seed_cwd_session "$WS" ws-root "plan the domains migration across repos"
+seed_cwd_session "$WS/api" ws-api "fix the dns check in the api"
+seed_cwd_session "$ROOT/work/acme-other" ws-sibling "sibling session must not show"
 
 # Written the way an older build left it, retired `default_terminal` and
 # `theme` keys included: they must not stop the file loading — the custom
@@ -403,7 +437,7 @@ press Down; sleep 1.2
 if [ "$LABEL" = "python" ]; then press Down; sleep 1.2; fi
 capture UC-54 worktree-detail
 
-for spec in "a:UC-55:modal-add-repository:Repository Path" \
+for spec in "a:UC-55:modal-add-repository:Repository Path|becomes a repository" \
             "w:UC-56:modal-add-worktree:Worktree Name" \
             "s:UC-57:modal-settings:BRANCH PREFIX" \
             "d:UC-58:modal-confirm-delete:Permanently delete"; do
@@ -622,7 +656,7 @@ assert UC-79 branch-checked-out "feat/wt-a-v2" \
 # scan adopts whatever `git worktree list` reports, at add time and forever
 # after. The python build kept the one-shot opt-in checkbox.
 focus_app
-press a; await "Repository Path"; sleep 0.8
+press a; await "Repository Path|becomes a repository"; sleep 0.8
 type_ "$ROOT/src/gamma"; sleep 1.0
 if [ "$LABEL" != "rust" ]; then
   tu mouse click --name "$SESS" --on-text "Import existing worktrees" >/dev/null 2>&1
@@ -753,10 +787,239 @@ capture UC-84 click-detail-control
 assert UC-84 terminal-window-opened "yes" "$(screen_has 'term[|]beta')"
 
 focus_app
-press a; await "Repository Path"; sleep 0.8
+press a; await "Repository Path|becomes a repository"; sleep 0.8
 click_text "Cancel"; sleep 1.5
 capture UC-86 click-modal-cancel
-assert UC-86 modal-dismissed-by-click "no" "$(screen_has 'Repository Path')"
+assert UC-86 modal-dismissed-by-click "no" "$(screen_has 'Repository Path|becomes a repository')"
+
+# --- UC-103..UC-114: workspaces (issue #74, rust only) ----------------------
+if [ "$LABEL" != "python" ]; then
+  # The sidebar alone: the first 34 columns, so a toast or the detail pane
+  # can never satisfy a check meant for a row.
+  sidebar_has() {
+    tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+import json,re,sys
+lines=json.load(sys.stdin)['content'].splitlines()
+print('yes' if any(re.search(sys.argv[1], l[:34]) for l in lines) else 'no')" "$1"
+  }
+  # Click the workspace row by its mark, whatever row it sits on.
+  click_workspace() {
+    local row
+    row="$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+import json,sys
+for i,l in enumerate(json.load(sys.stdin)['content'].splitlines()):
+    if '📁' in l[:34]:
+        print(i); break")"
+    [ -n "$row" ] && tu mouse click --name "$SESS" 4 "$row" >/dev/null 2>&1
+  }
+  # The footer row (second-to-last line) as text.
+  footer() { tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+import json,sys
+print(json.load(sys.stdin)['content'].splitlines()[-2])"; }
+  # Poll for a sidebar state for up to $2 ms: yes if it arrived in time.
+  sidebar_within() {
+    local want="$1" ms="$2" waited=0
+    while [ "$waited" -le "$ms" ]; do
+      [ "$(sidebar_has "$want")" = yes ] && { echo yes; return; }
+      sleep 0.25; waited=$((waited + 250))
+    done
+    echo no
+  }
+  sidebar_gone_within() {
+    local want="$1" ms="$2" waited=0
+    while [ "$waited" -le "$ms" ]; do
+      [ "$(sidebar_has "$want")" = no ] && { echo yes; return; }
+      sleep 0.25; waited=$((waited + 250))
+    done
+    echo no
+  }
+  win() { tmux_q list-windows -a -F '#{window_name}	#{@forestui_kind}	#{@forestui_tag}	#{@forestui_path}	#{pane_current_path}'; }
+  win_field() { win | awk -F '\t' -v n="$1" -v f="$2" '$1 == n {print $f; exit}'; }
+  WS_REAL="$(cd "$WS" && pwd -P)"
+
+  # UC-103: the add modal decides the kind from the path.
+  focus_app
+  press a; await "becomes a repository"; sleep 0.5
+  type_ "$ROOT/src/delta"; await "Adds a Repository: delta"; sleep 0.5
+  capture UC-103 add-detects-repository
+  assert UC-103 repository-has-no-name-field "no" "$(screen_has 'Workspace Name')"
+  press Ctrl+U; type_ "$WS"; await "Adds a Workspace"; sleep 0.5
+  capture UC-103 add-detects-workspace
+  assert UC-103 workspace-name-field-shown "yes" "$(screen_has 'Workspace Name')"
+  assert UC-103 name-prefilled "yes" "$(screen_has '│acme +│')"
+  press Enter; await "Workspace: acme"; sleep 1.0
+  capture UC-103 workspace-added
+  assert UC-103 workspace-in-config "acme" "$(cfg "d['workspaces'][0]['name']")"
+  assert UC-103 workspace-selected "yes" "$(screen_has 'START IN')"
+
+  # UC-104: duplicates are refused, however the path is spelled.
+  press a; await "becomes a repository"; sleep 0.5
+  type_ "$WS"; await "Already tracked as workspace 'acme'"; sleep 0.3
+  capture UC-104 refuses-tracked-path
+  assert UC-104 refuses-tracked-path "yes" "$(screen_has "Already tracked as workspace 'acme'")"
+  press Ctrl+U; type_ "$WS/"; sleep 0.6
+  assert UC-104 refuses-trailing-slash "yes" "$(screen_has "Already tracked as workspace 'acme'")"
+  press Ctrl+U; type_ "$ROOT/work/second"; await "Adds a Workspace"; sleep 0.3
+  press Tab; press Ctrl+U; type_ "beta"; await "Name already in use"; sleep 0.3
+  capture UC-104 refuses-used-name
+  assert UC-104 refuses-used-name "yes" "$(screen_has "Name already in use by repository 'beta'")"
+  press Escape; sleep 0.8
+
+  # UC-105: the workspace row and its pane.
+  tu resize --name "$SESS" 140x80 >/dev/null 2>&1; sleep 1.5
+  capture UC-105 workspace-pane
+  assert UC-105 row-after-repositories "yes" "$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+import json,sys
+lines=[l[:34] for l in json.load(sys.stdin)['content'].splitlines()]
+ws=[i for i,l in enumerate(lines) if '📁' in l]
+repos=[i for i,l in enumerate(lines) if any(n in l for n in ('alpha','beta','gamma'))]
+print('yes' if ws and repos and ws[0] > max(repos) else 'no')")"
+  assert UC-105 sections-in-order "yes" "$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+import json,sys
+t=json.load(sys.stdin)['content']
+want=['WORKSPACE','LOCATION','START IN','OPEN IN','CLAUDE: NEW SESSION','CLAUDE: RECENT SESSIONS','MANAGE']
+at=[t.find(w) for w in want]
+print('yes' if all(a >= 0 for a in at) and at == sorted(at) else 'no')")"
+  assert UC-105 no-git-sections "no" "$(screen_has 'Git Pull|GITHUB ISSUES|Branch:')"
+  assert UC-105 remove-control "yes" "$(screen_has 'Remove Workspace')"
+
+  # UC-106: the footer shows the keys that apply to what is selected.
+  ws_footer="$(footer)"
+  click_text "beta"; sleep 1.2; repo_footer="$(footer)"
+  click_text "wt-a"; sleep 1.2; wt_footer="$(footer)"
+  capture UC-106 footer-worktree
+  click_workspace; sleep 1.2
+  capture UC-106 footer-workspace
+  has() { case "$1" in *"$2"*) echo yes ;; *) echo no ;; esac; }
+  assert UC-106 workspace-no-add-worktree "no" "$(has "$ws_footer" 'Add Worktree')"
+  assert UC-106 workspace-no-archive "no" "$(has "$ws_footer" 'Archive ')"
+  assert UC-106 workspace-has-claude "yes" "$(has "$ws_footer" 'n Claude')"
+  assert UC-106 repository-add-worktree "yes" "$(has "$repo_footer" 'Add Worktree')"
+  assert UC-106 repository-no-archive "no" "$(has "$repo_footer" 'Archive ')"
+  assert UC-106 worktree-every-key "yes" "$(has "$wt_footer" 'h Archive')"
+  assert UC-106 add-label "yes" "$(has "$ws_footer" 'a Add ')"
+
+  # UC-107: the repository count and START IN.
+  assert UC-107 count "yes" "$(screen_has '2 repositories inside')"
+  click_text "acme/ ▸"; await "api/ ▸"; sleep 0.3
+  assert UC-107 start-in-api "yes" "$(screen_has 'api/ ▸')"
+  click_text "api/ ▸"; await "web/ ▸"; sleep 0.3
+  assert UC-107 start-in-web "yes" "$(screen_has 'web/ ▸')"
+  click_text "web/ ▸"; await "acme/ ▸"; sleep 0.3
+  capture UC-107 start-in-cycled
+  assert UC-107 start-in-root "yes" "$(screen_has 'acme/ ▸')"
+
+  # UC-108: launches start where START IN points, named after it.
+  press n; await "claude[|]acme" 8000; sleep 1.0
+  assert UC-108 root-name-kind "claude" "$(win_field acme 2)"
+  assert UC-108 root-tag "claude" "$(win_field acme 3)"
+  assert UC-108 root-path "$WS_REAL" "$(win_field acme 4)"
+  assert UC-108 root-cwd "$WS_REAL" "$(win_field acme 5)"
+  focus_app
+  click_text "acme/ ▸"; await "api/ ▸"; sleep 0.3
+  press n; await "claude[|]acme:api" 8000; sleep 1.0
+  assert UC-108 child-path "$WS_REAL/api" "$(win_field acme:api 4)"
+  assert UC-108 child-cwd "$WS_REAL/api" "$(win_field acme:api 5)"
+  focus_app
+  press t; await "term[|]acme:api" 8000; sleep 1.0
+  capture UC-108 launches
+  assert UC-108 terminal-kind "term" "$(win | awk -F '\t' '$1 == "acme:api" && $2 == "term" {print $2; exit}')"
+  assert UC-108 terminal-cwd "$WS_REAL/api" "$(win | awk -F '\t' '$1 == "acme:api" && $2 == "term" {print $5; exit}')"
+  focus_app
+  click_text "api/ ▸"; sleep 0.3; click_text "web/ ▸"; await "acme/ ▸"; sleep 0.3
+
+  # UC-109: sessions from every folder inside, and resume where they began.
+  assert UC-109 root-session-listed "yes" "$(screen_has 'plan the domains migration')"
+  assert UC-109 child-session-listed "yes" "$(screen_has 'fix the dns check in the api +in api/')"
+  assert UC-109 sibling-not-listed "no" "$(screen_has 'sibling session must not show')"
+  capture UC-109 sessions-under
+  pos="$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+import json,sys
+lines=json.load(sys.stdin)['content'].splitlines()
+for i,l in enumerate(lines):
+    if 'fix the dns check in the api' in l:
+        for j in (i, i+1, i+2):
+            c=lines[j].rfind('Claude')
+            if c > 40:
+                print(c+2, j); sys.exit()")"
+  if [ -n "$pos" ]; then tu mouse click --name "$SESS" $pos >/dev/null 2>&1; fi
+  await "claude[|]acme:api:2" 8000; sleep 1.0
+  assert UC-109 resume-cwd "$WS_REAL/api" "$(win_field acme:api:2 5)"
+  focus_app
+
+  # UC-110: a workspace folder that vanishes hides its row with no keypress,
+  # and comes back with its name when the folder does.
+  mv "$WS" "$WS.bak"
+  assert UC-110 hidden-without-keypress "yes" "$(sidebar_gone_within '📁' 3000)"
+  capture UC-110 folder-vanished
+  mv "$WS.bak" "$WS"
+  assert UC-110 back-without-keypress "yes" "$(sidebar_within '📁 *acme' 3000)"
+  assert UC-110 entry-kept "acme" "$(cfg "d['workspaces'][0]['name']")"
+  click_workspace; await "Workspace: acme"; sleep 0.5
+
+  # UC-111: child repositories change live.
+  git -c init.defaultBranch=main init -q "$WS/infra"
+  await "3 repositories inside" 3000
+  assert UC-111 child-added "yes" "$(screen_has '3 repositories inside')"
+  capture UC-111 child-added
+  rm -rf "$WS/infra"
+  await "2 repositories inside" 3000
+  assert UC-111 child-removed "yes" "$(screen_has '2 repositories inside')"
+
+  # UC-112: a worktree made or removed outside forestui shows within 3s —
+  # the 30s sweep is gone; git's admin folder is watched instead.
+  git -C "$ROOT/src/beta" worktree add -q "$ROOT/forest/beta/ext" -b feat/ext 2>/dev/null
+  assert UC-112 external-add-within-3s "yes" "$(sidebar_within '─ ext' 3000)"
+  capture UC-112 external-worktree
+  git -C "$ROOT/src/beta" worktree remove "$ROOT/forest/beta/ext" 2>/dev/null
+  assert UC-112 external-remove-within-3s "yes" "$(sidebar_gone_within '─ ext' 3000)"
+
+  # UC-113 / UC-114: heartbeats still drive agent status with the per-tick
+  # stat gone, and a session in a repository inside the workspace shows on
+  # both rows. A process whose name starts with "claude" stands in for one.
+  focus_app
+  press a; await "becomes a repository"; sleep 0.5
+  type_ "$WS/api"; await "Adds a Repository: api"; press Enter; sleep 1.5
+  mkdir -p "$ROOT/bin-hb"; ln -sf "$(command -v sleep)" "$ROOT/bin-hb/claude-hb"
+  "$ROOT/bin-hb/claude-hb" 600 & HB_PID=$!
+  live="$ROOT/home/.config/forestui/live"; mkdir -p "$live"
+  beat() {
+    printf '{"session_id":"hb-1","pid":%s,"tmux_pane":"","cwd":"%s","status":"%s","seq":%s}' \
+      "$HB_PID" "$WS_REAL/api" "$1" "$2" > "$live/hb-1.json.tmp"
+    mv "$live/hb-1.json.tmp" "$live/hb-1.json"
+  }
+  beat working 1
+  assert UC-113 working-icon-on-workspace "yes" "$(sidebar_within '📁 [^ ] acme' 3000)"
+  assert UC-114 working-icon-on-repository "yes" "$(sidebar_within '^ +[^ ] api' 3000)"
+  capture UC-114 status-on-both-rows
+  beat idle 2
+  assert UC-113 icon-follows-the-report "yes" "$(sidebar_within '📁 *acme' 3000)"
+  kill "$HB_PID" 2>/dev/null; HB_PID=""
+  tu resize --name "$SESS" 140x44 >/dev/null 2>&1; sleep 1.5
+
+  # Leave the fixture as UC-101/102 have always found it: the workspace and
+  # the `api` repository untracked again (through the UI — `d` on a
+  # workspace asks to remove it, never to delete files), their windows
+  # closed, and the beta terminal the last window used.
+  focus_app
+  click_text "api"; await "Repository: api"; sleep 0.5
+  press d; await "Remove Repository"; sleep 0.6; press y; sleep 1.0
+  click_workspace; await "Workspace: acme"; sleep 0.5
+  press d; await "Remove Workspace"; sleep 0.3
+  capture UC-105 remove-workspace-confirm
+  assert UC-105 remove-says-folder-kept "yes" "$(screen_has 'The folder is not touched')"
+  press y; sleep 1.0
+  assert UC-105 removed-from-config "0" "$(cfg "len(d.get('workspaces', []))")"
+  assert UC-105 folder-kept "yes" "$([ -d "$WS/api" ] && echo yes || echo no)"
+  for id in $(tmux_q list-windows -a -F '#{window_id}	#{window_name}' | awk -F '\t' '$2 ~ /^acme/ {print $1}'); do
+    tmux_q kill-window -t "$id" >/dev/null
+  done
+  beta_term="$(tmux_q list-windows -a -F '#{window_id}	#{window_name}	#{@forestui_kind}' \
+    | awk -F '\t' '$2 == "beta" && $3 == "term" {print $1; exit}')"
+  [ -n "$beta_term" ] && tmux_q select-window -t "$beta_term" >/dev/null
+  focus_app
+  click_text "beta"; await "Repository: beta"; sleep 1.0
+fi
 
 # --- UC-101 / UC-102: the tab look, applied and kept (rust only) -----------
 if [ "$LABEL" != "python" ]; then
