@@ -218,20 +218,22 @@ done
 git -c init.defaultBranch=main init -q "$ROOT/src/delta"
 # One session at the workspace root, one inside `api`, one in the sibling.
 # Each records its own cwd, the way Claude does.
-seed_cwd_session() { # dir id text
+# Each at its own hour: equal timestamps would leave the card order to
+# whichever transcript the directory listing returns first.
+seed_cwd_session() { # dir id text hour
   local resolved folder dir
   resolved="$(cd "$1" && pwd -P)"
   folder="$(printf '%s' "$resolved" | LC_ALL=C sed 's/[^a-zA-Z0-9]/-/g')"
   dir="$ROOT/home/.claude/projects/$folder"
   mkdir -p "$dir"
   cat > "$dir/$2.jsonl" <<SESSION
-{"type":"user","cwd":"$resolved","sessionId":"$2","timestamp":"2026-08-05T10:00:00Z","message":{"content":"$3"}}
-{"type":"assistant","cwd":"$resolved","timestamp":"2026-08-05T10:00:05Z","message":{"content":[{"type":"text","text":"on it"}]}}
+{"type":"user","cwd":"$resolved","sessionId":"$2","timestamp":"2026-08-05T$4:00:00Z","message":{"content":"$3"}}
+{"type":"assistant","cwd":"$resolved","timestamp":"2026-08-05T$4:00:05Z","message":{"content":[{"type":"text","text":"on it"}]}}
 SESSION
 }
-seed_cwd_session "$WS" ws-root "plan the domains migration across repos"
-seed_cwd_session "$WS/api" ws-api "fix the dns check in the api"
-seed_cwd_session "$ROOT/work/acme-other" ws-sibling "sibling session must not show"
+seed_cwd_session "$WS" ws-root "plan the domains migration across repos" 09
+seed_cwd_session "$WS/api" ws-api "fix the dns check in the api" 10
+seed_cwd_session "$ROOT/work/acme-other" ws-sibling "sibling session must not show" 11
 
 # Written the way an older build left it, retired `default_terminal` and
 # `theme` keys included: they must not stop the file loading — the custom
