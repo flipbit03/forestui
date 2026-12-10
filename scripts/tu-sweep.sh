@@ -310,6 +310,8 @@ text = re.sub(r"dev-\d{4}", "dev-<hhmm>", text)
 # The Settings dialog animates the chosen agent spinner in place, so which
 # frame a capture lands on is chance. Pin it to the first one.
 text = re.sub(r"[◐◓◑◒] Half circle", "◐ Half circle", text)
+# The same for a working agent's spinner in the sidebar (UC-113/114).
+text = re.sub(r"[◐◓◑◒]", "◐", text)
 # Grouped sessions are named "forestui-<forest>-<pid>". Before the sha rule:
 # a 7-digit pid is also seven hex characters, and whichever rule ran first
 # used to decide whether the frame said <pid> or <sha> — a coin flip per run
@@ -836,6 +838,10 @@ print(json.load(sys.stdin)['content'].splitlines()[-2])"; }
   win() { tmux_q list-windows -a -F '#{window_name}	#{@forestui_kind}	#{@forestui_tag}	#{@forestui_path}	#{pane_current_path}'; }
   win_field() { win | awk -F '\t' -v n="$1" -v f="$2" '$1 == n {print $f; exit}'; }
   WS_REAL="$(cd "$WS" && pwd -P)"
+  # Paths in ASSERTIONS.txt are written relative to the fixture root, which
+  # is a fresh mktemp name every run — the committed file must not churn.
+  ROOT_REAL="$(cd "$ROOT" && pwd -P)"
+  rel() { local p; p="$(cat)"; printf '%s' "${p/#$ROOT_REAL/<ROOT>}"; }
 
   # UC-103: the add modal decides the kind from the path.
   focus_app
@@ -913,18 +919,18 @@ print('yes' if all(a >= 0 for a in at) and at == sorted(at) else 'no')")"
   press n; await "claude[|]acme" 8000; sleep 1.0
   assert UC-108 root-name-kind "claude" "$(win_field acme 2)"
   assert UC-108 root-tag "claude" "$(win_field acme 3)"
-  assert UC-108 root-path "$WS_REAL" "$(win_field acme 4)"
-  assert UC-108 root-cwd "$WS_REAL" "$(win_field acme 5)"
+  assert UC-108 root-path "$(printf %s "$WS_REAL" | rel)" "$(win_field acme 4 | rel)"
+  assert UC-108 root-cwd "$(printf %s "$WS_REAL" | rel)" "$(win_field acme 5 | rel)"
   focus_app
   click_text "acme/ ▸"; await "api/ ▸"; sleep 0.3
   press n; await "claude[|]acme:api" 8000; sleep 1.0
-  assert UC-108 child-path "$WS_REAL/api" "$(win_field acme:api 4)"
-  assert UC-108 child-cwd "$WS_REAL/api" "$(win_field acme:api 5)"
+  assert UC-108 child-path "$(printf %s "$WS_REAL/api" | rel)" "$(win_field acme:api 4 | rel)"
+  assert UC-108 child-cwd "$(printf %s "$WS_REAL/api" | rel)" "$(win_field acme:api 5 | rel)"
   focus_app
   press t; await "term[|]acme:api" 8000; sleep 1.0
   capture UC-108 launches
   assert UC-108 terminal-kind "term" "$(win | awk -F '\t' '$1 == "acme:api" && $2 == "term" {print $2; exit}')"
-  assert UC-108 terminal-cwd "$WS_REAL/api" "$(win | awk -F '\t' '$1 == "acme:api" && $2 == "term" {print $5; exit}')"
+  assert UC-108 terminal-cwd "<ROOT>/work/acme/api" "$(win | awk -F '\t' '$1 == "acme:api" && $2 == "term" {print $5; exit}' | rel)"
   focus_app
   click_text "api/ ▸"; sleep 0.3; click_text "web/ ▸"; await "acme/ ▸"; sleep 0.3
 
@@ -944,7 +950,7 @@ for i,l in enumerate(lines):
                 print(c+2, j); sys.exit()")"
   if [ -n "$pos" ]; then tu mouse click --name "$SESS" $pos >/dev/null 2>&1; fi
   await "claude[|]acme:api:2" 8000; sleep 1.0
-  assert UC-109 resume-cwd "$WS_REAL/api" "$(win_field acme:api:2 5)"
+  assert UC-109 resume-cwd "<ROOT>/work/acme/api" "$(win_field acme:api:2 5 | rel)"
   focus_app
 
   # UC-110: a workspace folder that vanishes hides its row with no keypress,
