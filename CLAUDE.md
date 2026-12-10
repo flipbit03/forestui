@@ -75,7 +75,9 @@ forestui/
 │   │   ├── detail.rs         # Detail-pane content walk (single source of truth)
 │   │   ├── keys.rs           # Keyboard input and the rename fields
 │   │   ├── mouse.rs          # Hit testing, hover, wheel routing, scrollbar
-│   │   └── actions.rs        # What activating a control does; spawned flows
+│   │   ├── actions.rs        # What activating a control does; spawned flows
+│   │   ├── workspaces.rs     # Workspaces: add/remove, scans, START IN
+│   │   └── watch.rs          # Filesystem events for every folder check
 │   ├── event.rs              # AppEvent + the single event channel
 │   ├── modal.rs              # Modal stack: state, focus model, key handling
 │   ├── models.rs             # Serde models (config file schemas)
@@ -211,7 +213,9 @@ the fold, not the task: a result the fold drops must not be announced.
 
 **The worktree list is reconciled against git, not owned by the config.**
 `git worktree list` is scanned in the background (startup, repo add, selection
-change, focus return, a 30s sweep) and the fold adopts, prunes and
+change, focus return, `r`, and whenever the watcher sees the repository's git
+admin folder change — see "Folder changes are events, not timers") and the
+fold adopts, prunes and
 branch-corrects via `AppState::reconcile_worktrees` — the config only
 annotates worktrees (name, archived flag, sort order). A scan result is a
 *snapshot*, so it must never outrank a fresher mutation: results carry the
@@ -220,6 +224,29 @@ folded in between, and entries in `removals_in_flight` / `renames_in_flight`
 are excluded from reconciliation entirely. Any new worktree-mutating flow must
 bump the epoch in its fold and, if it has a mid-flight window a listing could
 misread, register itself in an in-flight set.
+
+**Folder changes are events, not timers.** Nothing re-checks a folder on a
+clock (issue #74). `app/watch.rs` runs one debounced `notify` watcher
+(inotify on Linux, FSEvents on macOS) whose thread only forwards changed paths
+as `AppEvent::Fs`; the fold maps each path to a refresh with the pure
+`watch::classify`, which works from paths alone — FSEvents coalesces kinds
+into flags. Every watch is non-recursive: the heartbeat directory (live
+scan), Claude's projects directory and the selected pane's session folders
+(session scan), each repository's git common dir, its `worktrees/` and every
+`worktrees/<name>/` (worktree scan — only `HEAD` and folders coming and going
+count; `index`, `logs/` and `*.lock` are noise), and each workspace's folder,
+its parent (the folder vanishing or returning) and its direct subfolders (a
+child becoming a repository). The watch set is rebuilt whenever what is
+tracked or selected changes (`watch_sync`). What a watch can miss — a folder
+deleted and recreated keeps a dead inotify watch, a parent deleted under a
+workspace, a mount that changed — `App::reconcile_all` catches: at startup,
+on terminal focus return, when tmux reports forestui's own window becoming the
+viewed one (the only signal under `--no-focus-events`), and on `r`; it also
+drops and re-adds every watch. A watcher that cannot start or a watch that
+cannot be added says so **once** per run and leaves that folder to the
+reconcile — never a timer. The cost of no timer: a Claude killed with `-9`
+outside forestui's tmux keeps its heartbeat file until the next heartbeat
+event or reconcile, rather than ageing out within 10s.
 
 **The tick must earn its repaints.** Ticks arrive ten times a second; an idle
 frame repaints once a second (matching the second granularity of the relative
@@ -409,8 +436,9 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   `tool_name == AskUserQuestion`. A `SessionStart` with `source: compact` is
   a compaction mid-turn and keeps the current status. The JSON is built by
   `jq -n`, never by `printf`.
-- **Noticing.** One `stat` of the heartbeat directory per tick triggers a live
-  scan; tmux pushes window switches, closes and client changes.
+- **Noticing.** The heartbeat directory is watched (`app/watch.rs`): any
+  change there triggers a live scan, re-run right after if one was already
+  in flight. tmux pushes window switches, closes and client changes.
 - **What hooks cannot see.** No hook fires on Esc, on an approval or answer
   (until the tool finishes), or on some denials. While a session is taken to be
   working or waiting, its pane is read once a second (`agent_status::classify`):
@@ -708,6 +736,50 @@ offline is silence rather than a doomed download or a nag.
 `install.sh` and the release workflow. Drift there is a silent 404 on every
 update, which is why a test asserts the shape.
 
+### Workspaces
+
+A **workspace** (issue #74) is a plain folder — usually holding several
+repositories — tracked for running agents in. It is a separate type,
+`models::Workspace { id, name, path }`, in its own `workspaces` list of
+`.forestui-config.json`, and deliberately **not** a flag on `Repository`:
+every function that takes a `Repository` assumes git (worktree scans, the
+reconcile, Git Pull, issues), and none of them can be handed a workspace.
+`Selection` is an enum (`None`, `Repository`, `Worktree`, `Workspace`); it is
+not persisted, so its shape is free.
+
+- **Adding.** One modal under `a`, and the path decides the kind: a folder
+  with `.git` can only be a repository, any other directory only a workspace
+  (so a toggle would only ever offer one choice). A workspace gets a Name
+  field that follows the folder name until edited; names may not repeat a
+  tracked repository's or workspace's, and no path — compared resolved — may
+  be tracked twice. Nesting is allowed both ways.
+- **The pane** is the Claude half of a repository's, built by `workspace()` in
+  the content walk: header with "N repositories inside" (direct children
+  holding `.git`, scanned off the loop), LOCATION, START IN, OPEN IN, CLAUDE,
+  RECENT SESSIONS, MANAGE.
+- **START IN** picks the launch folder — root or a child repository — for
+  every new window (`App::launch_dir`, the one place every launch resolves
+  through, so none can forget it); remembered per workspace for the run. A
+  launch is named `<workspace>` or `<workspace>:<child>`; `tmux_window_name`
+  resolves paths inside a workspace and never falls back to `session` there.
+- **Sessions** include every transcript recorded at or below the workspace
+  (`claude_session::get_sessions_under`: folders whose name extends the
+  workspace's slug, kept only when the recorded `cwd` is inside, with a `/`
+  boundary). Anything done to one session — resume, refresh, rename, delete —
+  runs against the folder it was started in (`App::session_home`), which is
+  where Claude looks it up.
+- **Live status is multi-owner.** A session counts for the deepest tracked
+  repository or worktree holding it (as before) *and* every workspace that
+  contains it, so a session in a repository inside a workspace lights both
+  rows. The outer summary stays per session.
+- **A missing folder hides the row** (`AppState::hidden_workspaces`, runtime
+  only) and keeps the entry; the row returns when the folder does. Sessions
+  follow the path, by Claude's own rule, so a different folder appearing at
+  the same path shows that path's sessions — as for repositories.
+- **The footer** hides keys that do not apply to the selected kind
+  (`keys::binding_applies`), and a hidden key typed does nothing. On a
+  workspace `d` asks to remove it from forestui — the folder is never touched.
+
 ### Multi-Forest Support
 The forest directory is a CLI argument, not a setting:
 
@@ -770,10 +842,12 @@ able to produce a torn file.
 ### Adding a Key Binding
 1. Add it to `BINDINGS` in `src/app/keys.rs` — the footer renders this table
    and is the app's *only* key-discovery surface (there is no help screen; the
-   `?` toast was removed with issue #30). A test asserts the whole footer fits
-   140 columns, so a new entry means shortening a label somewhere; entries
-   that do not fit a narrower terminal clip from the right and lose their
-   click target
+   `?` toast was removed with issue #30). Say in `binding_applies` which kinds
+   of selection it applies to: the footer shows, and `run_binding` honours,
+   only those. A test asserts the footer fits 140 columns for the widest kind
+   (a worktree, which shows every key), so a new entry means shortening a
+   label somewhere; entries that do not fit a narrower terminal clip from the
+   right and lose their click target
 2. Handle the key in the `handle_key` match in the same file
 
 ### Adding a Modal
@@ -823,7 +897,9 @@ look — while their real forestui keeps running. Run from a terminal tab
 server (`TMUX_TMPDIR`), a private `HOME` and a private Claude config holding
 only copies of the login and global Claude state, with a throwaway forest
 (a demo repository with two worktrees, or clones of real ones via
-`--repo <path>`, repeatable). Every repository and worktree it starts with is pre-trusted in Claude (a
+`--repo <path>`, repeatable; plus a demo workspace `acme` holding two
+repositories and a plain folder, or a real one staged via `--workspace <path>`,
+repeatable, its repositories cloned). Every repository and worktree it starts with is pre-trusted in Claude (a
 worktree created during testing asks once, as it would anywhere), the
 user's `~/.tmux.conf` and git identity are copied in, their shell dotfiles are
 kept out, and Remote Control is off. Detaching or closing the tab deletes
@@ -866,12 +942,13 @@ interactions, or UI regressions. Use the `test-forestui` skill to drive forestui
 in a headless terminal with `tu` and verify the change works. Do this
 proactively, not only when asked.
 
-`doc/rust-rewrite/TU_USECASES.md` is the acceptance playbook: 96 numbered
+`doc/rust-rewrite/TU_USECASES.md` is the acceptance playbook: 114 numbered
 scenarios with exact keystrokes and expected output. The P0 cases are the
 regression suite — run the relevant ones after any behavioural change.
 
 UC-53–70 (except the retired UC-59), the flow cases UC-78–84/86, the
-guards UC-90/96 and the tab-tag cases UC-99–102 are automated —
+guards UC-90/96, the tab-tag cases UC-99–102 and the workspace cases
+UC-103–114 are automated —
 frames plus on-disk assertions (`ASSERTIONS.txt`). Capture a build and compare
 two builds with:
 

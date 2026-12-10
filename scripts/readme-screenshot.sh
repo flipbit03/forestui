@@ -4,7 +4,7 @@
 #   usage: scripts/readme-screenshot.sh [output.png]
 #
 # Builds this checkout, then stages a fixed scene and photographs it with tu:
-# a few repositories and worktrees, earlier sessions on the cards, and Claude
+# a few repositories and worktrees, a workspace, earlier sessions on the cards, and Claude
 # windows in every agent state — working, waiting on a permission, asking a
 # question, finished while you were elsewhere, failed while you were
 # elsewhere — so the tabs, the sidebar and the session cards all show their
@@ -94,10 +94,20 @@ mkdir -p "$SRC"
 repo api; worktree api auth; worktree api limits
 repo web; worktree web darkmode; worktree web i18n
 repo infra
-jq -n --arg src "$SRC" '{repositories: [
+# A workspace (issue #74): a plain folder of repositories, run in as a whole.
+WORK="$ROOT/work/platform"
+mkdir -p "$WORK"
+for child in billing search; do
+  git -C "$WORK" init -q -b main "$child"
+  printf '# %s\n' "$child" > "$WORK/$child/README.md"
+  git -C "$WORK/$child" add -A
+  gc -C "$WORK/$child" commit -q -m "initial"
+done
+jq -n --arg src "$SRC" --arg work "$WORK" '{repositories: [
   {name: "api", source_path: ($src + "/api"), worktrees: []},
   {name: "web", source_path: ($src + "/web"), worktrees: []},
-  {name: "infra", source_path: ($src + "/infra"), worktrees: []}]}' \
+  {name: "infra", source_path: ($src + "/infra"), worktrees: []}],
+  workspaces: [{name: "platform", path: $work}]}' \
   > "$FOREST/.forestui-config.json"
 
 # --- earlier sessions, so the cards have history ---------------------------
@@ -127,6 +137,7 @@ api:limits|permission|Add per-client rate limits with a sliding window|I need to
 web:darkmode|done|Make dark mode follow the system setting|Done: the theme now follows prefers-color-scheme.
 web:i18n|question|Extract the remaining strings for translation|Which locale should be the fallback?
 infra|error|Bump the Terraform providers|
+platform|working|Roll the new billing events out to search|Reading both services' event schemas first.
 SCENE
 
 # The claude stub: writes the transcript and heartbeat a real session would
@@ -250,6 +261,7 @@ open_claude 'Worktree: +limits'     # needs permission
 open_claude 'Worktree: +darkmode'   # finishes out of sight
 open_claude 'Worktree: +i18n'       # asks a question
 open_claude 'Repository: +infra( |$)' # fails out of sight
+open_claude 'Workspace: +platform'  # a workspace, working at its root
 select_pane 'Worktree: +auth'       # its live card is spinning
 # Let the staged turns finish and the startup toasts expire.
 sleep 9
