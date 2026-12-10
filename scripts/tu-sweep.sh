@@ -310,7 +310,7 @@ text = re.sub(r"dev-\d{4}", "dev-<hhmm>", text)
 # The Settings dialog animates the chosen agent spinner in place, so which
 # frame a capture lands on is chance. Pin it to the first one.
 text = re.sub(r"[◐◓◑◒] Half circle", "◐ Half circle", text)
-# The same for a working agent's spinner in the sidebar (UC-113/114).
+# The same for the spinner of a working agent in the sidebar (UC-113/114).
 text = re.sub(r"[◐◓◑◒]", "◐", text)
 # Grouped sessions are named "forestui-<forest>-<pid>". Before the sha rule:
 # a 7-digit pid is also seven hex characters, and whichever rule ran first
