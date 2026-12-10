@@ -94,10 +94,10 @@ pub enum ConfirmAction {
     /// Second-step confirm: the worktree was seen to hold uncommitted work.
     ForceDeleteWorktree(Uuid),
     RemoveRepository(Uuid),
-    /// Permanently delete a Claude session's transcript. No undo — the dialog
-    /// says so, and that is the design: a trash can nobody empties is clutter.
     /// Stop tracking a workspace; its folder is never touched.
     RemoveWorkspace(Uuid),
+    /// Permanently delete a Claude session's transcript. No undo — the dialog
+    /// says so, and that is the design: a trash can nobody empties is clutter.
     DeleteClaudeSession {
         path: String,
         session_id: String,
@@ -497,11 +497,14 @@ impl AddRepositoryModal {
     /// The workspace name that would be added: the user's, once they edited
     /// it, else the folder name.
     pub fn effective_name(&self) -> String {
-        if self.name_edited {
-            self.name.value().trim().to_string()
+        let name = if self.name_edited {
+            self.name.value().to_string()
         } else {
             self.folder_name()
-        }
+        };
+        // Trimmed here, so the uniqueness check compares exactly what
+        // `add_workspace` will store.
+        name.trim().to_string()
     }
 
     /// Whether the Name field is on screen and in the focus ring.

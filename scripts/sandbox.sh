@@ -279,7 +279,9 @@ trusted="$(
   for ws in "$WORK"/*/; do
     [ -d "$ws" ] || continue
     (cd "$ws" && pwd -P)
-    for child in "$ws"*/; do [ -d "$child" ] && (cd "$child" && pwd -P); done
+    # `|| continue`, not `&&`: with no subfolder the glob stays literal, and
+    # a failing last test would fail this whole substitution under `set -e`.
+    for child in "$ws"*/; do [ -d "$child" ] || continue; (cd "$child" && pwd -P); done
   done
 )"
 trusted="$(printf '%s\n' "$trusted" | sed '/^$/d' | jq -R . | jq -s .)"
