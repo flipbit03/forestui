@@ -242,7 +242,11 @@ if [ "$NWORKSPACES" -eq 0 ]; then
 else
   for ws in ${WORKSPACES[@]+"${WORKSPACES[@]}"}; do
     name="$(basename "$(cd "$ws" && pwd)")"
+    # Two folders of the same name stage side by side, not into each other.
     target="$WORK/$name"
+    n=2
+    while [ -e "$target" ]; do target="$WORK/$name-$n"; n=$((n + 1)); done
+    name="$(basename "$target")"
     echo "Staging workspace $ws into the sandbox ..."
     mkdir -p "$target"
     for child in "$ws"/*/; do

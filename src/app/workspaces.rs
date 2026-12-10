@@ -532,10 +532,45 @@ mod tests {
     async fn a_watch_failure_is_reported_once() {
         let (_dir, mut app, _, _) = with_workspace();
         let before = app.notifications.len();
-        app.handle_event(crate::event::AppEvent::WatchFailed("ENOSPC".into()));
-        app.handle_event(crate::event::AppEvent::WatchFailed("ENOSPC".into()));
+        app.handle_event(crate::event::AppEvent::FsLost(Some("ENOSPC".into())));
+        app.handle_event(crate::event::AppEvent::FsLost(Some("ENOSPC".into())));
         assert_eq!(app.notifications.len(), before + 1);
         assert!(app.notifications[before].text.contains("ENOSPC"));
+    }
+
+    /// Lost events (an overflowed queue) leave nothing to say what changed,
+    /// so everything is reconciled — workspaces included.
+    #[tokio::test]
+    async fn lost_events_reconcile_everything() {
+        let (_dir, mut app, id, _) = with_workspace();
+        app.workspace_scans_in_flight.clear();
+        app.worktree_scans_in_flight.clear();
+        app.handle_event(crate::event::AppEvent::FsLost(None));
+        assert!(app.workspace_scans_in_flight.contains(&id));
+        assert!(!app.worktree_scans_in_flight.is_empty());
+    }
+
+    /// A file written in a workspace's root costs nothing; a folder coming or
+    /// going rescans the workspace.
+    #[tokio::test]
+    async fn only_folders_in_a_workspace_root_rescan_it() {
+        let (_dir, mut app, id, root) = with_workspace();
+        std::fs::write(root.join("build.log"), "x").unwrap();
+        app.workspace_scans_in_flight.clear();
+        app.fold_fs(vec![root.join("build.log")]);
+        assert!(
+            !app.workspace_scans_in_flight.contains(&id),
+            "a file rescanned"
+        );
+        std::fs::create_dir(root.join("infra")).unwrap();
+        app.fold_fs(vec![root.join("infra")]);
+        assert!(app.workspace_scans_in_flight.contains(&id));
+        app.workspace_scans_in_flight.clear();
+        app.fold_fs(vec![root.join("gone")]);
+        assert!(
+            app.workspace_scans_in_flight.contains(&id),
+            "a removal rescans"
+        );
     }
 
     #[test]

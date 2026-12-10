@@ -172,6 +172,9 @@ pub struct Agents {
     terminal_out: String,
     /// A report landed while a scan was already running; scan again after.
     pub(super) rescan: bool,
+    /// The heartbeat directory's mtime, for the fallback that only runs while
+    /// the folder watch is unavailable.
+    live_dir_mtime: Option<std::time::SystemTime>,
     /// Whether forestui's own window was being looked at in the last view,
     /// so a switch back to it can be told from staying on it.
     own_viewed: bool,
@@ -682,8 +685,18 @@ impl App {
             self.agents_connect();
         }
 
-        // Heartbeats are noticed by the folder watch (`app/watch.rs`), not by
-        // re-reading the directory here.
+        // Heartbeats are noticed by the folder watch (`app/watch.rs`). Only
+        // when that watch is unavailable does the engine fall back to one
+        // `stat` a tick: the directory's mtime moves on every rename into it.
+        if !self.live_dir_watched() {
+            let mtime = std::fs::metadata(crate::services::live::live_dir())
+                .and_then(|m| m.modified())
+                .ok();
+            if mtime.is_some() && mtime != self.agents.live_dir_mtime {
+                self.agents.live_dir_mtime = mtime;
+                self.request_live_scan();
+            }
+        }
 
         let now = crate::util::epoch_ms();
         let frame = frame_at(now, speed(self.settings.agent_spinner_ms));

@@ -97,8 +97,10 @@ pub enum AppEvent {
     /// Something changed on disk under a watched folder (issue #74 D19);
     /// the fold works out what to refresh.
     Fs(Vec<std::path::PathBuf>),
-    /// The filesystem watcher could not start or could not watch a folder.
-    WatchFailed(String),
+    /// The watcher lost events (an overflowed queue) or reported an error,
+    /// with the error if there was one: what changed is unknown, so the fold
+    /// reconciles everything.
+    FsLost(Option<String>),
     /// A repository's git common dir was resolved, for its watches.
     GitCommonDir {
         repo_id: Uuid,

@@ -857,16 +857,16 @@ print(json.load(sys.stdin)['content'].splitlines()[-2])"; }
   type_ "$WS"; await "Already tracked as workspace 'acme'"; sleep 0.3
   capture UC-104 refuses-tracked-path
   assert UC-104 refuses-tracked-path "yes" "$(screen_has "Already tracked as workspace 'acme'")"
-  press Ctrl+U; type_ "$WS/"; sleep 0.6
+  press Ctrl+U; type_ "$WS/"; await 'work/acme/ +│'; await "Already tracked as workspace 'acme'"
   assert UC-104 refuses-trailing-slash "yes" "$(screen_has "Already tracked as workspace 'acme'")"
   press Ctrl+U; type_ "$ROOT/work/second"; await "Adds a Workspace"; sleep 0.3
   press Tab; press Ctrl+U; type_ "beta"; await "Name already in use"; sleep 0.3
   capture UC-104 refuses-used-name
   assert UC-104 refuses-used-name "yes" "$(screen_has "Name already in use by repository 'beta'")"
-  press Escape; sleep 0.8
+  press Escape; await "START IN"
 
   # UC-105: the workspace row and its pane.
-  tu resize --name "$SESS" 140x80 >/dev/null 2>&1; sleep 1.5
+  tu resize --name "$SESS" 140x80 >/dev/null 2>&1; await "Remove Workspace"
   capture UC-105 workspace-pane
   assert UC-105 row-after-repositories "yes" "$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
 import json,sys
@@ -885,10 +885,10 @@ print('yes' if all(a >= 0 for a in at) and at == sorted(at) else 'no')")"
 
   # UC-106: the footer shows the keys that apply to what is selected.
   ws_footer="$(footer)"
-  click_text "beta"; sleep 1.2; repo_footer="$(footer)"
-  click_text "wt-a"; sleep 1.2; wt_footer="$(footer)"
+  click_text "beta"; await "Repository: beta"; repo_footer="$(footer)"
+  click_text "wt-a"; await "Worktree: +wt-a"; wt_footer="$(footer)"
   capture UC-106 footer-worktree
-  click_workspace; sleep 1.2
+  click_workspace; await "Workspace: acme"
   capture UC-106 footer-workspace
   has() { case "$1" in *"$2"*) echo yes ;; *) echo no ;; esac; }
   assert UC-106 workspace-no-add-worktree "no" "$(has "$ws_footer" 'Add Worktree')"
@@ -979,7 +979,7 @@ for i,l in enumerate(lines):
   # both rows. A process whose name starts with "claude" stands in for one.
   focus_app
   press a; await "becomes a repository"; sleep 0.5
-  type_ "$WS/api"; await "Adds a Repository: api"; press Enter; sleep 1.5
+  type_ "$WS/api"; await "Adds a Repository: api"; press Enter; await "Repository: api"
   mkdir -p "$ROOT/bin-hb"; ln -sf "$(command -v sleep)" "$ROOT/bin-hb/claude-hb"
   "$ROOT/bin-hb/claude-hb" 600 & HB_PID=$!
   live="$ROOT/home/.config/forestui/live"; mkdir -p "$live"
@@ -1003,12 +1003,15 @@ for i,l in enumerate(lines):
   # closed, and the beta terminal the last window used.
   focus_app
   click_text "api"; await "Repository: api"; sleep 0.5
-  press d; await "Remove Repository"; sleep 0.6; press y; sleep 1.0
+  # 0.6s: a confirm ignores keys for its first 400ms (CONFIRM_ARM_DELAY).
+  press d; await "Remove Repository"; sleep 0.6; press y
+  sidebar_gone_within '^  api +$' 3000 >/dev/null
   click_workspace; await "Workspace: acme"; sleep 0.5
-  press d; await "Remove Workspace"; sleep 0.3
+  press d; await "Remove Workspace"; sleep 0.6
   capture UC-105 remove-workspace-confirm
   assert UC-105 remove-says-folder-kept "yes" "$(screen_has 'The folder is not touched')"
-  press y; sleep 1.0
+  press y
+  assert UC-105 row-removed "yes" "$(sidebar_gone_within '📁' 3000)"
   assert UC-105 removed-from-config "0" "$(cfg "len(d.get('workspaces', []))")"
   assert UC-105 folder-kept "yes" "$([ -d "$WS/api" ] && echo yes || echo no)"
   for id in $(tmux_q list-windows -a -F '#{window_id}	#{window_name}' | awk -F '\t' '$2 ~ /^acme/ {print $1}'); do

@@ -20,8 +20,7 @@
 
 use super::App;
 use crate::event::{AppEvent, EventTx, Severity};
-use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -35,7 +34,7 @@ const DEBOUNCE: Duration = Duration::from_millis(250);
 /// The watcher and what it currently watches.
 #[derive(Default)]
 pub struct WatchState {
-    debouncer: Option<Debouncer<RecommendedWatcher>>,
+    watcher: Option<RecommendedWatcher>,
     /// Paths with a watch in place, as they were registered.
     watched: HashSet<PathBuf>,
     /// Each repository's git common dir, once resolved.
@@ -50,7 +49,12 @@ pub struct WatchState {
     /// path on the UI thread for every batch, several times a second while
     /// an agent writes its transcript.
     targets: Option<Targets>,
+    /// When the last full reconcile ran, to merge near-simultaneous triggers.
+    last_reconcile: Option<std::time::Instant>,
 }
+
+/// Triggers this close together share one reconcile.
+const RECONCILE_GAP: Duration = Duration::from_secs(2);
 
 /// What a set of watches stands for, in the resolved spelling the watcher
 /// reports paths in. Built from app state; [`classify`] is pure over it.
@@ -76,6 +80,11 @@ pub enum Refresh {
     Sessions,
     Worktrees(Uuid),
     Workspace(Uuid),
+    /// Something directly inside a workspace changed. Only a folder coming
+    /// or going matters (it may be or become a repository); the fold checks
+    /// which with one `stat`, so a log or history file written in the root
+    /// of a workspace costs nothing more.
+    WorkspaceEntry(Uuid),
     /// The set of folders to watch may have changed.
     Rewatch,
 }
@@ -143,10 +152,9 @@ pub fn classify(path: &Path, targets: &Targets) -> Vec<Refresh> {
         if path == folder {
             out.push(Refresh::Workspace(*workspace));
             out.push(Refresh::Rewatch);
-        // A child appeared, went, or was renamed.
+        // A child appeared, went, or was renamed — or a file was written.
         } else if parent == Some(folder.as_path()) {
-            out.push(Refresh::Workspace(*workspace));
-            out.push(Refresh::Rewatch);
+            out.push(Refresh::WorkspaceEntry(*workspace));
         // Inside a child: only its `.git` turning up or going matters.
         } else if path.file_name().and_then(|n| n.to_str()) == Some(".git")
             && parent.and_then(Path::parent) == Some(folder.as_path())
@@ -172,18 +180,69 @@ fn real_via_parent(path: &Path) -> PathBuf {
     }
 }
 
-/// Start the watcher thread. Its callback only forwards paths.
-fn start_debouncer(tx: EventTx) -> Result<Debouncer<RecommendedWatcher>, String> {
-    new_debouncer(DEBOUNCE, move |result: DebounceEventResult| match result {
-        Ok(events) => {
-            let paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
-            if !paths.is_empty() {
-                tx.send(AppEvent::Fs(paths));
+/// What the watcher's callback hands the batching thread.
+enum Raw {
+    Paths(Vec<PathBuf>),
+    /// The backend lost events (an overflowed inotify queue) or failed:
+    /// nothing can say what changed, so everything is reconciled.
+    Lost(Option<String>),
+}
+
+/// Start the watcher. Its callback only forwards raw events to a batching
+/// thread, which gathers a burst for [`DEBOUNCE`] and sends it on as one
+/// [`AppEvent::Fs`] — a working Claude appends to its transcript many times
+/// a second, and one rescan per burst is all that needs.
+fn start_watcher(tx: EventTx) -> Result<RecommendedWatcher, String> {
+    let (raw_tx, raw_rx) = std::sync::mpsc::channel::<Raw>();
+    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let raw = match event {
+            Ok(event) if event.need_rescan() => Raw::Lost(None),
+            Ok(event) => Raw::Paths(event.paths),
+            Err(error) => Raw::Lost(Some(error.to_string())),
+        };
+        let _ = raw_tx.send(raw);
+    })
+    .map_err(|e| e.to_string())?;
+    std::thread::Builder::new()
+        .name("forestui-watch".into())
+        .spawn(move || batch(&raw_rx, &tx))
+        .map_err(|e| e.to_string())?;
+    Ok(watcher)
+}
+
+/// The batching loop: block for the first event of a burst, gather the rest
+/// for [`DEBOUNCE`], send the batch. Ends when the watcher (the sender) goes.
+fn batch(raw_rx: &std::sync::mpsc::Receiver<Raw>, tx: &EventTx) {
+    while let Ok(first) = raw_rx.recv() {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut lost: Option<Option<String>> = None;
+        let mut take = |raw: Raw| match raw {
+            Raw::Paths(more) => {
+                for path in more {
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+            Raw::Lost(reason) => lost = Some(reason.or(lost.take().flatten())),
+        };
+        take(first);
+        let deadline = std::time::Instant::now() + DEBOUNCE;
+        // Gathered until the window closes — or the watcher goes, in which
+        // case what was gathered is still sent and the outer `recv` ends it.
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            match raw_rx.recv_timeout(left) {
+                Ok(raw) => take(raw),
+                Err(_) => break,
             }
         }
-        Err(error) => tx.send(AppEvent::WatchFailed(error.to_string())),
-    })
-    .map_err(|e| e.to_string())
+        if let Some(reason) = lost {
+            tx.send(AppEvent::FsLost(reason));
+        }
+        if !paths.is_empty() {
+            tx.send(AppEvent::Fs(paths));
+        }
+    }
 }
 
 impl App {
@@ -193,8 +252,8 @@ impl App {
             return;
         }
         self.watch.started = true;
-        match start_debouncer(self.tx.clone()) {
-            Ok(debouncer) => self.watch.debouncer = Some(debouncer),
+        match start_watcher(self.tx.clone()) {
+            Ok(watcher) => self.watch.watcher = Some(watcher),
             Err(error) => self.watch_failed(error),
         }
         // Neither the heartbeat directory nor Claude's projects directory
@@ -274,7 +333,7 @@ impl App {
     /// was deleted and recreated is what makes its watch live again, so the
     /// reconcile drops everything first.
     pub(super) fn watch_sync(&mut self) {
-        if self.watch.debouncer.is_none() {
+        if self.watch.watcher.is_none() {
             return;
         }
         let targets = self.watch_targets();
@@ -308,12 +367,12 @@ impl App {
         // its parent's watch or the reconcile.
         wanted.retain(|p| p.is_dir());
 
-        let Some(debouncer) = self.watch.debouncer.as_mut() else {
+        let Some(watcher) = self.watch.watcher.as_mut() else {
             return;
         };
         let stale: Vec<PathBuf> = self.watch.watched.difference(&wanted).cloned().collect();
         for path in stale {
-            let _ = debouncer.watcher().unwatch(&path);
+            let _ = watcher.unwatch(&path);
             self.watch.watched.remove(&path);
         }
         let mut failure = None;
@@ -321,10 +380,7 @@ impl App {
             if self.watch.watched.contains(&path) {
                 continue;
             }
-            match debouncer
-                .watcher()
-                .watch(&path, RecursiveMode::NonRecursive)
-            {
+            match watcher.watch(&path, RecursiveMode::NonRecursive) {
                 Ok(()) => {
                     self.watch.watched.insert(path);
                 }
@@ -339,9 +395,9 @@ impl App {
     /// Drop every watch and register them again — a folder deleted and
     /// recreated keeps a dead watch until it is re-added.
     fn watch_resync(&mut self) {
-        if let Some(debouncer) = self.watch.debouncer.as_mut() {
+        if let Some(watcher) = self.watch.watcher.as_mut() {
             for path in self.watch.watched.drain() {
-                let _ = debouncer.watcher().unwatch(&path);
+                let _ = watcher.unwatch(&path);
             }
         }
         self.watch_sync();
@@ -354,10 +410,32 @@ impl App {
             None => self.watch_targets(),
         };
         let mut refreshes: Vec<Refresh> = Vec::new();
+        let add = |refresh: Refresh, refreshes: &mut Vec<Refresh>| {
+            if !refreshes.contains(&refresh) {
+                refreshes.push(refresh);
+            }
+        };
         for path in &paths {
+            // An event naming a watched folder itself means it was removed,
+            // renamed or recreated — and a watch follows the old inode, so it
+            // is dead even if a folder of that name is back already. Forget
+            // it, so the rewatch below adds it afresh.
+            if self.watch.watched.remove(path) {
+                if let Some(watcher) = self.watch.watcher.as_mut() {
+                    let _ = watcher.unwatch(path);
+                }
+                add(Refresh::Rewatch, &mut refreshes);
+            }
             for refresh in classify(path, &targets) {
-                if !refreshes.contains(&refresh) {
-                    refreshes.push(refresh);
+                match refresh {
+                    Refresh::WorkspaceEntry(id) => {
+                        // A plain file written in the folder: nothing to do.
+                        if !path.is_file() {
+                            add(Refresh::Workspace(id), &mut refreshes);
+                            add(Refresh::Rewatch, &mut refreshes);
+                        }
+                    }
+                    other => add(other, &mut refreshes),
                 }
             }
         }
@@ -371,14 +449,49 @@ impl App {
                 }
                 Refresh::Worktrees(repo) => self.scan_worktrees(repo),
                 Refresh::Workspace(id) => self.scan_workspace(id),
+                Refresh::WorkspaceEntry(_) => {}
                 Refresh::Rewatch => self.watch_sync(),
             }
         }
     }
 
+    /// The watcher lost events or failed: nothing can say what changed, so
+    /// everything is reconciled — and a failure is said once.
+    pub(super) fn fold_fs_lost(&mut self, reason: Option<String>) {
+        if let Some(reason) = reason {
+            self.watch_failed(reason);
+        }
+        self.reconcile_all();
+    }
+
+    /// Whether heartbeats reach the app as events. When they cannot — the
+    /// watcher would not start, or the heartbeat folder could not be watched
+    /// — the agent engine falls back to its old per-tick `stat` of that one
+    /// folder, because agent status is what a frozen view would cost most.
+    pub(super) fn live_dir_watched(&self) -> bool {
+        self.watch.watcher.is_some()
+            && self
+                .watch
+                .targets
+                .as_ref()
+                .and_then(|t| t.live_dir.as_ref())
+                .is_some_and(|live| self.watch.watched.contains(live))
+    }
+
     /// The reconcile run at startup, on focus return and on `r`: everything a
     /// missed event could have left stale, and every watch re-registered.
     pub(super) fn reconcile_all(&mut self) {
+        // One switch back to forestui can arrive both as terminal focus and
+        // as tmux showing its window again; a reconcile already run moments
+        // ago has nothing new to find.
+        if self
+            .watch
+            .last_reconcile
+            .is_some_and(|at| at.elapsed() < RECONCILE_GAP)
+        {
+            return;
+        }
+        self.watch.last_reconcile = Some(std::time::Instant::now());
         self.refresh_visible_sessions();
         self.scan_live_sessions();
         self.scan_all_worktrees();
@@ -411,6 +524,32 @@ mod tests {
 
     fn c(path: &str) -> Vec<Refresh> {
         classify(Path::new(path), &targets().0)
+    }
+
+    /// A burst becomes one batch with every path once; a lost-events report
+    /// travels as its own event, keeping the first error.
+    #[test]
+    fn a_burst_is_one_batch() {
+        let (raw_tx, raw_rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = crate::event::test_channel();
+        for path in ["/a", "/b", "/a"] {
+            raw_tx.send(Raw::Paths(vec![path.into()])).unwrap();
+        }
+        raw_tx.send(Raw::Lost(Some("overflow".into()))).unwrap();
+        raw_tx.send(Raw::Lost(None)).unwrap();
+        drop(raw_tx);
+        batch(&raw_rx, &tx);
+        let mut got = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            got.push(format!("{event:?}"));
+        }
+        assert_eq!(
+            got,
+            [
+                "FsLost(Some(\"overflow\"))".to_string(),
+                "Fs([\"/a\", \"/b\"])".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -476,10 +615,8 @@ mod tests {
             at("/w/acme"),
             vec![Refresh::Workspace(ws), Refresh::Rewatch]
         );
-        assert_eq!(
-            at("/w/acme/infra"),
-            vec![Refresh::Workspace(ws), Refresh::Rewatch]
-        );
+        // Directly inside: the fold decides with a `stat` whether it matters.
+        assert_eq!(at("/w/acme/infra"), vec![Refresh::WorkspaceEntry(ws)]);
         assert_eq!(at("/w/acme/infra/.git"), vec![Refresh::Workspace(ws)]);
         // Siblings in the parent ($HOME, say) are dropped before anything else.
         assert!(at("/w/.zsh_history").is_empty());

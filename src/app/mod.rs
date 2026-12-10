@@ -1137,7 +1137,7 @@ impl App {
                 self.fold_workspace_scanned(id, children)
             }
             AppEvent::Fs(paths) => self.fold_fs(paths),
-            AppEvent::WatchFailed(reason) => self.watch_failed(reason),
+            AppEvent::FsLost(reason) => self.fold_fs_lost(reason),
             AppEvent::GitCommonDir { repo_id, dir } => {
                 if let Some(dir) = dir {
                     self.watch.git_common.insert(repo_id, dir);
