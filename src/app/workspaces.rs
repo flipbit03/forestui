@@ -101,6 +101,7 @@ impl App {
             return;
         };
         if !self.workspace_scans_in_flight.insert(id) {
+            self.workspace_rescan.insert(id);
             return;
         }
         let path = crate::util::expanduser(&workspace.path);
@@ -126,7 +127,12 @@ impl App {
     pub(super) fn fold_workspace_scanned(&mut self, id: Uuid, children: Option<Vec<String>>) {
         self.workspace_scans_in_flight.remove(&id);
         if self.state.find_workspace(id).is_none() {
+            self.workspace_rescan.remove(&id);
             return;
+        }
+        // The folder changed again while this scan ran: look once more.
+        if self.workspace_rescan.remove(&id) {
+            self.scan_workspace(id);
         }
         match children {
             None => {

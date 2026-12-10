@@ -44,6 +44,12 @@ pub struct WatchState {
     failure_reported: bool,
     /// Set once `start` ran, so it runs once.
     started: bool,
+    /// What the current watches stand for, rebuilt only by `watch_sync`.
+    /// Event batches classify against this rather than rebuilding it: that
+    /// would list Claude's whole projects folder and resolve every watched
+    /// path on the UI thread for every batch, several times a second while
+    /// an agent writes its transcript.
+    targets: Option<Targets>,
 }
 
 /// What a set of watches stands for, in the resolved spelling the watcher
@@ -272,6 +278,7 @@ impl App {
             return;
         }
         let targets = self.watch_targets();
+        self.watch.targets = Some(targets.clone());
         let mut wanted: HashSet<PathBuf> = HashSet::new();
         wanted.extend(targets.live_dir.clone());
         wanted.extend(targets.projects_dir.clone());
@@ -342,7 +349,10 @@ impl App {
 
     /// Fold a batch of changed paths into refreshes.
     pub(super) fn fold_fs(&mut self, paths: Vec<PathBuf>) {
-        let targets = self.watch_targets();
+        let targets = match &self.watch.targets {
+            Some(targets) => targets.clone(),
+            None => self.watch_targets(),
+        };
         let mut refreshes: Vec<Refresh> = Vec::new();
         for path in &paths {
             for refresh in classify(path, &targets) {

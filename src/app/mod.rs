@@ -157,6 +157,13 @@ pub struct App {
     pub workspace_children: std::collections::HashMap<Uuid, Vec<String>>,
     /// Workspaces with a folder scan already running.
     workspace_scans_in_flight: std::collections::HashSet<Uuid>,
+    /// Scans asked for while one for the same target was already running.
+    /// Nothing re-checks on a timer any more, so a change that lands mid-scan
+    /// must queue one more scan rather than be dropped by the in-flight guard
+    /// — the last event of a burst would otherwise be lost for good.
+    sessions_rescan: std::collections::HashSet<String>,
+    worktree_rescan: std::collections::HashSet<Uuid>,
+    workspace_rescan: std::collections::HashSet<Uuid>,
     /// The START IN choice per workspace for this run (issue #74 D13): the
     /// child folder, or `None` for the root.
     pub start_in: std::collections::HashMap<Uuid, Option<String>>,
@@ -297,6 +304,9 @@ impl App {
             worktree_scans_in_flight: std::collections::HashSet::new(),
             workspace_children: std::collections::HashMap::new(),
             workspace_scans_in_flight: std::collections::HashSet::new(),
+            sessions_rescan: std::collections::HashSet::new(),
+            worktree_rescan: std::collections::HashSet::new(),
+            workspace_rescan: std::collections::HashSet::new(),
             start_in: std::collections::HashMap::new(),
             watch: watch::WatchState::default(),
             sessions_refreshing: std::collections::HashSet::new(),
@@ -469,6 +479,7 @@ impl App {
         // One scan per path at a time: bouncing across the sidebar must not
         // stack duplicate directory walks for content the cache already shows.
         if !self.sessions_in_flight.insert(path.to_string()) {
+            self.sessions_rescan.insert(path.to_string());
             return;
         }
         let tx = self.tx.clone();
@@ -662,6 +673,7 @@ impl App {
             return;
         };
         if !self.worktree_scans_in_flight.insert(repo_id) {
+            self.worktree_rescan.insert(repo_id);
             return;
         }
         let source = repo.source_path.clone();
@@ -1166,6 +1178,10 @@ impl App {
             AppEvent::Sessions { path, sessions } => {
                 // Release the guard even for a result the checks below drop.
                 self.sessions_in_flight.remove(&path);
+                // Something changed while this scan ran: look once more.
+                if self.sessions_rescan.remove(&path) && path == self.meta.path {
+                    self.scan_sessions(&path);
+                }
                 // A failed scan (None) keeps whatever the cache painted; an
                 // empty *successful* scan is real content and lands normally.
                 if let Some(mut sessions) = sessions
@@ -1311,6 +1327,11 @@ impl App {
             } => {
                 // Release the guard even for a result the checks below drop.
                 self.worktree_scans_in_flight.remove(&repo_id);
+                // Something changed while git ran: list once more. The epoch
+                // check below still decides what this listing may change.
+                if self.worktree_rescan.remove(&repo_id) {
+                    self.scan_worktrees(repo_id);
+                }
                 // A failed listing keeps state as-is: "could not list" must
                 // never read as "there are none" and prune the whole tree.
                 let Some(listed) = listed else { return };
@@ -2711,6 +2732,37 @@ mod tests {
             app.sessions_refreshing.is_empty(),
             "the spinner must clear even for a result that is dropped"
         );
+    }
+
+    /// With no timer to catch up, a change that lands while a scan runs must
+    /// queue one more scan rather than be dropped by the in-flight guard.
+    #[tokio::test]
+    async fn a_change_during_a_scan_queues_one_more() {
+        let (_dir, mut app) = app_with_fixture();
+        let repo_id = app.state.repositories()[0].id;
+        app.worktree_scans_in_flight.clear();
+        app.scan_worktrees(repo_id);
+        app.scan_worktrees(repo_id);
+        assert!(app.worktree_rescan.contains(&repo_id));
+        app.handle_event(AppEvent::WorktreesScanned {
+            repo_id,
+            epoch: 0,
+            listed: None,
+        });
+        assert!(app.worktree_scans_in_flight.contains(&repo_id), "rescanned");
+        assert!(!app.worktree_rescan.contains(&repo_id));
+
+        let path = app.state.selected_path().expect("a selection");
+        app.meta.path = path.clone();
+        app.sessions_in_flight.clear();
+        app.scan_sessions(&path);
+        app.scan_sessions(&path);
+        app.handle_event(AppEvent::Sessions {
+            path: path.clone(),
+            sessions: None,
+        });
+        assert!(app.sessions_in_flight.contains(&path), "rescanned");
+        assert!(!app.sessions_rescan.contains(&path));
     }
 
     #[tokio::test]

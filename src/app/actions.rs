@@ -265,6 +265,7 @@ impl App {
             ConfirmAction::RemoveWorkspace(id) => self.remove_workspace(id),
             ConfirmAction::RemoveRepository(repo_id) => {
                 self.state.remove_repository(repo_id);
+                self.watch.git_common.remove(&repo_id);
                 self.rebuild_rows();
                 self.sync_sidebar_index();
                 self.reload_detail();
@@ -1049,6 +1050,8 @@ impl App {
         // Existing worktrees appear via the same reconcile scan that keeps
         // them fresh afterwards — there is no one-shot import to opt into.
         self.scan_worktrees(repo_id);
+        // Its git admin folder joins the watch once git names it.
+        self.resolve_git_common_dirs();
     }
 
     fn create_worktree(
