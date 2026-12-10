@@ -11,7 +11,7 @@ pub mod agents;
 pub mod detail;
 mod keys;
 mod mouse;
-mod watch;
+pub(crate) mod watch;
 mod workspaces;
 
 pub use detail::{Action, DetailItem, Field};
@@ -164,6 +164,11 @@ pub struct App {
     sessions_rescan: std::collections::HashSet<String>,
     worktree_rescan: std::collections::HashSet<Uuid>,
     workspace_rescan: std::collections::HashSet<Uuid>,
+    /// For the selected workspace: its resolved root, and the listed
+    /// sessions whose folder no longer exists — worked out when the list
+    /// changes, never while drawing, which must not touch the disk.
+    pub workspace_root: Option<std::path::PathBuf>,
+    pub missing_homes: std::collections::HashSet<String>,
     /// The START IN choice per workspace for this run (issue #74 D13): the
     /// child folder, or `None` for the root.
     pub start_in: std::collections::HashMap<Uuid, Option<String>>,
@@ -308,6 +313,8 @@ impl App {
             worktree_rescan: std::collections::HashSet::new(),
             workspace_rescan: std::collections::HashSet::new(),
             start_in: std::collections::HashMap::new(),
+            workspace_root: None,
+            missing_homes: std::collections::HashSet::new(),
             watch: watch::WatchState::default(),
             sessions_refreshing: std::collections::HashSet::new(),
             live_sessions: std::collections::HashMap::new(),
@@ -626,21 +633,26 @@ impl App {
         let Some(sessions) = self.sessions.as_ref() else {
             return;
         };
-        let homes: Vec<(String, String)> = sessions
-            .iter()
-            .map(|s| (s.id.clone(), self.session_home(&path, s)))
-            .collect();
-        for (id, home) in homes {
+        // A workspace's cards are found the way its list was: in any folder
+        // below it, so a transcript not filed under its own cwd's folder is
+        // not dropped by the refresh and re-added by the next scan.
+        let under = self.is_workspace_path(&path);
+        let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
+        for id in ids {
             if !self.sessions_refreshing.insert(id.clone()) {
                 continue;
             }
             let tx = self.tx.clone();
-            let read_path = home;
+            let read_path = path.clone();
             let read_id = id.clone();
             let event_path = path.clone();
             tokio::spawn(async move {
                 let session = tokio::task::spawn_blocking(move || {
-                    claude_session::refresh_one(&read_path, &read_id)
+                    if under {
+                        claude_session::refresh_one_under(&read_path, &read_id)
+                    } else {
+                        claude_session::refresh_one(&read_path, &read_id)
+                    }
                 })
                 .await
                 .ok()
@@ -917,10 +929,12 @@ impl App {
             ..DetailMeta::default()
         };
 
+        self.workspace_root = is_workspace.then(|| crate::state::resolve(&path));
         if is_workspace {
             // No git header for a workspace: asking git about a plain folder
             // would answer for whatever repository happens to contain it.
             self.sessions = claude_session::peek_sessions_under(&path, SESSION_LIMIT);
+            self.note_missing_homes();
             self.sort_visible_sessions();
             self.sessions_refreshing.clear();
             self.scan_sessions(&path);
@@ -1076,6 +1090,7 @@ impl App {
             self.redraw = true;
         }
 
+        self.watch_tick();
         // Worktrees, sessions and live sessions are not re-checked here: their
         // folders are watched (`app/watch.rs`), and what a watch can miss the
         // reconcile on focus return catches (issue #74 D19–D20).
@@ -1126,6 +1141,13 @@ impl App {
                     | AppEvent::Sessions { .. }
                     | AppEvent::LiveSessions { .. }
                     | AppEvent::Agents(_)
+                    // Folder events and the work they kick off repaint only
+                    // through what they change (their folds set `redraw`).
+                    | AppEvent::Fs(_)
+                    | AppEvent::FsLost(_)
+                    | AppEvent::WatchPlan(..)
+                    | AppEvent::WorkspaceScanned { .. }
+                    | AppEvent::GitCommonDir { .. }
             )
         {
             self.redraw = true;
@@ -1138,6 +1160,7 @@ impl App {
             }
             AppEvent::Fs(paths) => self.fold_fs(paths),
             AppEvent::FsLost(reason) => self.fold_fs_lost(reason),
+            AppEvent::WatchPlan(plan, resync) => self.fold_watch_plan(*plan, resync),
             AppEvent::GitCommonDir { repo_id, dir } => {
                 if let Some(dir) = dir {
                     self.watch.git_common.insert(repo_id, dir);
@@ -1191,10 +1214,10 @@ impl App {
                     // but a pin toggled while it ran wins here.
                     claude_session::sort_sessions(&mut sessions, &self.state.pinned_for(&path));
                     if self.sessions.as_deref() != Some(sessions.as_slice()) {
-                        // Claims its own repaint, like the worktree sweep: this
-                        // runs on a timer and almost always finds exactly what
-                        // is already on screen.
+                        // Claims its own repaint: a rescan almost always finds
+                        // exactly what is already on screen.
                         self.sessions = Some(sessions);
+                        self.note_missing_homes();
                         self.redraw = true;
                     }
                 }

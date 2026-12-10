@@ -252,7 +252,7 @@ else
     for child in "$ws"/*/; do
       [ -d "$child" ] || continue
       child_name="$(basename "$child")"
-      if git -C "$child" rev-parse --show-toplevel 2>/dev/null | grep -qx "$(cd "$child" && pwd -P)"; then
+      if git -C "$child" rev-parse --show-toplevel 2>/dev/null | grep -qxF "$(cd "$child" && pwd -P)"; then
         git clone -q --no-hardlinks "$child" "$target/$child_name"
       else
         mkdir -p "$target/$child_name"

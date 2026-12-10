@@ -535,12 +535,9 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
         title_line.push((crate::util::truncate(&session.title, 60), theme::primary()));
         // On a workspace pane, where the session was started, when that is
         // not the workspace root (issue #74 D15) — and whether it still exists.
-        let home_missing = app.session_subdir(session).is_some()
-            && session
-                .cwd
-                .as_deref()
-                .is_some_and(|cwd| !crate::util::path_exists(cwd));
-        if let Some(subdir) = app.session_subdir(session) {
+        let subdir = app.session_subdir(session);
+        let home_missing = subdir.is_some() && app.missing_homes.contains(&session.id);
+        if let Some(subdir) = subdir {
             title_line.push((format!("  in {subdir}"), theme::muted()));
             if home_missing {
                 title_line.push((" (directory missing)".to_string(), theme::destructive()));

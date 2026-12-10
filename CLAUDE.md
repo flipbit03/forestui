@@ -226,27 +226,52 @@ bump the epoch in its fold and, if it has a mid-flight window a listing could
 misread, register itself in an in-flight set.
 
 **Folder changes are events, not timers.** Nothing re-checks a folder on a
-clock (issue #74). `app/watch.rs` runs one debounced `notify` watcher
-(inotify on Linux, FSEvents on macOS) whose thread only forwards changed paths
-as `AppEvent::Fs`; the fold maps each path to a refresh with the pure
-`watch::classify`, which works from paths alone — FSEvents coalesces kinds
-into flags. Every watch is non-recursive: the heartbeat directory (live
-scan), Claude's projects directory and the selected pane's session folders
-(session scan), each repository's git common dir, its `worktrees/` and every
-`worktrees/<name>/` (worktree scan — only `HEAD` and folders coming and going
-count; `index`, `logs/` and `*.lock` are noise), and each workspace's folder,
-its parent (the folder vanishing or returning) and its direct subfolders (a
-child becoming a repository). The watch set is rebuilt whenever what is
-tracked or selected changes (`watch_sync`). What a watch can miss — a folder
-deleted and recreated keeps a dead inotify watch, a parent deleted under a
-workspace, a mount that changed — `App::reconcile_all` catches: at startup,
-on terminal focus return, when tmux reports forestui's own window becoming the
-viewed one (the only signal under `--no-focus-events`), and on `r`; it also
-drops and re-adds every watch. A watcher that cannot start or a watch that
-cannot be added says so **once** per run and leaves that folder to the
-reconcile — never a timer. The cost of no timer: a Claude killed with `-9`
-outside forestui's tmux keeps its heartbeat file until the next heartbeat
-event or reconcile, rather than ageing out within 10s.
+clock (issue #74). `app/watch.rs` runs one `notify` watcher (inotify on Linux,
+FSEvents on macOS). Its callback only hands raw events to a batching thread,
+which gathers a burst for 250ms and sends it as one `AppEvent::Fs` — or, for
+an overflowed queue (a `Rescan` event, which carries no path) or a watcher
+error, `AppEvent::FsLost`, which reconciles everything; that is why it does
+not use a debouncer crate, which drops such events. The fold maps each path
+to a refresh with the pure `watch::classify`, which works from paths alone —
+FSEvents coalesces kinds into flags. Every watch is non-recursive: the
+heartbeat directory (live scan), Claude's projects directory and the selected
+pane's session folders (session scan), each repository's git common dir, its
+`worktrees/` and every `worktrees/<name>/` (worktree scan — only `HEAD` and
+folders coming and going count; `index`, `logs/` and `*.lock` are noise), and
+each workspace's folder, its parent (the folder vanishing or returning) and
+its direct subfolders (a child becoming a repository; a plain file written in
+a workspace's root costs one `stat` and nothing more).
+
+- **Planning is off the loop.** What to watch is listed and resolved on a
+  blocking task (`watch::plan`, from the plain-data `WatchInputs`) and comes
+  back as `AppEvent::WatchPlan`; the fold applies it as one `paths_mut` batch
+  (each separate call restarts the FSEvents stream on macOS) and caches the
+  targets that event batches are classified against. A plan asked for while
+  one runs is queued, not dropped.
+- **Scans queue, they do not drop.** Each scan keeps its in-flight guard, but
+  a request that arrives mid-scan sets a rescan flag (`sessions_rescan`,
+  `worktree_rescan`, `workspace_rescan`) — with no timer to catch up, the last
+  change of a burst would otherwise be lost for good.
+- **Transcripts are throttled.** A working agent appends to its transcript
+  many times a second and each session rescan re-parses it, so
+  transcript-driven rescans run at most every 3s, with a trailing one owed to
+  the burst's end (run from the UI tick — a deferred action, not a check).
+- **Folder events repaint only through what they change**, like the scans.
+- **What a watch can miss** — a parent deleted under a workspace, a mount
+  that changed — `App::reconcile_all` catches: at startup, on terminal focus
+  return, when tmux reports forestui's own window becoming the viewed one (the
+  only signal under `--no-focus-events`), and on `r`; it also drops and
+  re-adds every watch. Triggers within 2s share one reconcile. An event naming
+  a watched folder itself (removed, renamed, recreated) drops that watch at
+  once so the rewatch adds it afresh — an inotify watch follows the inode.
+- **Failure** is said **once** per run; a folder that vanished between the
+  plan and the watch is not a failure. Without a heartbeat watch (the watcher
+  would not start, say at the inotify instance limit) the agent engine falls
+  back to its old per-tick `stat` of that one folder: a frozen agent status is
+  the costliest thing a missing watch could cause.
+- **The cost of no timer:** a Claude killed with `-9` outside forestui's tmux
+  keeps its heartbeat file until the next heartbeat event or reconcile, rather
+  than ageing out within 10s.
 
 **The tick must earn its repaints.** Ticks arrive ten times a second; an idle
 frame repaints once a second (matching the second granularity of the relative
@@ -438,7 +463,8 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   `jq -n`, never by `printf`.
 - **Noticing.** The heartbeat directory is watched (`app/watch.rs`): any
   change there triggers a live scan, re-run right after if one was already
-  in flight. tmux pushes window switches, closes and client changes.
+  in flight (one `stat` a tick only when the watch is unavailable). tmux
+  pushes window switches, closes and client changes.
 - **What hooks cannot see.** No hook fires on Esc, on an approval or answer
   (until the tool finishes), or on some denials. While a session is taken to be
   working or waiting, its pane is read once a second (`agent_status::classify`):

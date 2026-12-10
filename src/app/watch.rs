@@ -51,6 +51,13 @@ pub struct WatchState {
     targets: Option<Targets>,
     /// When the last full reconcile ran, to merge near-simultaneous triggers.
     last_reconcile: Option<std::time::Instant>,
+    /// A plan is being worked out off the loop; another was asked for since
+    /// (and whether either asked for a full resync).
+    plan_in_flight: bool,
+    plan_again: Option<bool>,
+    /// The last transcript-driven session scan, and a trailing one owed.
+    last_sessions_scan: Option<std::time::Instant>,
+    pub(super) sessions_due: Option<std::time::Instant>,
 }
 
 /// Triggers this close together share one reconcile.
@@ -171,14 +178,100 @@ fn real(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// A path's spelling resolved through its parent, for a folder that may not
-/// exist right now (a hidden workspace): the parent's watch reports it so.
+/// A folder's resolved spelling — through its parent when it does not exist
+/// right now (a hidden workspace), which is how the parent's watch will
+/// report it coming back.
 fn real_via_parent(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => real(parent).join(name),
         _ => path.to_path_buf(),
     }
 }
+
+/// What the state asks to be watched, as plain data: built on the main loop
+/// without touching the filesystem, turned into a [`Plan`] off it.
+#[derive(Debug, Clone, Default)]
+pub struct WatchInputs {
+    /// The selected pane's path, and whether it lists everything below it.
+    pub selected: Option<(String, bool)>,
+    pub repos: Vec<(Uuid, PathBuf)>,
+    pub workspaces: Vec<(Uuid, PathBuf)>,
+}
+
+/// The targets events are classified against, and every folder to watch.
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    pub targets: Targets,
+    pub wanted: HashSet<PathBuf>,
+}
+
+/// Resolve the inputs into targets and the folders to watch. Blocking — it
+/// lists and resolves folders — so it runs on a blocking task.
+pub fn plan(inputs: &WatchInputs) -> Plan {
+    let mut targets = Targets {
+        live_dir: Some(real(&crate::services::live::live_dir())),
+        projects_dir: Some(real(&crate::services::claude_session::claude_projects_dir())),
+        ..Targets::default()
+    };
+    if let Some((path, under)) = &inputs.selected {
+        targets.session_dirs = crate::services::claude_session::session_dirs(path, *under);
+        targets.session_names = Some(crate::services::claude_session::session_folder_names(
+            path, *under,
+        ));
+    }
+    targets.repos = inputs
+        .repos
+        .iter()
+        .map(|(id, common)| (*id, real(common)))
+        .collect();
+    targets.workspaces = inputs
+        .workspaces
+        .iter()
+        .map(|(id, folder)| (*id, real_via_parent(folder)))
+        .collect();
+
+    let subfolders = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut wanted: HashSet<PathBuf> = HashSet::new();
+    wanted.extend(targets.live_dir.clone());
+    wanted.extend(targets.projects_dir.clone());
+    wanted.extend(targets.session_dirs.iter().cloned());
+    for (_, common) in &targets.repos {
+        wanted.insert(common.clone());
+        let worktrees = common.join("worktrees");
+        wanted.extend(subfolders(&worktrees));
+        wanted.insert(worktrees);
+    }
+    for (_, folder) in &targets.workspaces {
+        if let Some(parent) = folder.parent() {
+            wanted.insert(parent.to_path_buf());
+        }
+        wanted.extend(subfolders(folder));
+        wanted.insert(folder.clone());
+    }
+    // Only folders that exist can be watched; a missing one is covered by its
+    // parent's watch or the reconcile.
+    wanted.retain(|p| p.is_dir());
+    Plan { targets, wanted }
+}
+
+/// Transcript-driven session rescans run at most this often: a working agent
+/// appends to its transcript many times a second, and each rescan re-parses
+/// that whole (possibly many-megabyte) file. The last change of a burst is
+/// still picked up, this long after the previous scan at most.
+const SESSIONS_GAP: Duration = Duration::from_secs(3);
 
 /// What the watcher's callback hands the batching thread.
 enum Raw {
@@ -300,114 +393,163 @@ impl App {
         }
     }
 
-    /// What the current state asks to be watched.
-    pub(super) fn watch_targets(&self) -> Targets {
-        let mut targets = Targets {
-            live_dir: Some(real(&crate::services::live::live_dir())),
-            projects_dir: Some(real(&crate::services::claude_session::claude_projects_dir())),
-            ..Targets::default()
-        };
-        if let Some(path) = self.state.selected_path() {
-            let under = self.is_workspace_path(&path);
-            targets.session_dirs = crate::services::claude_session::session_dirs(&path, under);
-            targets.session_names = Some(crate::services::claude_session::session_folder_names(
-                &path, under,
-            ));
+    /// What the current state asks to be watched, as plain data.
+    pub(super) fn watch_inputs(&self) -> WatchInputs {
+        WatchInputs {
+            selected: self
+                .state
+                .selected_path()
+                .map(|path| (path.clone(), self.is_workspace_path(&path))),
+            repos: self
+                .state
+                .repositories()
+                .iter()
+                .filter_map(|repo| {
+                    self.watch
+                        .git_common
+                        .get(&repo.id)
+                        .map(|common| (repo.id, common.clone()))
+                })
+                .collect(),
+            workspaces: self
+                .state
+                .workspaces()
+                .iter()
+                .map(|w| (w.id, crate::util::expanduser(&w.path)))
+                .collect(),
         }
-        for repo in self.state.repositories() {
-            if let Some(common) = self.watch.git_common.get(&repo.id) {
-                targets.repos.push((repo.id, real(common)));
-            }
-        }
-        for workspace in self.state.workspaces() {
-            let folder = crate::util::expanduser(&workspace.path);
-            targets
-                .workspaces
-                .push((workspace.id, real_via_parent(&folder)));
-        }
-        targets
     }
 
-    /// Bring the set of watches in line with what the state asks for: add the
-    /// new ones, drop the ones nothing needs any more. Re-adding a folder that
-    /// was deleted and recreated is what makes its watch live again, so the
-    /// reconcile drops everything first.
+    /// Bring the set of watches in line with what the state asks for. The
+    /// folders are listed and resolved on a blocking task (they are on disk,
+    /// and selection changes run this); the result comes back as
+    /// [`AppEvent::WatchPlan`] and [`Self::fold_watch_plan`] applies it.
     pub(super) fn watch_sync(&mut self) {
-        if self.watch.watcher.is_none() {
-            return;
-        }
-        let targets = self.watch_targets();
-        self.watch.targets = Some(targets.clone());
-        let mut wanted: HashSet<PathBuf> = HashSet::new();
-        wanted.extend(targets.live_dir.clone());
-        wanted.extend(targets.projects_dir.clone());
-        wanted.extend(targets.session_dirs.iter().cloned());
-        for (_, common) in &targets.repos {
-            wanted.insert(common.clone());
-            let worktrees = common.join("worktrees");
-            if worktrees.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(&worktrees) {
-                    wanted.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
-                }
-                wanted.insert(worktrees);
-            }
-        }
-        for (_, folder) in &targets.workspaces {
-            if let Some(parent) = folder.parent() {
-                wanted.insert(parent.to_path_buf());
-            }
-            if folder.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(folder) {
-                    wanted.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
-                }
-                wanted.insert(folder.clone());
-            }
-        }
-        // Only folders that exist can be watched; a missing one is covered by
-        // its parent's watch or the reconcile.
-        wanted.retain(|p| p.is_dir());
-
-        let Some(watcher) = self.watch.watcher.as_mut() else {
-            return;
-        };
-        let stale: Vec<PathBuf> = self.watch.watched.difference(&wanted).cloned().collect();
-        for path in stale {
-            let _ = watcher.unwatch(&path);
-            self.watch.watched.remove(&path);
-        }
-        let mut failure = None;
-        for path in wanted {
-            if self.watch.watched.contains(&path) {
-                continue;
-            }
-            match watcher.watch(&path, RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    self.watch.watched.insert(path);
-                }
-                Err(error) => failure = Some(format!("{} ({error})", path.display())),
-            }
-        }
-        if let Some(reason) = failure {
-            self.watch_failed(reason);
-        }
+        self.request_plan(false);
     }
 
     /// Drop every watch and register them again — a folder deleted and
     /// recreated keeps a dead watch until it is re-added.
     fn watch_resync(&mut self) {
-        if let Some(watcher) = self.watch.watcher.as_mut() {
-            for path in self.watch.watched.drain() {
-                let _ = watcher.unwatch(&path);
+        self.request_plan(true);
+    }
+
+    fn request_plan(&mut self, resync: bool) {
+        if self.watch.watcher.is_none() {
+            return;
+        }
+        if self.watch.plan_in_flight {
+            let again = self.watch.plan_again.unwrap_or(false) || resync;
+            self.watch.plan_again = Some(again);
+            return;
+        }
+        self.watch.plan_in_flight = true;
+        let inputs = self.watch_inputs();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let planned = tokio::task::spawn_blocking(move || plan(&inputs)).await;
+            if let Ok(planned) = planned {
+                tx.send(AppEvent::WatchPlan(Box::new(planned), resync));
+            } else {
+                tx.send(AppEvent::WatchPlan(Box::default(), false));
+            }
+        });
+    }
+
+    /// Apply a plan: one batch of watch changes (on macOS each separate call
+    /// would restart the FSEvents stream). A folder that vanished between
+    /// the plan and the watch is not a failure — its parent's watch or the
+    /// reconcile covers it.
+    pub(super) fn fold_watch_plan(&mut self, plan: Plan, resync: bool) {
+        self.watch.plan_in_flight = false;
+        // An empty plan is a failed planning task: keep what is watched.
+        if plan.targets.live_dir.is_some() {
+            self.watch.targets = Some(plan.targets);
+            if let Some(watcher) = self.watch.watcher.as_mut() {
+                let remove: Vec<PathBuf> = if resync {
+                    self.watch.watched.drain().collect()
+                } else {
+                    let stale: Vec<PathBuf> = self
+                        .watch
+                        .watched
+                        .difference(&plan.wanted)
+                        .cloned()
+                        .collect();
+                    for path in &stale {
+                        self.watch.watched.remove(path);
+                    }
+                    stale
+                };
+                let mut paths = watcher.paths_mut();
+                for path in &remove {
+                    let _ = paths.remove(path);
+                }
+                let mut added = Vec::new();
+                let mut failure = None;
+                for path in plan.wanted {
+                    if self.watch.watched.contains(&path) {
+                        continue;
+                    }
+                    match paths.add(&path, RecursiveMode::NonRecursive) {
+                        Ok(()) => added.push(path),
+                        Err(error) if matches!(error.kind, notify::ErrorKind::PathNotFound) => {}
+                        Err(error) => failure = Some(format!("{} ({error})", path.display())),
+                    }
+                }
+                if let Err(error) = paths.commit() {
+                    failure = Some(error.to_string());
+                }
+                self.watch.watched.extend(added);
+                if let Some(reason) = failure {
+                    self.watch_failed(reason);
+                }
             }
         }
-        self.watch_sync();
+        if let Some(resync) = self.watch.plan_again.take() {
+            self.request_plan(resync);
+        }
+    }
+
+    /// A transcript changed: rescan the pane's sessions now, or — inside
+    /// [`SESSIONS_GAP`] of the last one — once that gap is over.
+    pub(super) fn transcript_changed(&mut self) {
+        let now = std::time::Instant::now();
+        match self.watch.last_sessions_scan {
+            Some(last) if now.duration_since(last) < SESSIONS_GAP => {
+                self.watch.sessions_due.get_or_insert(last + SESSIONS_GAP);
+            }
+            _ => {
+                self.watch.last_sessions_scan = Some(now);
+                if let Some(path) = self.state.selected_path() {
+                    self.scan_sessions(&path);
+                }
+            }
+        }
+    }
+
+    /// Called from the UI tick: run a trailing session scan that is owed.
+    /// Not a check of anything on disk — only the deferred end of a burst.
+    pub(super) fn watch_tick(&mut self) {
+        if self
+            .watch
+            .sessions_due
+            .is_some_and(|due| std::time::Instant::now() >= due)
+        {
+            self.watch.sessions_due = None;
+            self.watch.last_sessions_scan = Some(std::time::Instant::now());
+            if let Some(path) = self.state.selected_path() {
+                self.scan_sessions(&path);
+            }
+        }
     }
 
     /// Fold a batch of changed paths into refreshes.
     pub(super) fn fold_fs(&mut self, paths: Vec<PathBuf>) {
         let targets = match &self.watch.targets {
             Some(targets) => targets.clone(),
-            None => self.watch_targets(),
+            // Before the first plan lands (tests; never with live watches,
+            // which only exist once a plan was applied).
+            None => plan(&self.watch_inputs()).targets,
         };
         let mut refreshes: Vec<Refresh> = Vec::new();
         let add = |refresh: Refresh, refreshes: &mut Vec<Refresh>| {
@@ -442,11 +584,7 @@ impl App {
         for refresh in refreshes {
             match refresh {
                 Refresh::LiveSessions => self.request_live_scan(),
-                Refresh::Sessions => {
-                    if let Some(path) = self.state.selected_path() {
-                        self.scan_sessions(&path);
-                    }
-                }
+                Refresh::Sessions => self.transcript_changed(),
                 Refresh::Worktrees(repo) => self.scan_worktrees(repo),
                 Refresh::Workspace(id) => self.scan_workspace(id),
                 Refresh::WorkspaceEntry(_) => {}
@@ -549,6 +687,48 @@ mod tests {
                 "FsLost(Some(\"overflow\"))".to_string(),
                 "Fs([\"/a\", \"/b\"])".to_string()
             ]
+        );
+    }
+
+    /// The plan watches a workspace, its parent and its subfolders, a
+    /// repository's admin folders — and only folders that exist.
+    #[test]
+    fn the_plan_lists_every_folder_to_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let ws = root.join("acme");
+        std::fs::create_dir_all(ws.join("api")).unwrap();
+        std::fs::write(ws.join("notes.txt"), "x").unwrap();
+        let common = root.join("repo/.git");
+        std::fs::create_dir_all(common.join("worktrees/feat")).unwrap();
+        let (repo, w) = (Uuid::new_v4(), Uuid::new_v4());
+        let planned = plan(&WatchInputs {
+            selected: None,
+            repos: vec![(repo, common.clone())],
+            workspaces: vec![(w, ws.clone()), (Uuid::new_v4(), root.join("gone"))],
+        });
+        for want in [
+            &ws,
+            &root,
+            &ws.join("api"),
+            &common,
+            &common.join("worktrees"),
+            &common.join("worktrees/feat"),
+        ] {
+            assert!(planned.wanted.contains(want), "{} missing", want.display());
+        }
+        assert!(!planned.wanted.contains(&ws.join("notes.txt")));
+        assert!(
+            !planned.wanted.contains(&root.join("gone")),
+            "missing folders are not watched"
+        );
+        assert!(
+            planned
+                .targets
+                .workspaces
+                .iter()
+                .any(|(_, f)| f == &root.join("gone")),
+            "a hidden workspace is still a target, through its parent"
         );
     }
 

@@ -213,6 +213,25 @@ impl App {
         self.state.selected_path()
     }
 
+    /// Note which listed sessions of a workspace were started in a folder
+    /// that no longer exists, so their cards can say so without the drawing
+    /// code touching the disk.
+    pub(super) fn note_missing_homes(&mut self) {
+        self.missing_homes.clear();
+        if self.workspace_root.is_none() {
+            return;
+        }
+        let missing: Vec<String> = self
+            .sessions
+            .iter()
+            .flatten()
+            .filter(|s| self.session_subdir(s).is_some())
+            .filter(|s| s.cwd.as_deref().is_some_and(|cwd| !Path::new(cwd).is_dir()))
+            .map(|s| s.id.clone())
+            .collect();
+        self.missing_homes.extend(missing);
+    }
+
     /// Whether `path` is a tracked workspace's own folder — its session list
     /// then covers every folder below it.
     pub(super) fn is_workspace_path(&self, path: &str) -> bool {
@@ -233,11 +252,12 @@ impl App {
 
     /// The relative folder a workspace session card names (`api/`), or
     /// `None` for a session at the workspace root or on any other pane.
+    /// Pure: drawing calls it, and the root was resolved on selection.
     pub fn session_subdir(&self, session: &ClaudeSession) -> Option<String> {
-        let workspace = self.state.selected_workspace()?;
+        self.state.selected_workspace()?;
+        let root = self.workspace_root.as_ref()?;
         let cwd = session.cwd.as_deref()?;
-        let root = crate::state::resolve(&workspace.path);
-        let rest = Path::new(cwd).strip_prefix(&root).ok()?;
+        let rest = Path::new(cwd).strip_prefix(root).ok()?;
         let rest = rest.to_string_lossy();
         (!rest.is_empty()).then(|| format!("{rest}/"))
     }
@@ -514,6 +534,69 @@ mod tests {
             column_of(repo_row, "d"),
             "the workspace name lines up with the repository name"
         );
+    }
+
+    /// A burst of transcript changes rescans once now and once more when the
+    /// gap is over — not on every change.
+    #[tokio::test]
+    async fn transcript_changes_are_throttled() {
+        let (_dir, mut app, _, _) = with_workspace();
+        let path = app.state.selected_path().unwrap();
+        app.sessions_in_flight.clear();
+        app.transcript_changed();
+        assert!(
+            app.sessions_in_flight.contains(&path),
+            "the first runs at once"
+        );
+        app.sessions_in_flight.clear();
+        app.transcript_changed();
+        app.transcript_changed();
+        assert!(app.sessions_in_flight.is_empty(), "inside the gap it waits");
+        app.watch_tick();
+        assert!(app.sessions_in_flight.is_empty(), "not owed yet");
+        app.watch.sessions_due = Some(std::time::Instant::now());
+        app.watch_tick();
+        assert!(
+            app.sessions_in_flight.contains(&path),
+            "the trailing scan runs"
+        );
+        assert!(app.watch.sessions_due.is_none());
+    }
+
+    /// Folder events repaint only through what they change.
+    #[tokio::test]
+    async fn an_idle_folder_event_does_not_repaint() {
+        let (_dir, mut app, _, _) = with_workspace();
+        app.redraw = false;
+        app.handle_event(crate::event::AppEvent::Fs(vec!["/nowhere/at/all".into()]));
+        assert!(!app.redraw);
+    }
+
+    /// A card whose folder is gone is known before drawing, never by drawing.
+    #[tokio::test]
+    async fn missing_session_folders_are_noted_on_the_fold() {
+        let (_dir, mut app, _, root) = with_workspace();
+        let session = |id: &str, cwd: std::path::PathBuf| crate::models::ClaudeSession {
+            id: id.into(),
+            title: id.into(),
+            custom_title: None,
+            recent_turns: Vec::new(),
+            last_timestamp: chrono::Utc::now(),
+            message_count: 1,
+            git_branch: None,
+            tokens: Default::default(),
+            model: None,
+            cwd: Some(cwd.to_string_lossy().to_string()),
+        };
+        let gone = session("gone", root.join("deleted"));
+        let here = session("here", root.join("api"));
+        app.meta.path = app.state.selected_path().unwrap();
+        app.handle_event(crate::event::AppEvent::Sessions {
+            path: app.meta.path.clone(),
+            sessions: Some(vec![gone, here]),
+        });
+        assert!(app.missing_homes.contains("gone"));
+        assert!(!app.missing_homes.contains("here"));
     }
 
     #[tokio::test]

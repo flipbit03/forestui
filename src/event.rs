@@ -101,6 +101,9 @@ pub enum AppEvent {
     /// with the error if there was one: what changed is unknown, so the fold
     /// reconciles everything.
     FsLost(Option<String>),
+    /// The folders to watch were worked out off the loop; the bool asks for
+    /// every watch to be dropped and re-added (a reconcile).
+    WatchPlan(Box<crate::app::watch::Plan>, bool),
     /// A repository's git common dir was resolved, for its watches.
     GitCommonDir {
         repo_id: Uuid,
