@@ -1,3 +1,0 @@
-bash-5.2$ <forestui> <ROOT>/forest
-[detached (from session forestui-forest-<pid>)]
-bash-5.2$

@@ -453,6 +453,25 @@ const SHELLS: [&str; 13] = [
     "nushell",
 ];
 
+/// Whether `pane` is definitely back at a shell prompt — its foreground
+/// command is a shell. `false` for anything else, *including* a pane tmux
+/// could not be asked about: callers use this to decide a Claude is gone, and
+/// "could not tell" must never read as gone.
+pub fn pane_is_at_shell(pane: &str) -> bool {
+    if pane.is_empty() {
+        return false;
+    }
+    tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{pane_current_command}",
+    ])
+    .map(|out| out.trim().to_string())
+    .is_some_and(|command| SHELLS.contains(&command.as_str()))
+}
+
 /// Every window on our session that carries a `@claude_session_id` stamp.
 ///
 /// One tmux round trip for the whole session, not one per window: this runs on
@@ -1174,6 +1193,15 @@ mod tests {
         assert!(is_tui_editor("emacs -nw"));
         assert!(!is_tui_editor("code"));
         assert!(!is_tui_editor(""));
+    }
+
+    /// "Could not tell" never reads as "Claude is gone": a pane with no id
+    /// (no heartbeat) or one tmux cannot be asked about is not at a shell.
+    #[test]
+    fn an_unknown_pane_is_never_at_a_shell() {
+        assert!(!pane_is_at_shell(""));
+        // Unit tests never connect to tmux, so every question fails.
+        assert!(!pane_is_at_shell("%1"));
     }
 
     #[test]

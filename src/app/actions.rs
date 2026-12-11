@@ -581,13 +581,13 @@ impl App {
                 let (window_id, window_name) = (window_id.clone(), window_name.clone());
                 // The live map can be older than the window: a Claude that
                 // crashed without its SessionEnd hook leaves its shell, and so
-                // its window and heartbeat, behind. Ask tmux now; a window no
-                // longer running Claude holds nothing to switch to.
-                let session_id = session.id.clone();
-                let still_running = tmux::list_claude_windows()
-                    .into_iter()
-                    .any(|w| w.window_id == window_id && w.running && w.session_id == session_id);
-                if !still_running && !cfg!(test) {
+                // its window and heartbeat, behind. Ask tmux about the
+                // session's *own* pane (as its heartbeat recorded it — the
+                // window's active pane may be a split shell) and step aside
+                // only on a definite "back at a shell". Anything else, a
+                // failed question included, keeps the Switch offer: resuming
+                // a session that still runs would fork the conversation.
+                if !cfg!(test) && tmux::pane_is_at_shell(&live.pane) {
                     self.request_live_scan();
                     return false;
                 }
