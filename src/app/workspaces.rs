@@ -686,8 +686,14 @@ mod tests {
             ..check
         };
         let before = app.notifications.len();
+        app.resumes_in_flight
+            .insert("s1".into(), std::time::Instant::now());
         app.handle_event(crate::event::AppEvent::ResumeChecked(Box::new(gone)));
         assert!(app.modals.is_empty());
+        assert!(
+            !app.resumes_in_flight.contains_key("s1"),
+            "a resume that could not start frees the next click"
+        );
         assert!(app.notifications.len() > before);
         assert!(
             app.notifications
@@ -730,6 +736,16 @@ mod tests {
         let path = app.state.selected_path().unwrap();
         assert!(app.guard_open_session(0, &path, false, None), "handled");
         assert!(app.modals.is_empty(), "no second check, no Switch offer");
+        assert!(
+            app.notifications
+                .last()
+                .is_some_and(|n| n.text.contains("Already resuming")),
+            "the ignored click says why"
+        );
+        // Even once the live scan has dropped the crashed session, a resume
+        // already under way still holds the next click off.
+        app.live_sessions.clear();
+        assert!(app.guard_open_session(0, &path, false, None), "still held");
     }
 
     /// A folder check that could not run hides nothing.

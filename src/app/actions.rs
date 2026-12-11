@@ -567,6 +567,19 @@ impl App {
         yolo: bool,
         custom_button: Option<usize>,
     ) -> bool {
+        // A resume of this session was just checked or started: a second
+        // click must not start another Claude — whether or not the live map
+        // has caught up yet (it may already have dropped the crashed one).
+        // Entries past the gap say nothing any more.
+        self.resumes_in_flight
+            .retain(|_, at| at.elapsed() < super::RESUME_GAP);
+        if self
+            .session_id(index)
+            .is_some_and(|id| self.resumes_in_flight.contains_key(&id))
+        {
+            self.notify("Already resuming this session", Severity::Information);
+            return true;
+        }
         let Some(session) = self.session_at(index) else {
             return false;
         };
@@ -592,16 +605,8 @@ impl App {
                 // runs `ps`, so it runs off the loop and answers as
                 // `ResumeChecked`.
                 let had_heartbeat = !live.cwd.is_empty();
-                // A resume of this session is already being checked or was
-                // just started: a second click must not start another.
                 let id = session.id.clone();
-                if self
-                    .resumes_in_flight
-                    .get(&id)
-                    .is_some_and(|at| at.elapsed() < super::RESUME_GAP)
-                {
-                    return true;
-                }
+
                 if had_heartbeat && !cfg!(test) {
                     let check = crate::event::ResumeCheck {
                         gone: false,
@@ -684,6 +689,8 @@ impl App {
         // Its badge is stale: the live map catches up behind the resume.
         self.request_live_scan();
         if !crate::util::path_exists(&check.home) {
+            // Nothing was started; the next click may try again at once.
+            self.resumes_in_flight.remove(&check.session_id);
             self.notify(
                 format!("Directory no longer exists: {}", check.home),
                 Severity::Error,
