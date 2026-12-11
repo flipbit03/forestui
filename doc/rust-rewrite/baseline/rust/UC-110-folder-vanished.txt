@@ -73,7 +73,7 @@
                                   │
                                   │
                                   │
-                                  │
+                                  │                                            Opened terminal in acme:api
                                   │                                            Resuming Claude in acme:api:2
                                   │
  a Add  q Quit  w Add Worktree  e Editor  t Terminal  o Files  n Claude  y YOLO  h Archive  d Delete  s Settings  r Refresh  A Archived

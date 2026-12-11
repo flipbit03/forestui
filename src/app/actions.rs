@@ -1060,7 +1060,13 @@ impl App {
                     Severity::Information,
                 );
             }
-            None => self.notify("Failed to create Claude window", Severity::Error),
+            None => {
+                // Nothing started: a retry must not be told "already resuming".
+                if let Some(id) = resume_session_id {
+                    self.resumes_in_flight.remove(id);
+                }
+                self.notify("Failed to create Claude window", Severity::Error);
+            }
         }
     }
 
