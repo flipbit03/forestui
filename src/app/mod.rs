@@ -1177,6 +1177,7 @@ impl App {
                 }
             }
             AppEvent::Fs(paths) => self.fold_fs(paths),
+            AppEvent::ResumeChecked(check) => self.fold_resume_checked(*check),
             AppEvent::FsLost(reason) => self.fold_fs_lost(reason),
             AppEvent::WatchPlan(plan, resync) => self.fold_watch_plan(*plan, resync),
             AppEvent::GitCommonDir { repo_id, dir } => {

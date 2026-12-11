@@ -41,6 +41,23 @@ pub struct DetailMeta {
     pub path_exists: bool,
 }
 
+/// A resume of a session that is live in a window, waiting on the check of
+/// whether its Claude is still there (`live::claude_gone`, run off the loop).
+#[derive(Debug, Clone)]
+pub struct ResumeCheck {
+    /// The check's answer: the session's claude is definitely gone.
+    pub gone: bool,
+    /// Where the session resumes (its own folder), and how.
+    pub home: String,
+    pub session_id: String,
+    pub yolo: bool,
+    pub custom_button: Option<usize>,
+    pub seed: Option<String>,
+    /// The window it was live in, for the Switch offer.
+    pub window_id: String,
+    pub window_name: String,
+}
+
 #[derive(Debug)]
 pub enum AppEvent {
     /// A raw terminal event (key, resize, focus, mouse).
@@ -97,6 +114,8 @@ pub enum AppEvent {
     /// A workspace check could not run (its task failed): release the guard
     /// and change nothing.
     WorkspaceScanFailed { id: Uuid },
+    /// The resume guard's liveness check answered.
+    ResumeChecked(Box<ResumeCheck>),
     /// Something changed on disk under a watched folder (issue #74 D19);
     /// the fold works out what to refresh.
     Fs(Vec<std::path::PathBuf>),

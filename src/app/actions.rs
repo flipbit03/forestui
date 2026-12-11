@@ -588,21 +588,37 @@ impl App {
                 // conversation. Only a session that *had* a heartbeat (its
                 // `cwd` comes from one) whose claude pid is now dead — a
                 // crash — lets the resume through. One known only from its
-                // window stamp (no plugin) keeps the Switch offer.
-                let session_id = session.id.clone();
+                // window stamp (no plugin) keeps the Switch offer. The check
+                // runs `ps`, so it runs off the loop and answers as
+                // `ResumeChecked`.
                 let had_heartbeat = !live.cwd.is_empty();
-                if !cfg!(test) && had_heartbeat && crate::services::live::claude_gone(&session_id) {
-                    self.request_live_scan();
-                    return false;
-                }
-                self.modals.push(Modal::Confirm(ConfirmModal::new(
-                    "Session Already Open",
-                    format!("This session is running in window '{window_name}'.\nSwitch to it?"),
-                    ConfirmAction::SwitchToWindow {
+                if had_heartbeat && !cfg!(test) {
+                    let check = crate::event::ResumeCheck {
+                        gone: false,
+                        home: self.session_home(path, session),
+                        session_id: session.id.clone(),
+                        yolo,
+                        custom_button,
+                        seed: self.session_window_name(index),
                         window_id,
                         window_name,
-                    },
-                )));
+                    };
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        let id = check.session_id.clone();
+                        let gone = tokio::task::spawn_blocking(move || {
+                            crate::services::live::claude_gone(&id)
+                        })
+                        .await
+                        // A check that could not run says nothing: not gone.
+                        .unwrap_or(false);
+                        tx.send(AppEvent::ResumeChecked(Box::new(
+                            crate::event::ResumeCheck { gone, ..check },
+                        )));
+                    });
+                    return true;
+                }
+                self.offer_switch(window_id, window_name);
             }
             crate::services::live::LivePlace::Elsewhere { pid } => {
                 let seed = self.session_window_name(index);
@@ -627,6 +643,46 @@ impl App {
             }
         }
         true
+    }
+
+    /// Offer to switch to the window a session is open in, instead of
+    /// starting a second Claude on it.
+    fn offer_switch(&mut self, window_id: String, window_name: String) {
+        self.modals.push(Modal::Confirm(ConfirmModal::new(
+            "Session Already Open",
+            format!("This session is running in window '{window_name}'.\nSwitch to it?"),
+            ConfirmAction::SwitchToWindow {
+                window_id,
+                window_name,
+            },
+        )));
+    }
+
+    /// Fold the resume guard's liveness check: a Claude that is definitely
+    /// gone is resumed where it was started; anything else is offered as the
+    /// window to switch to.
+    pub(super) fn fold_resume_checked(&mut self, check: crate::event::ResumeCheck) {
+        if !check.gone {
+            self.offer_switch(check.window_id, check.window_name);
+            return;
+        }
+        // Its badge is stale: the live map catches up behind the resume.
+        self.request_live_scan();
+        if !crate::util::path_exists(&check.home) {
+            self.notify(
+                format!("Directory no longer exists: {}", check.home),
+                Severity::Error,
+            );
+            return;
+        }
+        let custom = check.custom_button.and_then(|i| self.custom_button(i));
+        self.start_claude(
+            &check.home,
+            Some(&check.session_id),
+            check.yolo,
+            custom,
+            check.seed,
+        );
     }
 
     /// The name the user gave this session, if any. Resuming a named session

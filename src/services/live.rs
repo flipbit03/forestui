@@ -214,26 +214,31 @@ pub fn claude_gone(session_id: &str) -> bool {
     else {
         return false;
     };
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["-o", "comm=,args=", "-p", &beat.pid.to_string()])
-        .output()
-    else {
+    // One column per call, as `alive_claude_pids` reads them: macOS prints
+    // `comm` as a full path, which may hold spaces, so one line holding both
+    // could not be split reliably.
+    let pid = beat.pid.to_string();
+    let column = |field: &str| -> Option<String> {
+        let output = std::process::Command::new("ps")
+            .args(["-o", &format!("{field}="), "-p", &pid])
+            .output()
+            .ok()?;
+        // A `ps` that complained (one that does not know these options)
+        // said nothing about the pid — "could not tell", not "gone". (A pid
+        // that does not exist only sets the exit status.)
+        output
+            .stderr
+            .is_empty()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let (Some(comm), Some(args)) = (column("comm"), column("args")) else {
         return false;
     };
-    // A `ps` that complained (one that does not know these options) said
-    // nothing about the pid — that is "could not tell", not "gone". (A pid
-    // that does not exist only sets the exit status, so that is not checked.)
-    if !output.stderr.is_empty() {
-        return false;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.trim();
-    if line.is_empty() {
+    if comm.is_empty() {
         // `ps -p` prints nothing for a pid that does not exist.
         return true;
     }
-    let (comm, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    !looks_like_claude(comm, args.trim())
+    !looks_like_claude(&comm, &args)
 }
 
 /// Every heartbeat whose process is still a running claude. Stale files —
@@ -458,14 +463,15 @@ mod tests {
         );
     }
 
-    /// A missing directory is the common case (plugin not installed, nothing
-    /// ever ran) and must be silence, not an error.
+    /// No heartbeat file for a session: "could not tell" is not "gone", so
+    /// the resume guard keeps its Switch offer.
     #[test]
     fn the_resume_guard_never_reads_no_heartbeat_as_gone() {
-        // No heartbeat file for this id: "could not tell" is not "gone".
         assert!(!claude_gone("forestui-test-no-such-session"));
     }
 
+    /// A missing directory is the common case (plugin not installed, nothing
+    /// ever ran) and must be silence, not an error.
     #[test]
     fn a_missing_live_dir_reads_as_no_heartbeats() {
         assert!(

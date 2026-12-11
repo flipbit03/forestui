@@ -169,9 +169,17 @@ impl App {
                     self.sync_sidebar_index();
                     self.watch_sync();
                 }
-                if came_back || changed {
-                    // A child coming back can bring a session's folder back.
+                // Any change in the folder can take a session's folder away or
+                // bring it back — a plain or nested one too, which the
+                // child-repository list does not show.
+                if self.state.selection == Selection::Workspace(id) {
+                    let before = self.missing_homes.clone();
                     self.note_missing_homes();
+                    if self.missing_homes != before {
+                        self.redraw = true;
+                    }
+                }
+                if came_back || changed {
                     self.redraw = true;
                 }
             }
@@ -643,6 +651,50 @@ mod tests {
         assert!(
             app.live_scan_in_flight,
             "a working agent elsewhere is re-checked"
+        );
+    }
+
+    /// The resume guard's answer: a Claude still there is offered as the
+    /// window to switch to; one definitely gone is resumed where it started.
+    #[tokio::test]
+    async fn the_resume_check_switches_or_resumes() {
+        let (_dir, mut app, _, root) = with_workspace();
+        let check = crate::event::ResumeCheck {
+            gone: false,
+            home: root.join("api").to_string_lossy().to_string(),
+            session_id: "s1".into(),
+            yolo: false,
+            custom_button: None,
+            seed: None,
+            window_id: "@7".into(),
+            window_name: "acme:api".into(),
+        };
+        app.handle_event(crate::event::AppEvent::ResumeChecked(Box::new(
+            check.clone(),
+        )));
+        match app.modals.last() {
+            Some(crate::modal::Modal::Confirm(confirm)) => {
+                assert_eq!(confirm.title, "Session Already Open")
+            }
+            other => panic!("expected the Switch offer, got {other:?}"),
+        }
+        app.modals.clear();
+        // Gone, but its folder too: nothing starts, the user is told.
+        let gone = crate::event::ResumeCheck {
+            gone: true,
+            home: root.join("deleted").to_string_lossy().to_string(),
+            ..check
+        };
+        let before = app.notifications.len();
+        app.handle_event(crate::event::AppEvent::ResumeChecked(Box::new(gone)));
+        assert!(app.modals.is_empty());
+        assert!(app.notifications.len() > before);
+        assert!(
+            app.notifications
+                .last()
+                .unwrap()
+                .text
+                .contains("no longer exists")
         );
     }
 
