@@ -556,12 +556,18 @@ pub fn peek_sessions_under(path: &str, limit: usize) -> Option<Vec<ClaudeSession
 /// Whether `cwd` (as Claude records it: resolved) is `root` or inside it. The
 /// `/` boundary keeps `/w/acme` from holding `/w/acme-other`.
 pub fn is_within(cwd: &str, root: &str) -> bool {
+    if root.is_empty() {
+        return false;
+    }
     let root = root.trim_end_matches('/');
-    !root.is_empty()
-        && (cwd == root
-            || cwd
-                .strip_prefix(root)
-                .is_some_and(|rest| rest.starts_with('/')))
+    // `/` itself: every absolute path is within it.
+    if root.is_empty() {
+        return cwd.starts_with('/');
+    }
+    cwd == root
+        || cwd
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Every project folder that could hold a session recorded at `resolved` or
@@ -2073,6 +2079,10 @@ mod tests {
         assert!(!is_within("/w/acme-other", "/w/acme"));
         assert!(!is_within("/w", "/w/acme"));
         assert!(!is_within("/w/acme", ""));
+        assert!(
+            is_within("/w/acme", "/"),
+            "a workspace at / holds everything"
+        );
     }
 
     fn ids(sessions: Vec<ClaudeSession>) -> Vec<String> {

@@ -160,6 +160,11 @@ pub fn validate_workspace_name(name: &str) -> Option<String> {
     if trimmed.chars().any(char::is_control) {
         return Some("Name cannot contain control characters".into());
     }
+    // Window names are `<workspace>:<child>` and `<repo>:<worktree>`: a ':'
+    // (or a '/') in the name would let a workspace impersonate one of those.
+    if trimmed.contains([':', '/']) {
+        return Some("Name cannot contain ':' or '/'".into());
+    }
     None
 }
 

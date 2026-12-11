@@ -2427,6 +2427,8 @@ mod tests {
         assert_eq!(name("demo"), "Name already in use by repository 'demo'");
         // A hidden workspace still holds its name.
         assert_eq!(name("gone"), "Name already in use by workspace 'gone'");
+        assert_eq!(name("api:auth"), "Name cannot contain ':' or '/'");
+        assert_eq!(name("a/b"), "Name cannot contain ':' or '/'");
         assert_eq!(name("acme"), "Adds a Workspace");
     }
 

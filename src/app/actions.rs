@@ -581,13 +581,20 @@ impl App {
                 let (window_id, window_name) = (window_id.clone(), window_name.clone());
                 // The live map can be older than the window: a Claude that
                 // crashed without its SessionEnd hook leaves its shell, and so
-                // its window and heartbeat, behind. Ask tmux about the
-                // session's *own* pane (as its heartbeat recorded it — the
-                // window's active pane may be a split shell) and step aside
-                // only on a definite "back at a shell". Anything else, a
-                // failed question included, keeps the Switch offer: resuming
-                // a session that still runs would fork the conversation.
-                if !cfg!(test) && tmux::pane_is_at_shell(&live.pane) {
+                // its window and heartbeat, behind. Whether it is gone is the
+                // process's to say, not the pane's — a Claude suspended with
+                // Ctrl-Z leaves the pane at a shell too, and `fg` can still
+                // continue it, so resuming it elsewhere would fork the
+                // conversation. Only a session that *had* a heartbeat (its
+                // `cwd` comes from one) whose claude pid is now dead — a
+                // crash — lets the resume through. One known only from its
+                // window stamp (no plugin) keeps the Switch offer.
+                let session_id = session.id.clone();
+                let had_heartbeat = !live.cwd.is_empty();
+                if !cfg!(test)
+                    && had_heartbeat
+                    && !crate::services::live::heartbeat_alive(&session_id)
+                {
                     self.request_live_scan();
                     return false;
                 }

@@ -313,7 +313,7 @@ impl App {
         ]);
         self.agents_seed(&pane, generation);
         self.agents_refresh_view();
-        self.scan_live_sessions();
+        self.request_live_scan();
     }
 
     /// A window forestui just opened, with the tag it was stamped with:
@@ -326,7 +326,7 @@ impl App {
             .tagged_at
             .insert(window_id.to_string(), Instant::now());
         self.agents_sync();
-        self.scan_live_sessions();
+        self.request_live_scan();
     }
 
     /// Read what a previous run left on this session's windows.
@@ -563,9 +563,12 @@ impl App {
                 // tag is forestui's only record of what the window is, so it
                 // goes only once a read shows the window really closed.
                 self.agents_check_windows();
-                self.scan_live_sessions();
+                // Queued, not dropped, behind a scan already running: that
+                // one may have listed the windows before this close, and no
+                // timer would ever correct it.
+                self.request_live_scan();
             }
-            Notice::WindowsChanged => self.scan_live_sessions(),
+            Notice::WindowsChanged => self.request_live_scan(),
             Notice::ClientsChanged => self.agents_refresh_view(),
             Notice::Subscription { name, value } => {
                 // An icon reference already in the value is forestui's own

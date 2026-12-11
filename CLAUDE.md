@@ -280,8 +280,12 @@ a workspace's root costs one `stat` and nothing more).
   While it was working, the per-second screen check also runs a live scan,
   so its badge drops within a second. While idle, it stays "live" until the
   next heartbeat event, selection change, focus return or `r`, rather than
-  ageing out within 10s; Resume and Delete re-check with tmux before acting
-  on it, so a dead window is never offered as one to switch to.
+  ageing out within 10s. Resume re-checks the session's heartbeat before
+  offering to switch to its window: a claude pid that is dead (a crash) lets
+  the resume through, while one that is merely suspended (Ctrl-Z — its pane is
+  at a shell, but `fg` can continue it) keeps the Switch offer, as does a
+  session known only from its window stamp. Delete re-checks both tmux and
+  the heartbeats before removing a transcript.
 
 **The tick must earn its repaints.** Ticks arrive ten times a second; an idle
 frame repaints once a second (matching the second granularity of the relative
