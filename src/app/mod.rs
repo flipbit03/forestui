@@ -1157,6 +1157,7 @@ impl App {
                     | AppEvent::FsLost(_)
                     | AppEvent::WatchPlan(..)
                     | AppEvent::WorkspaceScanned { .. }
+                    | AppEvent::WorkspaceScanFailed { .. }
                     | AppEvent::GitCommonDir { .. }
             )
         {
@@ -1167,6 +1168,10 @@ impl App {
             AppEvent::Tick => self.on_tick(),
             AppEvent::WorkspaceScanned { id, children } => {
                 self.fold_workspace_scanned(id, children)
+            }
+            AppEvent::WorkspaceScanFailed { id } => {
+                self.workspace_scans_in_flight.remove(&id);
+                self.workspace_rescan.remove(&id);
             }
             AppEvent::Fs(paths) => self.fold_fs(paths),
             AppEvent::FsLost(reason) => self.fold_fs_lost(reason),

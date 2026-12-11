@@ -804,6 +804,12 @@ impl App {
         let Some(generation) = self.agents.generation else {
             return;
         };
+        // Nothing re-checks liveness on a timer any more, and a Claude that
+        // dies without its SessionEnd hook in a forestui window leaves its
+        // shell — and so its window and heartbeat — behind. While a session
+        // is taken to be working its pane is read anyway; the live scan rides
+        // along, so a crash mid-turn drops the badge within a second.
+        self.request_live_scan();
         self.agents.screen_in_flight = true;
         self.agents.last_screen_check = Some(Instant::now());
         let tx = self.tx.clone();

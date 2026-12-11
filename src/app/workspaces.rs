@@ -110,11 +110,12 @@ impl App {
         let path = crate::util::expanduser(&workspace.path);
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let children = tokio::task::spawn_blocking(move || child_repositories(&path))
-                .await
-                .ok()
-                .flatten();
-            tx.send(AppEvent::WorkspaceScanned { id, children });
+            match tokio::task::spawn_blocking(move || child_repositories(&path)).await {
+                Ok(children) => tx.send(AppEvent::WorkspaceScanned { id, children }),
+                // "Could not check" must never read as "the folder is gone":
+                // that would hide a workspace whose folder is right there.
+                Err(_) => tx.send(AppEvent::WorkspaceScanFailed { id }),
+            }
         });
     }
 
@@ -166,6 +167,8 @@ impl App {
                     self.watch_sync();
                 }
                 if came_back || changed {
+                    // A child coming back can bring a session's folder back.
+                    self.note_missing_homes();
                     self.redraw = true;
                 }
             }
@@ -597,6 +600,27 @@ mod tests {
         if app.state.selection == Selection::None {
             assert!(app.workspace_root.is_none(), "the pane let go");
         }
+    }
+
+    /// A folder check that could not run hides nothing.
+    #[tokio::test]
+    async fn a_failed_check_is_not_a_missing_folder() {
+        let (_dir, mut app, id, _) = with_workspace();
+        app.workspace_scans_in_flight.insert(id);
+        app.handle_event(crate::event::AppEvent::WorkspaceScanFailed { id });
+        assert!(!app.state.hidden_workspaces.contains(&id));
+        assert!(!app.workspace_scans_in_flight.contains(&id));
+        assert_eq!(app.state.selection, Selection::Workspace(id));
+    }
+
+    /// A resync asked of a plan that failed is owed to the next one.
+    #[tokio::test]
+    async fn a_failed_plan_owes_its_resync() {
+        let (_dir, mut app, _, _) = with_workspace();
+        app.fold_watch_plan(crate::app::watch::Plan::default(), true);
+        assert!(app.watch_resync_owed());
+        app.fold_watch_plan(crate::app::watch::plan(&app.watch_inputs()), false);
+        assert!(!app.watch_resync_owed(), "the next plan paid it");
     }
 
     /// Folder events repaint only through what they change.

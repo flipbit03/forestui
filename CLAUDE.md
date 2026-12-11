@@ -274,9 +274,14 @@ a workspace's root costs one `stat` and nothing more).
   would not start, say at the inotify instance limit) the agent engine falls
   back to its old per-tick `stat` of that one folder: a frozen agent status is
   the costliest thing a missing watch could cause.
-- **The cost of no timer:** a Claude killed with `-9` outside forestui's tmux
-  keeps its heartbeat file until the next heartbeat event or reconcile, rather
-  than ageing out within 10s.
+- **The cost of no timer:** a Claude that dies without its `SessionEnd`
+  hook (a crash, `kill -9`) leaves its heartbeat file — and, in a forestui
+  window, its shell and so its window — behind, and nothing on disk changes.
+  While it was working, the per-second screen check also runs a live scan,
+  so its badge drops within a second. While idle, it stays "live" until the
+  next heartbeat event, selection change, focus return or `r`, rather than
+  ageing out within 10s; Resume and Delete re-check with tmux before acting
+  on it, so a dead window is never offered as one to switch to.
 
 **The tick must earn its repaints.** Ticks arrive ten times a second; an idle
 frame repaints once a second (matching the second granularity of the relative

@@ -171,8 +171,8 @@ impl AppState {
         self.save();
     }
 
-    /// Stop tracking a workspace. The folder is never touched; its pins go,
-    /// as a removed repository's do not linger either.
+    /// Stop tracking a workspace. The folder is never touched; its pins go
+    /// with it, so re-adding the same folder later starts clean.
     pub fn remove_workspace(&mut self, workspace_id: Uuid) {
         if let Some(workspace) = self.find_workspace(workspace_id) {
             let path = workspace.path.clone();

@@ -94,6 +94,9 @@ pub enum AppEvent {
         id: Uuid,
         children: Option<Vec<String>>,
     },
+    /// A workspace check could not run (its task failed): release the guard
+    /// and change nothing.
+    WorkspaceScanFailed { id: Uuid },
     /// Something changed on disk under a watched folder (issue #74 D19);
     /// the fold works out what to refresh.
     Fs(Vec<std::path::PathBuf>),

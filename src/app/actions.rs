@@ -579,6 +579,18 @@ impl App {
                 window_name,
             } => {
                 let (window_id, window_name) = (window_id.clone(), window_name.clone());
+                // The live map can be older than the window: a Claude that
+                // crashed without its SessionEnd hook leaves its shell, and so
+                // its window and heartbeat, behind. Ask tmux now; a window no
+                // longer running Claude holds nothing to switch to.
+                let session_id = session.id.clone();
+                let still_running = tmux::list_claude_windows()
+                    .into_iter()
+                    .any(|w| w.window_id == window_id && w.running && w.session_id == session_id);
+                if !still_running && !cfg!(test) {
+                    self.request_live_scan();
+                    return false;
+                }
                 self.modals.push(Modal::Confirm(ConfirmModal::new(
                     "Session Already Open",
                     format!("This session is running in window '{window_name}'.\nSwitch to it?"),

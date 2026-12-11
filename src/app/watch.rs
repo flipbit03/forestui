@@ -58,6 +58,8 @@ pub struct WatchState {
     /// The last transcript-driven session scan, and a trailing one owed.
     last_sessions_scan: Option<std::time::Instant>,
     pub(super) sessions_due: Option<std::time::Instant>,
+    /// A resync asked of a plan that failed, owed to the next one.
+    resync_owed: bool,
 }
 
 /// Triggers this close together share one reconcile.
@@ -133,6 +135,9 @@ pub fn classify(path: &Path, targets: &Targets) -> Vec<Refresh> {
         let worktrees = common.join("worktrees");
         let file_name = path.file_name().and_then(|n| n.to_str());
         let is_head = file_name == Some("HEAD");
+        // Inside a worktree's admin folder, `gitdir` (rewritten by `git
+        // worktree move`) and `locked` change what the listing says too.
+        let is_admin_file = matches!(file_name, Some("HEAD" | "gitdir" | "locked"));
         let hit =
             // The main checkout switched branch.
             (parent == Some(common.as_path()) && is_head)
@@ -142,7 +147,7 @@ pub fn classify(path: &Path, targets: &Targets) -> Vec<Refresh> {
             || parent == Some(worktrees.as_path())
             // A worktree switched branch (git writes HEAD via HEAD.lock and a
             // rename, so any event naming HEAD counts).
-            || (is_head
+            || (is_admin_file
                 && parent
                     .and_then(Path::parent)
                     .is_some_and(|grand| grand == worktrees));
@@ -330,7 +335,8 @@ fn batch(raw_rx: &std::sync::mpsc::Receiver<Raw>, tx: &EventTx) {
                     }
                 }
             }
-            Raw::Lost(reason) => lost = Some(reason.or(lost.take().flatten())),
+            // The first error of a burst is kept: it is the cause.
+            Raw::Lost(reason) => lost = Some(lost.take().flatten().or(reason)),
         };
         take(first);
         let deadline = std::time::Instant::now() + DEBOUNCE;
@@ -469,7 +475,8 @@ impl App {
             if let Ok(planned) = planned {
                 tx.send(AppEvent::WatchPlan(Box::new(planned), resync));
             } else {
-                tx.send(AppEvent::WatchPlan(Box::default(), false));
+                // Keep the ask: the fold owes the resync to the next plan.
+                tx.send(AppEvent::WatchPlan(Box::default(), resync));
             }
         });
     }
@@ -480,8 +487,12 @@ impl App {
     /// reconcile covers it.
     pub(super) fn fold_watch_plan(&mut self, plan: Plan, resync: bool) {
         self.watch.plan_in_flight = false;
-        // An empty plan is a failed planning task: keep what is watched.
-        if plan.targets.live_dir.is_some() {
+        // An empty plan is a failed planning task: keep what is watched, and
+        // owe a resync it was asked for to the next plan that works.
+        let resync = resync || std::mem::take(&mut self.watch.resync_owed);
+        if plan.targets.live_dir.is_none() {
+            self.watch.resync_owed = resync;
+        } else {
             self.watch.targets = Some(plan.targets);
             if let Some(watcher) = self.watch.watcher.as_mut() {
                 let remove: Vec<PathBuf> = if resync {
@@ -662,6 +673,11 @@ impl App {
         self.reconcile_all();
     }
 
+    #[cfg(test)]
+    pub(super) fn watch_resync_owed(&self) -> bool {
+        self.watch.resync_owed
+    }
+
     /// Whether heartbeats reach the app as events. When they cannot — the
     /// watcher would not start, or the heartbeat folder could not be watched
     /// — the agent engine falls back to its old per-tick `stat` of that one
@@ -680,6 +696,8 @@ impl App {
     /// missed event could have left stale, and every watch re-registered.
     pub(super) fn reconcile_all(&mut self) {
         self.watch.last_reconcile = Some(std::time::Instant::now());
+        // A session folder that came back (or went) since the list landed.
+        self.note_missing_homes();
         self.refresh_visible_sessions();
         self.scan_live_sessions();
         self.scan_all_worktrees();
@@ -725,6 +743,9 @@ mod tests {
         }
         raw_tx.send(Raw::Lost(Some("overflow".into()))).unwrap();
         raw_tx.send(Raw::Lost(None)).unwrap();
+        raw_tx
+            .send(Raw::Lost(Some("a later error".into())))
+            .unwrap();
         drop(raw_tx);
         batch(&raw_rx, &tx);
         let mut got = Vec::new();
@@ -842,6 +863,14 @@ mod tests {
             at("/r/demo/.git/worktrees/feat/HEAD"),
             vec![Refresh::Worktrees(repo)]
         );
+        // `git worktree move` rewrites only `gitdir`; locking writes `locked`.
+        for file in ["gitdir", "locked"] {
+            assert_eq!(
+                at(&format!("/r/demo/.git/worktrees/feat/{file}")),
+                vec![Refresh::Worktrees(repo)],
+                "{file}"
+            );
+        }
         // The noise git makes on every commit is ignored.
         for quiet in [
             "/r/demo/.git/index",
