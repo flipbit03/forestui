@@ -957,6 +957,16 @@ for i,l in enumerate(lines):
 
   # UC-110: a workspace folder that vanishes hides its row with no keypress,
   # and comes back with its name when the folder does.
+  # UC-108's "Opened terminal" toast must have expired, or the frame
+  # depends on how fast the cases before it ran.
+  sidebar_gone_within_screen() {
+    local want="$1" ms="$2" waited=0
+    while [ "$waited" -le "$ms" ]; do
+      [ "$(screen_has "$want")" = no ] && return
+      sleep 0.25; waited=$((waited + 250))
+    done
+  }
+  sidebar_gone_within_screen 'Opened terminal' 8000
   mv "$WS" "$WS.bak"
   assert UC-110 hidden-without-keypress "yes" "$(sidebar_gone_within '📁' 3000)"
   capture UC-110 folder-vanished
