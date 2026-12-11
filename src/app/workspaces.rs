@@ -698,6 +698,40 @@ mod tests {
         );
     }
 
+    /// A second Resume of the same session right after the first is ignored:
+    /// the live map still shows the old Claude until the new one reports.
+    #[tokio::test]
+    async fn a_second_resume_in_quick_succession_is_ignored() {
+        use crate::services::live::{LivePlace, LiveSession};
+        let (_dir, mut app, _, root) = with_workspace();
+        app.sessions = Some(vec![crate::models::ClaudeSession {
+            id: "s1".into(),
+            title: "s1".into(),
+            custom_title: None,
+            recent_turns: Vec::new(),
+            last_timestamp: chrono::Utc::now(),
+            message_count: 1,
+            git_branch: None,
+            tokens: Default::default(),
+            model: None,
+            cwd: Some(root.to_string_lossy().to_string()),
+        }]);
+        let mut live = LiveSession::new(
+            "s1",
+            LivePlace::Window {
+                window_id: "@3".into(),
+                window_name: "acme".into(),
+            },
+        );
+        live.cwd = root.to_string_lossy().to_string();
+        app.live_sessions.insert("s1".into(), live);
+        app.resumes_in_flight
+            .insert("s1".into(), std::time::Instant::now());
+        let path = app.state.selected_path().unwrap();
+        assert!(app.guard_open_session(0, &path, false, None), "handled");
+        assert!(app.modals.is_empty(), "no second check, no Switch offer");
+    }
+
     /// A folder check that could not run hides nothing.
     #[tokio::test]
     async fn a_failed_check_is_not_a_missing_folder() {

@@ -30,6 +30,9 @@ use uuid::Uuid;
 /// Textual's `App.NOTIFICATION_TIMEOUT`, which every `notify()` here inherited.
 pub const NOTIFICATION_TTL: Duration = Duration::from_secs(5);
 pub const ISSUE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+/// How long a session's Resume shuts out a second one; see
+/// [`App::resumes_in_flight`].
+pub const RESUME_GAP: Duration = Duration::from_secs(3);
 pub const SESSION_LIMIT: usize = 5;
 pub const ISSUE_LIMIT: usize = 10;
 /// Lines the detail pane moves per wheel notch, matching Textual's
@@ -165,6 +168,11 @@ pub struct App {
     /// forestui's own worktree creates still running, per repository. Their
     /// scans wait (queued in `worktree_rescan`) until the create has folded.
     pub(super) creates_in_flight: std::collections::HashMap<Uuid, usize>,
+    /// When each session's Resume was last checked or started. A second
+    /// Resume of the same session inside `RESUME_GAP` is ignored: until the
+    /// new Claude's heartbeat lands, the live map still shows the old one,
+    /// and a second click would start another Claude on the conversation.
+    pub(super) resumes_in_flight: std::collections::HashMap<String, Instant>,
     worktree_rescan: std::collections::HashSet<Uuid>,
     workspace_rescan: std::collections::HashSet<Uuid>,
     /// For the selected workspace: its resolved root, and the listed
@@ -314,6 +322,7 @@ impl App {
             workspace_scans_in_flight: std::collections::HashSet::new(),
             sessions_rescan: std::collections::HashSet::new(),
             creates_in_flight: std::collections::HashMap::new(),
+            resumes_in_flight: std::collections::HashMap::new(),
             worktree_rescan: std::collections::HashSet::new(),
             workspace_rescan: std::collections::HashSet::new(),
             start_in: std::collections::HashMap::new(),

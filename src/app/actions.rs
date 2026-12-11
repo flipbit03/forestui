@@ -592,6 +592,16 @@ impl App {
                 // runs `ps`, so it runs off the loop and answers as
                 // `ResumeChecked`.
                 let had_heartbeat = !live.cwd.is_empty();
+                // A resume of this session is already being checked or was
+                // just started: a second click must not start another.
+                let id = session.id.clone();
+                if self
+                    .resumes_in_flight
+                    .get(&id)
+                    .is_some_and(|at| at.elapsed() < super::RESUME_GAP)
+                {
+                    return true;
+                }
                 if had_heartbeat && !cfg!(test) {
                     let check = crate::event::ResumeCheck {
                         gone: false,
@@ -603,6 +613,7 @@ impl App {
                         window_id,
                         window_name,
                     };
+                    self.resumes_in_flight.insert(id, std::time::Instant::now());
                     let tx = self.tx.clone();
                     tokio::spawn(async move {
                         let id = check.session_id.clone();
@@ -663,9 +674,13 @@ impl App {
     /// window to switch to.
     pub(super) fn fold_resume_checked(&mut self, check: crate::event::ResumeCheck) {
         if !check.gone {
+            // Nothing was started; the next click may check again.
+            self.resumes_in_flight.remove(&check.session_id);
             self.offer_switch(check.window_id, check.window_name);
             return;
         }
+        // Resuming: the id stays in flight for `RESUME_GAP`, so a second click
+        // cannot start another Claude before the new one's heartbeat lands.
         // Its badge is stale: the live map catches up behind the resume.
         self.request_live_scan();
         if !crate::util::path_exists(&check.home) {
