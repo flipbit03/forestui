@@ -220,6 +220,12 @@ pub fn claude_gone(session_id: &str) -> bool {
     else {
         return false;
     };
+    // A `ps` that complained (one that does not know these options) said
+    // nothing about the pid — that is "could not tell", not "gone". (A pid
+    // that does not exist only sets the exit status, so that is not checked.)
+    if !output.stderr.is_empty() {
+        return false;
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let line = text.trim();
     if line.is_empty() {
