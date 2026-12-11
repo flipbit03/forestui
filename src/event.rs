@@ -140,6 +140,10 @@ pub enum AppEvent {
         repo_id: Uuid,
         worktree: Box<Worktree>,
     },
+    /// forestui's own worktree create for this repository ended, either way
+    /// (sent after `WorktreeAdded` when it succeeded). Releases the hold on
+    /// the repository's scans.
+    WorktreeCreateEnded { repo_id: Uuid },
     /// A `git worktree list` scan finished; the fold reconciles the config
     /// against it (git is the source of truth for which worktrees exist).
     /// `None` means git itself failed — the fold releases the in-flight guard

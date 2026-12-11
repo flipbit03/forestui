@@ -162,6 +162,9 @@ pub struct App {
     /// must queue one more scan rather than be dropped by the in-flight guard
     /// — the last event of a burst would otherwise be lost for good.
     sessions_rescan: std::collections::HashSet<String>,
+    /// forestui's own worktree creates still running, per repository. Their
+    /// scans wait (queued in `worktree_rescan`) until the create has folded.
+    pub(super) creates_in_flight: std::collections::HashMap<Uuid, usize>,
     worktree_rescan: std::collections::HashSet<Uuid>,
     workspace_rescan: std::collections::HashSet<Uuid>,
     /// For the selected workspace: its resolved root, and the listed
@@ -310,6 +313,7 @@ impl App {
             workspace_children: std::collections::HashMap::new(),
             workspace_scans_in_flight: std::collections::HashSet::new(),
             sessions_rescan: std::collections::HashSet::new(),
+            creates_in_flight: std::collections::HashMap::new(),
             worktree_rescan: std::collections::HashSet::new(),
             workspace_rescan: std::collections::HashSet::new(),
             start_in: std::collections::HashMap::new(),
@@ -684,7 +688,9 @@ impl App {
         let Some(repo) = self.state.find_repository(repo_id) else {
             return;
         };
-        if !self.worktree_scans_in_flight.insert(repo_id) {
+        if self.creates_in_flight.contains_key(&repo_id)
+            || !self.worktree_scans_in_flight.insert(repo_id)
+        {
             self.worktree_rescan.insert(repo_id);
             return;
         }
@@ -1319,6 +1325,19 @@ impl App {
             }
             AppEvent::Notify(text, severity) => self.notify(text, severity),
             AppEvent::UpdateChecked(status) => self.apply_update_status(status),
+            AppEvent::WorktreeCreateEnded { repo_id } => {
+                if let Some(count) = self.creates_in_flight.get_mut(&repo_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.creates_in_flight.remove(&repo_id);
+                        // A scan the create held back runs now, after the
+                        // create's own entry (and its epoch bump) landed.
+                        if self.worktree_rescan.remove(&repo_id) {
+                            self.scan_worktrees(repo_id);
+                        }
+                    }
+                }
+            }
             AppEvent::WorktreeAdded { repo_id, worktree } => {
                 // The repository can be removed while git runs; dropping the
                 // result beats resurrecting an entry nothing owns.
@@ -2786,6 +2805,27 @@ mod tests {
         });
         assert!(app.sessions_in_flight.contains(&path), "rescanned");
         assert!(!app.sessions_rescan.contains(&path));
+    }
+
+    /// While forestui creates a worktree, its repository's scans wait: git
+    /// writes the admin folder before the checkout ends, and a scan could
+    /// adopt the half-made tree under a name of its own. The held scan runs
+    /// once the create has folded.
+    #[tokio::test]
+    async fn scans_wait_for_a_create_to_fold() {
+        let (_dir, mut app) = app_with_fixture();
+        let repo_id = app.state.repositories()[0].id;
+        app.worktree_scans_in_flight.clear();
+        app.creates_in_flight.insert(repo_id, 1);
+        app.scan_worktrees(repo_id);
+        assert!(!app.worktree_scans_in_flight.contains(&repo_id), "held");
+        assert!(app.worktree_rescan.contains(&repo_id), "and queued");
+        app.handle_event(AppEvent::WorktreeCreateEnded { repo_id });
+        assert!(app.creates_in_flight.is_empty());
+        assert!(
+            app.worktree_scans_in_flight.contains(&repo_id),
+            "runs after"
+        );
     }
 
     #[tokio::test]

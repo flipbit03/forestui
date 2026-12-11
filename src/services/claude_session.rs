@@ -661,6 +661,39 @@ fn refresh_one_under_in(base: &Path, path: &str, session_id: &str) -> Option<Cla
         .filter(|session| under_owns(base, &resolved, &file, session.cwd.as_deref()))
 }
 
+/// The transcript of `session_id` if it is listed under the workspace at
+/// `path` — found in any of its folders, the way [`get_sessions_under`]
+/// found it, and checked against the file itself before anything acts on it.
+fn owned_transcript_under_in(base: &Path, path: &str, session_id: &str) -> Result<PathBuf, String> {
+    let resolved = resolved_string(path);
+    let name = format!("{session_id}.jsonl");
+    let file = under_dirs(base, &resolved)
+        .into_iter()
+        .map(|dir| dir.join(&name))
+        .find(|file| file.exists())
+        .ok_or_else(|| "Session transcript no longer exists".to_string())?;
+    if !under_owns(base, &resolved, &file, recorded_cwd(&file).as_deref()) {
+        return Err("Session belongs to another directory".to_string());
+    }
+    Ok(file)
+}
+
+/// [`rename_session`] for a session listed under a workspace.
+pub fn rename_session_under(path: &str, session_id: &str, name: &str) -> Result<(), String> {
+    let file = owned_transcript_under_in(&claude_projects_dir(), path, session_id)?;
+    rename_transcript(&file, session_id, name)
+}
+
+/// [`delete_session`] for a session listed under a workspace.
+pub fn delete_session_under(path: &str, session_id: &str) -> Result<(), String> {
+    delete_session_under_in(&claude_projects_dir(), path, session_id)
+}
+
+fn delete_session_under_in(base: &Path, path: &str, session_id: &str) -> Result<(), String> {
+    let file = owned_transcript_under_in(base, path, session_id)?;
+    std::fs::remove_file(&file).map_err(|error| error.to_string())
+}
+
 /// [`get_sessions_with_pins`] for a workspace's listing.
 pub fn get_sessions_under_with_pins(
     path: &str,
@@ -2003,6 +2036,33 @@ mod tests {
         // A pinned session is found in whichever folder below it sits.
         assert!(refresh_one_under_in(&base, &ws_path, "deep").is_some());
         assert!(refresh_one_under_in(&base, &ws_path, "sibling").is_none());
+    }
+
+    /// Deleting from a workspace finds the transcript wherever the listing
+    /// did — even filed under another folder — and refuses one recorded
+    /// outside the workspace.
+    #[test]
+    fn a_workspace_session_is_found_where_it_was_listed() {
+        let root = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(root.path()).unwrap();
+        let base = real.join("projects");
+        let ws = real.join("acme");
+        let api = ws.join("api");
+        let other = real.join("acme-other");
+        for dir in [&ws, &api, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        let folder = |p: &Path| base.join(claude_folder_name(&p.to_string_lossy()));
+        // Recorded in `api`, but filed under the workspace root's folder (a
+        // relocated transcript): its own cwd's folder does not hold it.
+        transcript(&folder(&ws), "moved", &s(&api));
+        transcript(&folder(&ws), "outsider", &s(&other));
+        assert!(owned_transcript_in(&base, &s(&api), "moved").is_err());
+        assert!(owned_transcript_under_in(&base, &s(&ws), "moved").is_ok());
+        assert!(owned_transcript_under_in(&base, &s(&ws), "outsider").is_err());
+        delete_session_under_in(&base, &s(&ws), "moved").unwrap();
+        assert!(!folder(&ws).join("moved.jsonl").exists());
     }
 
     #[test]

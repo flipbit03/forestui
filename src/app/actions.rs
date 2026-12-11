@@ -231,21 +231,33 @@ impl App {
             // that announces it.
             None => {
                 let tx = self.tx.clone();
-                let home = self.session_home_by_id(&path, &session_id);
+                // On a workspace pane the transcript is found the way the list
+                // found it: in any folder below the workspace.
+                let under = self.is_workspace_path(&path);
                 tokio::spawn(async move {
                     let (read_path, read_id, rename_name) =
-                        (home.clone(), session_id.clone(), name.clone());
+                        (path.clone(), session_id.clone(), name.clone());
                     let result = tokio::task::spawn_blocking(move || {
-                        claude_session::rename_session(&read_path, &read_id, &rename_name)
+                        if under {
+                            claude_session::rename_session_under(&read_path, &read_id, &rename_name)
+                        } else {
+                            claude_session::rename_session(&read_path, &read_id, &rename_name)
+                        }
                     })
                     .await
                     .unwrap_or_else(|_| Err("the rename task panicked".to_string()));
                     let session = if result.is_ok() {
-                        let (p, id) = (home, session_id.clone());
-                        tokio::task::spawn_blocking(move || claude_session::refresh_one(&p, &id))
-                            .await
-                            .ok()
-                            .flatten()
+                        let (p, id) = (path.clone(), session_id.clone());
+                        tokio::task::spawn_blocking(move || {
+                            if under {
+                                claude_session::refresh_one_under(&p, &id)
+                            } else {
+                                claude_session::refresh_one(&p, &id)
+                            }
+                        })
+                        .await
+                        .ok()
+                        .flatten()
                     } else {
                         None
                     };
@@ -282,7 +294,8 @@ impl App {
                 title,
             } => {
                 let tx = self.tx.clone();
-                let task_path = self.session_home_by_id(&path, &session_id);
+                let under = self.is_workspace_path(&path);
+                let task_path = path.clone();
                 let task_id = session_id.clone();
                 tokio::spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
@@ -301,7 +314,11 @@ impl App {
                         if crate::services::live::heartbeat_alive(&task_id) {
                             return Err("it is running elsewhere".to_string());
                         }
-                        claude_session::delete_session(&task_path, &task_id)
+                        if under {
+                            claude_session::delete_session_under(&task_path, &task_id)
+                        } else {
+                            claude_session::delete_session(&task_path, &task_id)
+                        }
                     })
                     .await
                     .unwrap_or_else(|_| Err("the delete task panicked".to_string()));
@@ -1071,6 +1088,11 @@ impl App {
             .join(&repo.name)
             .join(&name);
         let tx = self.tx.clone();
+        // Hold the repository's scans until this create has folded: git
+        // writes `.git/worktrees/<name>` before the checkout finishes, and the
+        // watch on it would otherwise let a scan adopt the half-made tree
+        // under a name of its own, a moment before this flow's entry lands.
+        *self.creates_in_flight.entry(repo_id).or_insert(0) += 1;
 
         tokio::spawn(async move {
             if pull_first {
@@ -1102,6 +1124,7 @@ impl App {
             .await
             {
                 tx.error(format!("Failed to create worktree: {error}"));
+                tx.send(AppEvent::WorktreeCreateEnded { repo_id });
                 return;
             }
 
@@ -1117,6 +1140,7 @@ impl App {
                 repo_id,
                 worktree: Box::new(worktree),
             });
+            tx.send(AppEvent::WorktreeCreateEnded { repo_id });
         });
     }
 }
