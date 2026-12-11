@@ -52,6 +52,8 @@ pub struct WatchState {
     targets: Option<Targets>,
     /// When the last full reconcile ran, to merge near-simultaneous triggers.
     last_reconcile: Option<std::time::Instant>,
+    /// The inode each watched folder had when its watch was added.
+    inodes: std::collections::HashMap<PathBuf, u64>,
     /// A plan is being worked out off the loop; another was asked for since
     /// (and whether either asked for a full resync).
     plan_in_flight: bool,
@@ -212,6 +214,16 @@ pub struct WatchInputs {
 pub struct Plan {
     pub targets: Targets,
     pub wanted: HashSet<PathBuf>,
+    /// Each wanted folder's inode, read with the plan (off the loop): an
+    /// inotify watch follows the inode, so a folder whose inode changed (or
+    /// that is gone) holds a dead watch, and one with the same inode does not.
+    pub inodes: std::collections::HashMap<PathBuf, u64>,
+}
+
+/// A folder's inode, or `None` when it cannot be read.
+fn inode(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.ino())
 }
 
 /// Resolve the inputs into targets and the folders to watch. Blocking — it
@@ -233,11 +245,20 @@ pub fn plan(inputs: &WatchInputs) -> Plan {
         .iter()
         .map(|(id, common)| (*id, real(common)))
         .collect();
-    targets.workspaces = inputs
-        .workspaces
-        .iter()
-        .map(|(id, folder)| (*id, real_via_parent(folder)))
-        .collect();
+    for (id, folder) in &inputs.workspaces {
+        let resolved = real_via_parent(folder);
+        // A workspace added through a symlink is also watched where the link
+        // itself lives: removing or retargeting the link changes nothing in
+        // the target's parent.
+        let link = match (folder.parent(), folder.file_name()) {
+            (Some(parent), Some(name)) => real(parent).join(name),
+            _ => folder.clone(),
+        };
+        targets.workspaces.push((*id, resolved.clone()));
+        if link != resolved {
+            targets.workspaces.push((*id, link));
+        }
+    }
 
     let subfolders = |dir: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(dir)
@@ -270,7 +291,15 @@ pub fn plan(inputs: &WatchInputs) -> Plan {
     // Only folders that exist can be watched; a missing one is covered by its
     // parent's watch or the reconcile.
     wanted.retain(|p| p.is_dir());
-    Plan { targets, wanted }
+    let inodes = wanted
+        .iter()
+        .filter_map(|p| inode(p).map(|ino| (p.clone(), ino)))
+        .collect();
+    Plan {
+        targets,
+        wanted,
+        inodes,
+    }
 }
 
 /// Transcript-driven session rescans run at most this often: a working agent
@@ -494,6 +523,7 @@ impl App {
         if plan.targets.live_dir.is_none() {
             self.watch.resync_owed = resync;
         } else {
+            self.watch.inodes.extend(plan.inodes);
             self.watch.targets = Some(plan.targets);
             if let Some(watcher) = self.watch.watcher.as_mut() {
                 let remove: Vec<PathBuf> = if resync {
@@ -602,13 +632,22 @@ impl App {
         };
         for path in &paths {
             let was_watched = self.watch.watched.contains(path);
-            // An event naming a watched folder itself means it was removed,
+            // An event naming a watched folder itself may mean it was removed,
             // renamed or recreated — and a watch follows the old inode, so it
-            // is dead even if a folder of that name is back already. Forget
-            // it, so the rewatch below adds it afresh.
+            // is then dead even if a folder of that name is back already.
             // Linux only: an inotify watch follows the inode, while FSEvents
-            // watches by path and may name a folder for changes inside it.
-            if cfg!(target_os = "linux") && self.watch.watched.remove(path) {
+            // watches by path and may name a folder for changes inside it. A
+            // watched folder that is gone, or is back as a different folder
+            // (another inode), holds a dead watch — one merely touched or
+            // chmod-ed (same inode) does not, and keeps it.
+            let dead = cfg!(target_os = "linux")
+                && self.watch.watched.contains(path)
+                && match inode(path) {
+                    None => true,
+                    Some(now) => self.watch.inodes.get(path).is_some_and(|&was| was != now),
+                };
+            if dead {
+                self.watch.watched.remove(path);
                 if let Some(watcher) = self.watch.watcher.as_mut() {
                     let _ = watcher.unwatch(path);
                 }
@@ -838,6 +877,31 @@ mod tests {
             AccessMode::Write
         ))));
         assert!(!is_access_only(&EventKind::Create(CreateKind::Folder)));
+    }
+
+    /// A workspace added through a symlink is watched at the link too, and
+    /// the plan records an inode for every folder it watches.
+    #[test]
+    fn a_symlinked_workspace_is_watched_at_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("data/acme")).unwrap();
+        std::fs::create_dir_all(root.join("ws")).unwrap();
+        std::os::unix::fs::symlink(root.join("data/acme"), root.join("ws/acme")).unwrap();
+        let id = Uuid::new_v4();
+        let planned = plan(&WatchInputs {
+            selected: None,
+            repos: Vec::new(),
+            workspaces: vec![(id, root.join("ws/acme"))],
+        });
+        let folders: Vec<&PathBuf> = planned.targets.workspaces.iter().map(|(_, f)| f).collect();
+        assert!(folders.contains(&&root.join("data/acme")), "the target");
+        assert!(folders.contains(&&root.join("ws/acme")), "the link");
+        assert!(
+            planned.wanted.contains(&root.join("ws")),
+            "the link's parent"
+        );
+        assert!(planned.inodes.contains_key(&root.join("ws")));
     }
 
     #[test]

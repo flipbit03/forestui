@@ -267,8 +267,11 @@ a workspace's root costs one `stat` and nothing more).
   only signal under `--no-focus-events`), and on `r`; it also drops and
   re-adds every watch. The two return triggers share one reconcile within
   2s (`reconcile_on_return`); `r` and lost events always reconcile. An event naming
-  a watched folder itself (removed, renamed, recreated) drops that watch at
-  once so the rewatch adds it afresh — an inotify watch follows the inode.
+  a watched folder that is gone or back as another inode (removed, renamed,
+  recreated — not merely touched) drops that watch and every watch below it
+  at once, so the rewatch adds them afresh — an inotify watch follows the
+  inode. Under tmux older than 3.2, which pushes no window notices, the live
+  map alone keeps a 10s re-check (`LEGACY_LIVE_SCAN`).
 - **Failure** is said **once** per run; a folder that vanished between the
   plan and the watch is not a failure. Without a heartbeat watch (the watcher
   would not start, say at the inotify instance limit) the agent engine falls

@@ -135,12 +135,17 @@ impl App {
             self.workspace_rescan.remove(&id);
             return;
         }
-        // The folder changed again while this scan ran: this result is
-        // already old — a folder swapped in place reads as missing for an
-        // instant — so it is not applied; the newer scan decides.
+        // The folder changed again while this scan ran: look once more. A
+        // "missing" result is not applied meanwhile — a folder swapped in
+        // place reads as missing for an instant, and hiding it would move
+        // the selection — but a listing is: it is never worse than the one
+        // on screen, and a workspace whose children keep changing must not
+        // sit at "Scanning…" for ever.
         if self.workspace_rescan.remove(&id) {
             self.scan_workspace(id);
-            return;
+            if children.is_none() {
+                return;
+            }
         }
         match children {
             None => {
@@ -759,6 +764,25 @@ mod tests {
             )],
         });
         assert!(!app.resumes_in_flight.contains_key("s1"), "hold released");
+    }
+
+    /// A listing that lands while a newer scan is queued is still applied
+    /// (only a "missing" one waits): a busy folder never sits at
+    /// "Scanning…" for ever.
+    #[tokio::test]
+    async fn a_listing_is_applied_even_with_a_newer_scan_queued() {
+        let (_dir, mut app, id, _) = with_workspace();
+        app.workspace_children.remove(&id);
+        app.workspace_rescan.insert(id);
+        app.fold_workspace_scanned(id, Some(vec!["api".into()]));
+        assert_eq!(
+            app.workspace_children.get(&id),
+            Some(&vec!["api".to_string()])
+        );
+        assert!(
+            app.workspace_scans_in_flight.contains(&id),
+            "the newer scan runs too"
+        );
     }
 
     /// A folder check that could not run hides nothing.

@@ -34,6 +34,9 @@ pub const ISSUE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// [`App::resumes_in_flight`]. The hold normally ends sooner, the moment the
 /// live map shows the resumed session.
 pub const RESUME_GAP: Duration = Duration::from_secs(30);
+/// How often the live map is re-checked under tmux older than 3.2, which
+/// pushes no window notices (everywhere else nothing re-checks it on a timer).
+pub const LEGACY_LIVE_SCAN: Duration = Duration::from_secs(10);
 pub const SESSION_LIMIT: usize = 5;
 pub const ISSUE_LIMIT: usize = 10;
 /// Lines the detail pane moves per wheel notch, matching Textual's
@@ -176,6 +179,8 @@ pub struct App {
     /// shows the session (the normal guard takes over: Switch to it), or at
     /// `RESUME_GAP` at the latest — a Claude that never came up frees it.
     pub(super) resumes_in_flight: std::collections::HashMap<String, Instant>,
+    /// When the legacy-tmux liveness check last ran; see `LEGACY_LIVE_SCAN`.
+    last_legacy_live_scan: Option<Instant>,
     worktree_rescan: std::collections::HashSet<Uuid>,
     workspace_rescan: std::collections::HashSet<Uuid>,
     /// For the selected workspace: its resolved root, and the listed
@@ -326,6 +331,7 @@ impl App {
             sessions_rescan: std::collections::HashSet::new(),
             creates_in_flight: std::collections::HashMap::new(),
             resumes_in_flight: std::collections::HashMap::new(),
+            last_legacy_live_scan: None,
             worktree_rescan: std::collections::HashSet::new(),
             workspace_rescan: std::collections::HashSet::new(),
             start_in: std::collections::HashMap::new(),
@@ -1087,6 +1093,17 @@ impl App {
     /// paints nothing at all rather than ten frames a second.
     fn on_tick(&mut self) {
         self.spinner_index = self.spinner_index.wrapping_add(1);
+        // tmux older than 3.2 has no control connection, so no window-close
+        // or windows-changed notice ever arrives: there, and only there, the
+        // live map is re-checked on a slow timer as it always was.
+        if crate::services::tmux_control::legacy()
+            && self
+                .last_legacy_live_scan
+                .is_none_or(|at| at.elapsed() >= LEGACY_LIVE_SCAN)
+        {
+            self.last_legacy_live_scan = Some(Instant::now());
+            self.request_live_scan();
+        }
         if self.issue_spinner_visible() || !self.sessions_refreshing.is_empty() {
             self.redraw = true;
         }
@@ -1415,6 +1432,11 @@ impl App {
                 // A failed listing keeps state as-is: "could not list" must
                 // never read as "there are none" and prune the whole tree.
                 let Some(listed) = listed else { return };
+                // A repository whose git folder could not be found before (an
+                // unmounted drive at startup) is listable now: watch it.
+                if !self.watch.git_common.contains_key(&repo_id) {
+                    self.resolve_git_common_dirs();
+                }
                 // The repository can be removed while git runs.
                 if self.state.find_repository(repo_id).is_none() {
                     return;
