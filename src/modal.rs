@@ -544,11 +544,22 @@ impl AddRepositoryModal {
             );
         }
         match kind {
-            AddKind::Repository => AddStatus {
-                message: format!("Adds a Repository: {}", self.folder_name()),
-                kind: Some(kind),
-                valid: true,
-            },
+            AddKind::Repository => {
+                // Allowed (a repository has no name to change), but said: its
+                // windows would share a name with the workspace's.
+                let name = self.folder_name();
+                let message = match self.names.iter().find(|(n, _)| *n == name) {
+                    Some((_, used_by)) => {
+                        format!("Adds a Repository: {name} (a {used_by} is also called {name})")
+                    }
+                    None => format!("Adds a Repository: {name}"),
+                };
+                AddStatus {
+                    message,
+                    kind: Some(kind),
+                    valid: true,
+                }
+            }
             AddKind::Workspace => {
                 let name = self.effective_name();
                 if let Some(problem) = crate::models::validate_workspace_name(&name) {

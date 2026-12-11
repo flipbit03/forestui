@@ -281,6 +281,9 @@ impl App {
                 self.rebuild_rows();
                 self.sync_sidebar_index();
                 self.reload_detail();
+                // Its admin folders leave the watch (a selection of nothing
+                // skips the detail reload's own re-plan).
+                self.watch_sync();
             }
             ConfirmAction::DeleteWorktree(worktree_id) => {
                 self.spawn_worktree_removal(worktree_id, false);
@@ -353,8 +356,16 @@ impl App {
                 // Confirmed with the fork warning on screen; the guard is
                 // deliberately not consulted again.
                 let custom = custom_button.and_then(|index| self.custom_button(index));
-                let home = self.session_home_by_id(&path, &session_id);
-                self.start_claude(&home, Some(&session_id), yolo, custom, seed);
+                // `path` is the session's own folder, settled when the confirm
+                // opened; it may have gone since.
+                if !crate::util::path_exists(&path) {
+                    self.notify(
+                        format!("Directory no longer exists: {path}"),
+                        Severity::Error,
+                    );
+                    return;
+                }
+                self.start_claude(&path, Some(&session_id), yolo, custom, seed);
             }
         }
     }
@@ -517,17 +528,6 @@ impl App {
             .map(|s| s.id.clone())
     }
 
-    /// Where the listed session `session_id` lives, for acting on it: its own
-    /// folder on a workspace pane, the pane's path elsewhere.
-    fn session_home_by_id(&self, pane_path: &str, session_id: &str) -> String {
-        self.sessions
-            .iter()
-            .flatten()
-            .find(|s| s.id == session_id)
-            .map(|s| self.session_home(pane_path, s))
-            .unwrap_or_else(|| pane_path.to_string())
-    }
-
     /// The folder to resume session `index` in: where it was started. `None`
     /// (with a warning) when that folder is gone.
     fn resume_dir(&mut self, index: usize, pane_path: &str) -> Option<String> {
@@ -590,6 +590,10 @@ impl App {
             }
             crate::services::live::LivePlace::Elsewhere { pid } => {
                 let seed = self.session_window_name(index);
+                // Where it resumes is settled now, from the list the user
+                // acted on — a rescan landing before the confirm must not move
+                // a workspace session to the workspace root.
+                let home = self.session_home(path, session);
                 self.modals.push(Modal::Confirm(ConfirmModal::new(
                     "Session Running Elsewhere",
                     format!(
@@ -597,7 +601,7 @@ impl App {
                          Resuming here would run two Claudes on one conversation."
                     ),
                     ConfirmAction::ForceResume {
-                        path: path.to_string(),
+                        path: home,
                         session_id: session.id.clone(),
                         yolo,
                         custom_button,

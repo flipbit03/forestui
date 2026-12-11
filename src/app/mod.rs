@@ -910,6 +910,10 @@ impl App {
         self.drawn_items.clear();
         // A create-from-issue flow belongs to the selection that started it.
         self.pending_issue = None;
+        // So does what a workspace pane worked out about its sessions — even
+        // when the new selection is nothing at all.
+        self.workspace_root = None;
+        self.missing_homes.clear();
 
         let Some(path) = self.state.selected_path() else {
             self.meta = DetailMeta::default();
@@ -1369,6 +1373,15 @@ impl App {
             } => {
                 // Release the guard even for a result the checks below drop.
                 self.worktree_scans_in_flight.remove(&repo_id);
+                // A listing that lands while forestui is creating a worktree
+                // in this repository may show the half-made tree: drop it and
+                // list again once the create has folded. That covers a scan
+                // that was already running when the create began, which the
+                // hold in `scan_worktrees` cannot.
+                if self.creates_in_flight.contains_key(&repo_id) {
+                    self.worktree_rescan.insert(repo_id);
+                    return;
+                }
                 // Something changed while git ran: list once more. The epoch
                 // check below still decides what this listing may change.
                 if self.worktree_rescan.remove(&repo_id) {
@@ -2805,6 +2818,31 @@ mod tests {
         });
         assert!(app.sessions_in_flight.contains(&path), "rescanned");
         assert!(!app.sessions_rescan.contains(&path));
+    }
+
+    /// A listing that lands during a create — even one started before it —
+    /// is dropped and re-run once the create has folded.
+    #[tokio::test]
+    async fn a_scan_landing_during_a_create_waits_for_it() {
+        let (_dir, mut app) = app_with_fixture();
+        let repo_id = app.state.repositories()[0].id;
+        let listed = scan_listing(&app, &[]);
+        let names = |app: &App| -> Vec<String> {
+            app.state.repositories()[0]
+                .worktrees
+                .iter()
+                .map(|w| w.name.clone())
+                .collect()
+        };
+        let before = names(&app);
+        app.creates_in_flight.insert(repo_id, 1);
+        app.handle_event(AppEvent::WorktreesScanned {
+            repo_id,
+            epoch: 0,
+            listed: Some(listed),
+        });
+        assert_eq!(before, names(&app), "nothing folded during the create");
+        assert!(app.worktree_rescan.contains(&repo_id), "re-queued");
     }
 
     /// The hold is released however the create task ends — a panic

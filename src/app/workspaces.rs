@@ -89,7 +89,10 @@ impl App {
         self.state.selection = Selection::None;
         if self.rows.get(self.sidebar_index).is_some() {
             self.select_current_row();
-        } else {
+        }
+        // The row under the cursor can be a header that selects nothing; the
+        // pane must still let go of the vanished workspace.
+        if self.state.selection == Selection::None {
             self.reload_detail();
         }
     }
@@ -563,6 +566,39 @@ mod tests {
         assert!(app.watch.sessions_due.is_none());
     }
 
+    /// D6: a repository is never blocked by name, but the modal says when it
+    /// shares one with a workspace.
+    #[tokio::test]
+    async fn a_repository_named_like_a_workspace_is_allowed_but_noted() {
+        let (_dir, app, _, _) = with_workspace();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("acme");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let mut modal = crate::modal::AddRepositoryModal::for_state(&app.state);
+        modal.path.set_value(repo.to_string_lossy().to_string());
+        let status = modal.evaluate();
+        assert!(status.valid);
+        assert_eq!(
+            status.message,
+            "Adds a Repository: acme (a workspace is also called acme)"
+        );
+    }
+
+    /// A vanished workspace whose row left the cursor on a header still lets
+    /// go of the pane.
+    #[tokio::test]
+    async fn a_vanished_workspace_never_leaves_its_pane_behind() {
+        let (_dir, mut app, id, _) = with_workspace();
+        app.state.show_archived = true;
+        app.rebuild_rows();
+        app.sync_sidebar_index();
+        app.fold_workspace_scanned(id, None);
+        assert_ne!(app.state.selection, Selection::Workspace(id));
+        if app.state.selection == Selection::None {
+            assert!(app.workspace_root.is_none(), "the pane let go");
+        }
+    }
+
     /// Folder events repaint only through what they change.
     #[tokio::test]
     async fn an_idle_folder_event_does_not_repaint() {
@@ -674,11 +710,19 @@ mod tests {
         std::fs::create_dir(root.join("infra")).unwrap();
         app.fold_fs(vec![root.join("infra")]);
         assert!(app.workspace_scans_in_flight.contains(&id));
+        // A removed entry rescans only if it was known to be a folder: a
+        // listed repository, say — not a temp file renamed away.
         app.workspace_scans_in_flight.clear();
-        app.fold_fs(vec![root.join("gone")]);
+        app.fold_fs(vec![root.join("tmp-123")]);
+        assert!(
+            !app.workspace_scans_in_flight.contains(&id),
+            "a gone file rescanned"
+        );
+        std::fs::remove_dir_all(root.join("api")).unwrap();
+        app.fold_fs(vec![root.join("api")]);
         assert!(
             app.workspace_scans_in_flight.contains(&id),
-            "a removal rescans"
+            "a removed repository rescans"
         );
     }
 

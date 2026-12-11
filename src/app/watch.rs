@@ -358,6 +358,9 @@ impl App {
             return;
         }
         self.watch.started = true;
+        // Startup is the first reconcile (`on_start` scans everything), so
+        // the first tmux view showing forestui's window is not a "return".
+        self.watch.last_reconcile = Some(std::time::Instant::now());
         match start_watcher(self.tx.clone()) {
             Ok(watcher) => self.watch.watcher = Some(watcher),
             Err(error) => self.watch_failed(error),
@@ -507,8 +510,21 @@ impl App {
                     }
                     match paths.add(&path, RecursiveMode::NonRecursive) {
                         Ok(()) => added.push(path),
-                        Err(error) if matches!(error.kind, notify::ErrorKind::PathNotFound) => {}
-                        Err(error) => failure = Some(format!("{} ({error})", path.display())),
+                        // Only what disables live updates as a whole is worth
+                        // the one notice: the watch limit, or the heartbeat or
+                        // projects folder. A single folder that vanished or
+                        // cannot be read (a root-owned subfolder of a
+                        // workspace) is left to its parent's watch and the
+                        // reconcile.
+                        Err(error) => {
+                            let essential = self.watch.targets.as_ref().is_some_and(|t| {
+                                t.live_dir.as_ref() == Some(&path)
+                                    || t.projects_dir.as_ref() == Some(&path)
+                            });
+                            if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) || essential {
+                                failure = Some(format!("{} ({error})", path.display()));
+                            }
+                        }
                     }
                 }
                 if let Err(error) = paths.commit() {
@@ -573,6 +589,7 @@ impl App {
             }
         };
         for path in &paths {
+            let was_watched = self.watch.watched.contains(path);
             // An event naming a watched folder itself means it was removed,
             // renamed or recreated — and a watch follows the old inode, so it
             // is dead even if a folder of that name is back already. Forget
@@ -588,8 +605,18 @@ impl App {
             for refresh in classify(path, &targets) {
                 match refresh {
                     Refresh::WorkspaceEntry(id) => {
-                        // A plain file written in the folder: nothing to do.
-                        if !path.is_file() {
+                        // Only a folder matters: one that is there, or one
+                        // that went and was known to be a folder (watched, or
+                        // a listed repository). A file — or a temp file
+                        // already renamed away — costs nothing more.
+                        let name = path.file_name().and_then(|n| n.to_str());
+                        let known_folder = was_watched
+                            || name.is_some_and(|name| {
+                                self.workspace_children
+                                    .get(&id)
+                                    .is_some_and(|children| children.iter().any(|c| c == name))
+                            });
+                        if path.is_dir() || (!path.exists() && known_folder) {
                             add(Refresh::Workspace(id), &mut refreshes);
                             add(Refresh::Rewatch, &mut refreshes);
                         }
