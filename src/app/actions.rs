@@ -1095,6 +1095,13 @@ impl App {
         *self.creates_in_flight.entry(repo_id).or_insert(0) += 1;
 
         tokio::spawn(async move {
+            // Released on every way out of this task — success, failure, or
+            // a panic unwinding it — so a create can never hold the
+            // repository's scans for the rest of the run.
+            let _release = CreateEnded {
+                tx: tx.clone(),
+                repo_id,
+            };
             if pull_first {
                 tx.info("Pulling repo...");
                 let _ = git::pull(&source_path).await;
@@ -1124,7 +1131,6 @@ impl App {
             .await
             {
                 tx.error(format!("Failed to create worktree: {error}"));
-                tx.send(AppEvent::WorktreeCreateEnded { repo_id });
                 return;
             }
 
@@ -1140,7 +1146,22 @@ impl App {
                 repo_id,
                 worktree: Box::new(worktree),
             });
-            tx.send(AppEvent::WorktreeCreateEnded { repo_id });
+        });
+    }
+}
+
+/// Sends [`AppEvent::WorktreeCreateEnded`] when dropped: the create task's
+/// release of its hold on the repository's scans, on every exit. Dropped at
+/// the end of the task, so after `WorktreeAdded` was sent on the same channel.
+pub(super) struct CreateEnded {
+    pub(super) tx: crate::event::EventTx,
+    pub(super) repo_id: Uuid,
+}
+
+impl Drop for CreateEnded {
+    fn drop(&mut self) {
+        self.tx.send(AppEvent::WorktreeCreateEnded {
+            repo_id: self.repo_id,
         });
     }
 }

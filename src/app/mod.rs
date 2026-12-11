@@ -2807,6 +2807,25 @@ mod tests {
         assert!(!app.sessions_rescan.contains(&path));
     }
 
+    /// The hold is released however the create task ends — a panic
+    /// included — because the release is a drop guard.
+    #[tokio::test]
+    async fn a_create_that_panics_still_releases_its_hold() {
+        let (_dir, mut app) = app_with_fixture();
+        let repo_id = app.state.repositories()[0].id;
+        let (tx, mut rx) = crate::event::test_channel();
+        let task = tokio::spawn(async move {
+            let _release = super::actions::CreateEnded { tx, repo_id };
+            panic!("the create task failed");
+        });
+        assert!(task.await.is_err(), "the task panicked");
+        let event = rx.try_recv().expect("the guard sent its release");
+        assert!(matches!(event, AppEvent::WorktreeCreateEnded { repo_id: id } if id == repo_id));
+        app.creates_in_flight.insert(repo_id, 1);
+        app.handle_event(event);
+        assert!(app.creates_in_flight.is_empty());
+    }
+
     /// While forestui creates a worktree, its repository's scans wait: git
     /// writes the admin folder before the checkout ends, and a scan could
     /// adopt the half-made tree under a name of its own. The held scan runs
