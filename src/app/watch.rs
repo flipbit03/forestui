@@ -523,7 +523,11 @@ impl App {
         if plan.targets.live_dir.is_none() {
             self.watch.resync_owed = resync;
         } else {
-            self.watch.inodes.extend(plan.inodes);
+            // Inodes are taken only for watches this fold adds (below): an
+            // already-watched folder keeps the inode its watch was made on,
+            // or a delete-and-recreate read by this plan would hide the dead
+            // watch from the check in `fold_fs`.
+            let plan_inodes = plan.inodes;
             self.watch.targets = Some(plan.targets);
             if let Some(watcher) = self.watch.watcher.as_mut() {
                 let remove: Vec<PathBuf> = if resync {
@@ -543,6 +547,7 @@ impl App {
                 let mut paths = watcher.paths_mut();
                 for path in &remove {
                     let _ = paths.remove(path);
+                    self.watch.inodes.remove(path);
                 }
                 let mut added = Vec::new();
                 let mut failure = None;
@@ -571,6 +576,16 @@ impl App {
                 }
                 if let Err(error) = paths.commit() {
                     failure = Some(error.to_string());
+                }
+                for path in &added {
+                    match plan_inodes.get(path) {
+                        Some(&ino) => {
+                            self.watch.inodes.insert(path.clone(), ino);
+                        }
+                        None => {
+                            self.watch.inodes.remove(path);
+                        }
+                    }
                 }
                 self.watch.watched.extend(added);
                 if let Some(reason) = failure {
@@ -648,6 +663,7 @@ impl App {
                 };
             if dead {
                 self.watch.watched.remove(path);
+                self.watch.inodes.remove(path);
                 if let Some(watcher) = self.watch.watcher.as_mut() {
                     let _ = watcher.unwatch(path);
                 }
@@ -668,6 +684,7 @@ impl App {
                 }
                 for child in &below {
                     self.watch.watched.remove(child);
+                    self.watch.inodes.remove(child);
                 }
                 add(Refresh::Rewatch, &mut refreshes);
             }
