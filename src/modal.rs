@@ -661,6 +661,11 @@ impl AddRepositoryModal {
         if is_escape(key) {
             return ModalOutcome::Close;
         }
+        // The Name field can disappear under the focus (the folder became a
+        // repository while the modal was open): never edit a hidden field.
+        if self.focus == Self::FOCUS_NAME && !self.shows_name() {
+            self.focus = Self::FOCUS_PATH;
+        }
         // While editing the path, arrows move the cursor rather than the focus.
         if self.focus == Self::FOCUS_PATH && edit_input(&mut self.path, key) {
             self.follow_path();
@@ -2512,6 +2517,23 @@ mod tests {
         modal.handle_key(key(KeyCode::BackTab));
         modal.path.set_value(format!("{base}/other"));
         assert_eq!(modal.effective_name(), "acme-x");
+    }
+
+    /// The Name field can disappear under the focus (the folder became a
+    /// repository): keys then go to the path, never to a hidden field.
+    #[test]
+    fn focus_leaves_a_name_field_that_disappeared() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut modal = AddRepositoryModal::new();
+        modal
+            .path
+            .set_value(dir.path().to_string_lossy().to_string());
+        modal.focus = AddRepositoryModal::FOCUS_NAME;
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        modal.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(modal.focus, AddRepositoryModal::FOCUS_PATH);
+        assert!(modal.path.value().ends_with('x'), "typed into the path");
+        assert!(!modal.name_edited, "the key did not go to the hidden field");
     }
 
     #[test]

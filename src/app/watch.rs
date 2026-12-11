@@ -1,8 +1,9 @@
 //! Folder changes arrive as filesystem events, not timers (issue #74 D19–D21).
 //!
-//! One debounced `notify` watcher (inotify on Linux, FSEvents on macOS) runs on
-//! its own thread and only *reports*: it sends the changed paths into the
-//! event channel, and the main loop's fold works out what to refresh. Every
+//! One `notify` watcher (inotify on Linux, FSEvents on macOS) runs on its own
+//! thread and only *reports*: a small batching thread gathers each burst for
+//! 250ms and sends the changed paths into the event channel, and the main
+//! loop's fold works out what to refresh. Every
 //! watch is non-recursive. What is watched:
 //!
 //! - the heartbeat directory (agent status, live sessions);

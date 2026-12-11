@@ -30,9 +30,10 @@ use uuid::Uuid;
 /// Textual's `App.NOTIFICATION_TIMEOUT`, which every `notify()` here inherited.
 pub const NOTIFICATION_TTL: Duration = Duration::from_secs(5);
 pub const ISSUE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
-/// How long a session's Resume shuts out a second one; see
-/// [`App::resumes_in_flight`].
-pub const RESUME_GAP: Duration = Duration::from_secs(3);
+/// The longest a session's Resume shuts out a second one; see
+/// [`App::resumes_in_flight`]. The hold normally ends sooner, the moment the
+/// live map shows the resumed session.
+pub const RESUME_GAP: Duration = Duration::from_secs(30);
 pub const SESSION_LIMIT: usize = 5;
 pub const ISSUE_LIMIT: usize = 10;
 /// Lines the detail pane moves per wheel notch, matching Textual's
@@ -168,10 +169,12 @@ pub struct App {
     /// forestui's own worktree creates still running, per repository. Their
     /// scans wait (queued in `worktree_rescan`) until the create has folded.
     pub(super) creates_in_flight: std::collections::HashMap<Uuid, usize>,
-    /// When each session's Resume was last checked or started. A second
-    /// Resume of the same session inside `RESUME_GAP` is ignored: until the
-    /// new Claude's heartbeat lands, the live map still shows the old one,
-    /// and a second click would start another Claude on the conversation.
+    /// Sessions whose Resume was checked or started and whose new Claude the
+    /// live map does not show yet. A second Resume of one of them is ignored:
+    /// until the new Claude reports, nothing else would stop another Claude
+    /// starting on the same conversation. The hold ends when a live scan
+    /// shows the session (the normal guard takes over: Switch to it), or at
+    /// `RESUME_GAP` at the latest — a Claude that never came up frees it.
     pub(super) resumes_in_flight: std::collections::HashMap<String, Instant>,
     worktree_rescan: std::collections::HashSet<Uuid>,
     workspace_rescan: std::collections::HashSet<Uuid>,
@@ -680,8 +683,8 @@ impl App {
     }
 
     /// Reconcile every repository against `git worktree list`. One cheap git
-    /// subprocess per repository, so this runs on startup, on tmux focus
-    /// return, and on the periodic sweep.
+    /// subprocess per repository: startup, focus return, `r`, and whenever a
+    /// repository's git admin folder changes (`app/watch.rs`).
     fn scan_all_worktrees(&mut self) {
         let ids: Vec<Uuid> = self.state.repositories().iter().map(|r| r.id).collect();
         for id in ids {
@@ -1261,8 +1264,12 @@ impl App {
                         .into_iter()
                         .map(|session| (session.session_id.clone(), session))
                         .collect();
-                // Claims its own repaint: this runs on the ten-second sweep
-                // and usually finds exactly the map it replaced.
+                // A resumed session the live map now shows is guarded by the
+                // map itself (Switch to it); its hold is no longer needed.
+                self.resumes_in_flight
+                    .retain(|id, _| !fresh.contains_key(id));
+                // Claims its own repaint: a live scan usually finds exactly
+                // the map it replaced.
                 if fresh != self.live_sessions {
                     self.live_sessions = fresh;
                     self.redraw = true;

@@ -138,7 +138,7 @@ fn draw_footer(frame: &mut Frame, app: &mut App, area: Rect) {
     // Only the keys that do something for what is selected (issue #74 D10);
     // the entries reflow, and the hit regions are recorded from this same
     // loop, so a click lands on what is drawn.
-    for &(key, label) in crate::app::bindings_for(app.state.selection.kind()) {
+    for (key, label) in crate::app::bindings_for(app.state.selection.kind()) {
         let hovered = app.hovered == Some(HitTarget::FooterKey(key));
         let badge = format!(" {key} ");
         // `{label} `, matching Textual exactly: the badge already carries a

@@ -820,8 +820,9 @@ not persisted, so its shape is free.
   follow the path, by Claude's own rule, so a different folder appearing at
   the same path shows that path's sessions — as for repositories.
 - **The footer** hides keys that do not apply to the selected kind
-  (`keys::binding_applies`), and a hidden key typed does nothing. On a
-  workspace `d` asks to remove it from forestui — the folder is never touched.
+  (`keys::binding_applies`), and a hidden key typed does nothing. `d` reads
+  "Remove" on a repository or workspace (it only stops tracking — the folder
+  is never touched) and "Delete" on a worktree (it deletes files).
 
 ### Multi-Forest Support
 The forest directory is a CLI argument, not a setting:

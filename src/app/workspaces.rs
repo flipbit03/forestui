@@ -5,7 +5,7 @@
 //! it: a workspace is never handed to anything that takes a `Repository`.
 
 use super::App;
-use crate::event::{AppEvent, Severity};
+use crate::event::AppEvent;
 use crate::models::{ClaudeSession, Selection, Workspace};
 use std::path::Path;
 use uuid::Uuid;
@@ -68,11 +68,12 @@ impl App {
         self.state.remove_workspace(id);
         self.workspace_children.remove(&id);
         self.start_in.remove(&id);
-        self.report_save_error();
         self.rebuild_rows();
         self.select_after_row_vanished();
         self.watch_sync();
-        self.notify(format!("Removed workspace '{name}'"), Severity::Information);
+        // Announced only once the write landed: a removal that was never
+        // saved comes back on the next launch.
+        self.notify_saved(format!("Removed workspace '{name}'"));
     }
 
     /// After the selected row went away, select whatever now sits under the
@@ -746,6 +747,18 @@ mod tests {
         // already under way still holds the next click off.
         app.live_sessions.clear();
         assert!(app.guard_open_session(0, &path, false, None), "still held");
+        // The hold ends when the live map shows the resumed session: from
+        // then on the map itself guards it (Switch to it).
+        app.handle_event(crate::event::AppEvent::LiveSessions {
+            sessions: vec![LiveSession::new(
+                "s1",
+                LivePlace::Window {
+                    window_id: "@9".into(),
+                    window_name: "acme".into(),
+                },
+            )],
+        });
+        assert!(!app.resumes_in_flight.contains_key("s1"), "hold released");
     }
 
     /// A folder check that could not run hides nothing.

@@ -41,10 +41,17 @@ pub fn binding_applies(key: char, kind: SelectionKind) -> bool {
 }
 
 /// The footer entries for this kind of selection, in [`BINDINGS`] order.
-pub fn bindings_for(kind: SelectionKind) -> impl Iterator<Item = &'static (char, &'static str)> {
+/// `d` reads "Remove" where it only stops tracking (a repository or a
+/// workspace — the folder is never touched) and "Delete" where it deletes
+/// files (a worktree); both are six columns, so the footer's width holds.
+pub fn bindings_for(kind: SelectionKind) -> impl Iterator<Item = (char, &'static str)> {
     BINDINGS
         .iter()
         .filter(move |(key, _)| binding_applies(*key, kind))
+        .map(move |&(key, label)| match (key, kind) {
+            ('d', SelectionKind::Repository | SelectionKind::Workspace) => (key, "Remove"),
+            _ => (key, label),
+        })
 }
 
 impl App {
@@ -295,10 +302,19 @@ mod binding_tests {
     /// The table in issue #74 D10.
     #[test]
     fn footer_keys_follow_the_selection_kind() {
-        let keys = |kind| bindings_for(kind).map(|(k, _)| *k).collect::<String>();
+        let keys = |kind| bindings_for(kind).map(|(k, _)| k).collect::<String>();
         assert_eq!(keys(SelectionKind::None), "aqsrA");
         assert_eq!(keys(SelectionKind::Repository), "aqwetonydsrA");
         assert_eq!(keys(SelectionKind::Worktree), "aqwetonyhdsrA");
         assert_eq!(keys(SelectionKind::Workspace), "aqetonydsrA");
+        // `d` names what it does: stop tracking, or delete files.
+        let d = |kind| {
+            bindings_for(kind)
+                .find(|(k, _)| *k == 'd')
+                .map(|(_, label)| label)
+        };
+        assert_eq!(d(SelectionKind::Workspace), Some("Remove"));
+        assert_eq!(d(SelectionKind::Repository), Some("Remove"));
+        assert_eq!(d(SelectionKind::Worktree), Some("Delete"));
     }
 }

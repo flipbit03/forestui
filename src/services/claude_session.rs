@@ -459,8 +459,8 @@ fn sessions_in(base: &Path, path: &str, limit: usize) -> Vec<ClaudeSession> {
     // so re-reading every transcript would produce the same list — unless a
     // neighbour that shares the folder has appeared or gone since, which
     // changes whose transcripts are whose without touching any of them. The
-    // per-card refresh re-asks that every tick, so a list that did not would
-    // re-add every ten seconds a card the refresh keeps removing.
+    // per-card refresh re-asks that on every refresh, so a list that did not
+    // would re-add on every rescan a card the refresh keeps removing.
     let cached = cache()
         .lock()
         .ok()
@@ -772,8 +772,8 @@ fn read_sessions_dirs(
 
     // Stat first, parse second. One real project directory holds 542 MB across
     // 51 transcripts, and parsing all of them to sort by their last message and
-    // then show five took 1.9 seconds — on a sweep that now runs every ten
-    // seconds. A transcript's mtime is its last activity, which is the same
+    // then show five took 1.9 seconds — on a rescan that runs whenever a
+    // transcript changes. A transcript's mtime is its last activity, the same
     // ordering, and costs a stat.
     let mut candidates: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
     for entry in entries.flatten() {
