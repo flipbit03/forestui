@@ -934,7 +934,7 @@ print('yes' if all(a >= 0 for a in at) and at == sorted(at) else 'no')")"
   assert UC-108 terminal-kind "term" "$(win | awk -F '\t' '$1 == "acme:api" && $2 == "term" {print $2; exit}')"
   assert UC-108 terminal-cwd "<ROOT>/work/acme/api" "$(win | awk -F '\t' '$1 == "acme:api" && $2 == "term" {print $5; exit}' | rel)"
   focus_app
-  click_text "api/ ▸"; sleep 0.3; click_text "web/ ▸"; await "acme/ ▸"; sleep 0.3
+  click_text "api/ ▸"; await "web/ ▸"; click_text "web/ ▸"; await "acme/ ▸"
 
   # UC-109: sessions from every folder inside, and resume where they began.
   assert UC-109 root-session-listed "yes" "$(screen_has 'plan the domains migration')"
@@ -1003,7 +1003,7 @@ for i,l in enumerate(lines):
   beat idle 2
   assert UC-113 icon-follows-the-report "yes" "$(sidebar_within '📁 *acme' 3000)"
   kill "$HB_PID" 2>/dev/null; HB_PID=""
-  tu resize --name "$SESS" 140x44 >/dev/null 2>&1; sleep 1.5
+  tu resize --name "$SESS" 140x44 >/dev/null 2>&1; await "MAIN REPOSITORY|WORKSPACE"
 
   # Leave the fixture as UC-101/102 have always found it: the workspace and
   # the `api` repository untracked again (through the UI — `d` on a

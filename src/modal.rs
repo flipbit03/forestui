@@ -401,6 +401,9 @@ pub struct AddStatus {
     pub valid: bool,
 }
 
+/// The add modal's last verdict: the (path, name) it was for, and when.
+type Evaluated = ((String, String), std::time::Instant, AddStatus);
+
 /// One thing the forest already tracks, as the add modal checks against it.
 #[derive(Debug, Clone)]
 pub struct TrackedEntry {
@@ -426,6 +429,8 @@ pub struct AddRepositoryModal {
     pub tracked: Vec<TrackedEntry>,
     /// Names already used by repositories and workspaces, with their kind.
     pub names: Vec<(String, &'static str)>,
+    /// The last verdict, for the (path, name) it was worked out for.
+    evaluated: std::cell::RefCell<Option<Evaluated>>,
 }
 
 impl Default for AddRepositoryModal {
@@ -453,6 +458,7 @@ impl AddRepositoryModal {
             focus: Self::FOCUS_PATH,
             tracked: Vec::new(),
             names: Vec::new(),
+            evaluated: std::cell::RefCell::new(None),
         }
     }
 
@@ -515,6 +521,24 @@ impl AddRepositoryModal {
     /// Validation message shown under the input, the kind the path resolves
     /// to, and whether it can be added.
     pub fn evaluate(&self) -> AddStatus {
+        // Drawing and every key ask, and the answer touches the disk: keep
+        // it per (path, name), and for half a second at most, so a folder
+        // that changes while the modal is open (a `.git` appearing) still
+        // shows within a moment.
+        let key = (self.path.value().to_string(), self.effective_name());
+        if let Some((cached_key, at, status)) = self.evaluated.borrow().as_ref()
+            && *cached_key == key
+            && at.elapsed() < std::time::Duration::from_millis(500)
+            && !cfg!(test)
+        {
+            return status.clone();
+        }
+        let status = self.evaluate_now();
+        *self.evaluated.borrow_mut() = Some((key, std::time::Instant::now(), status.clone()));
+        status
+    }
+
+    fn evaluate_now(&self) -> AddStatus {
         let fail = |message: String, kind| AddStatus {
             message,
             kind,
@@ -530,6 +554,18 @@ impl AddRepositoryModal {
         }
         if !path.is_dir() {
             return fail("Path is not a directory".into(), None);
+        }
+        // A bare repository (HEAD, objects/, refs/ and no `.git`) is git's
+        // admin folder, not a place to run agents in — and not a repository
+        // forestui can open either. Refused, as before workspaces existed.
+        if path.join("HEAD").is_file()
+            && path.join("objects").is_dir()
+            && path.join("refs").is_dir()
+        {
+            return fail(
+                "A bare git repository — add its checkout or one of its worktrees".into(),
+                None,
+            );
         }
         let resolved = crate::state::resolve(raw);
         let kind = if path.join(".git").exists() {
@@ -2377,6 +2413,28 @@ mod tests {
             .path
             .set_value(dir.path().join("file").to_string_lossy().to_string());
         assert_eq!(modal.evaluate().message, "Path is not a directory");
+    }
+
+    /// A bare repository is git's admin folder: neither a repository
+    /// forestui can open nor a place to run agents in.
+    #[test]
+    fn add_modal_refuses_a_bare_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["objects", "refs"] {
+            std::fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        std::fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let mut modal = AddRepositoryModal::new();
+        modal
+            .path
+            .set_value(dir.path().to_string_lossy().to_string());
+        let status = modal.evaluate();
+        assert!(!status.valid);
+        assert!(
+            status.message.starts_with("A bare git repository"),
+            "{}",
+            status.message
+        );
     }
 
     #[test]

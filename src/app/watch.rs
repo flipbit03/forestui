@@ -611,11 +611,24 @@ impl App {
                 if let Some(watcher) = self.watch.watcher.as_mut() {
                     let _ = watcher.unwatch(path);
                 }
-                // notify drops the watches below it too; forget them as well,
-                // or the rewatch would think they are still in place.
-                self.watch
+                // Its subfolders' watches (non-recursive, so notify keeps
+                // them) followed the old inode too: unwatch and forget them,
+                // so none leaks and the rewatch adds what is there now.
+                let below: Vec<PathBuf> = self
+                    .watch
                     .watched
-                    .retain(|watched| !watched.starts_with(path));
+                    .iter()
+                    .filter(|watched| watched.starts_with(path))
+                    .cloned()
+                    .collect();
+                if let Some(watcher) = self.watch.watcher.as_mut() {
+                    for child in &below {
+                        let _ = watcher.unwatch(child);
+                    }
+                }
+                for child in &below {
+                    self.watch.watched.remove(child);
+                }
                 add(Refresh::Rewatch, &mut refreshes);
             }
             for refresh in classify(path, &targets) {

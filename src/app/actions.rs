@@ -1020,6 +1020,13 @@ impl App {
         custom: Option<CustomClaudeButton>,
         seed_name: Option<String>,
     ) {
+        // Every resume, however it got here (a plain one of a session the
+        // live map had already dropped, too), holds off a second one of the
+        // same session until the new Claude has had time to report.
+        if let Some(id) = resume_session_id {
+            self.resumes_in_flight
+                .insert(id.to_string(), std::time::Instant::now());
+        }
         let opening_name =
             tmux::opening_window_name(seed_name.as_deref(), &self.state.tmux_window_name(path));
         let launch = tmux::ClaudeLaunch {
