@@ -1210,6 +1210,7 @@ impl App {
             AppEvent::FsLost(reason) => self.fold_fs_lost(reason),
             AppEvent::WatchPlan(plan, resync) => self.fold_watch_plan(*plan, resync),
             AppEvent::GitCommonDir { repo_id, dir } => {
+                self.watch.common_lookups.remove(&repo_id);
                 if let Some(dir) = dir {
                     self.watch.git_common.insert(repo_id, dir);
                     self.watch_sync();

@@ -577,7 +577,10 @@ impl App {
             .session_id(index)
             .is_some_and(|id| self.resumes_in_flight.contains_key(&id))
         {
-            self.notify("Already resuming this session", Severity::Information);
+            self.notify(
+                "This session is already being opened",
+                Severity::Information,
+            );
             return true;
         }
         let Some(session) = self.session_at(index) else {

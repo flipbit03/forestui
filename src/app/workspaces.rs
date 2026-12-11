@@ -745,7 +745,7 @@ mod tests {
         assert!(
             app.notifications
                 .last()
-                .is_some_and(|n| n.text.contains("Already resuming")),
+                .is_some_and(|n| n.text.contains("already being opened")),
             "the ignored click says why"
         );
         // Even once the live scan has dropped the crashed session, a resume

@@ -40,6 +40,10 @@ pub struct WatchState {
     watched: HashSet<PathBuf>,
     /// Each repository's git common dir, once resolved.
     pub git_common: std::collections::HashMap<Uuid, PathBuf>,
+    /// Repositories whose git common dir is being looked up right now, so a
+    /// second trigger (a listing landing first, a reconcile) spawns no
+    /// duplicate `git rev-parse`.
+    pub common_lookups: HashSet<Uuid>,
     /// The one notice per run (D21) has been shown.
     failure_reported: bool,
     /// Set once `start` ran, so it runs once.
@@ -434,7 +438,9 @@ impl App {
             return;
         }
         for repo in self.state.repositories() {
-            if self.watch.git_common.contains_key(&repo.id) {
+            if self.watch.git_common.contains_key(&repo.id)
+                || !self.watch.common_lookups.insert(repo.id)
+            {
                 continue;
             }
             let repo_id = repo.id;

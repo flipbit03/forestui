@@ -240,8 +240,9 @@ reports those too, and forestui's own scans read the folders they watch
 trigger the next — an idle loop no frame would ever show. Every watch is non-recursive: the
 heartbeat directory (live scan), Claude's projects directory and the selected
 pane's session folders (session scan), each repository's git common dir, its
-`worktrees/` and every `worktrees/<name>/` (worktree scan — only `HEAD` and
-folders coming and going count; `index`, `logs/` and `*.lock` are noise), and
+`worktrees/` and every `worktrees/<name>/` (worktree scan — only `HEAD`,
+`gitdir`, `locked` and folders coming and going count; `index`, `logs/` and
+`*.lock` are noise), and
 each workspace's folder, its parent (the folder vanishing or returning) and
 its direct subfolders (a child becoming a repository; a plain file written in
 a workspace's root costs one `stat` and nothing more).
@@ -811,9 +812,11 @@ not persisted, so its shape is free.
 - **Sessions** include every transcript recorded at or below the workspace
   (`claude_session::get_sessions_under`: folders whose name extends the
   workspace's slug, kept only when the recorded `cwd` is inside, with a `/`
-  boundary). Anything done to one session — resume, refresh, rename, delete —
-  runs against the folder it was started in (`App::session_home`), which is
-  where Claude looks it up.
+  boundary). A resume starts in the folder the session was started in
+  (`App::session_home`), which is where Claude looks it up; refresh, rename
+  and delete find the transcript under the pane's own path
+  (`refresh_one_under`, `rename_session_under`, `delete_session_under`), so a
+  transcript filed under another folder is still reached.
 - **Live status is multi-owner.** A session counts for the deepest tracked
   repository or worktree holding it (as before) *and* every workspace that
   contains it, so a session in a repository inside a workspace lights both
