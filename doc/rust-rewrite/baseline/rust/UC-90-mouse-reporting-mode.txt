@@ -40,5 +40,5 @@
                                   │  │                                                                    │ Claude │ │ YOLO │ │ Opus ││
                                   │  │ claude: looking at the card layout now                             └────────┘ └──────┘ └──────┘│
                                   │  │ user: and then check it against the python build                     ┌────────┐ ┌─────┐ ┌─────┐│
- a Add  q Quit  w Add Worktree  e Editor  t Terminal  o Files  n Claude  y YOLO  d Delete  s Settings  r Refresh  A Archived
+ a Add  q Quit  w Add Worktree  e Editor  t Terminal  o Files  n Claude  y YOLO  d Remove  s Settings  r Refresh  A Archived
 [forestui-0:forestui-dev-<hhmm>*                                                                                "<host>" <clock>

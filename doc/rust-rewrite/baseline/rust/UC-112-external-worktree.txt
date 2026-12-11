@@ -73,8 +73,8 @@
                                   │
                                   │
                                   │
-                                  │                                            Resuming Claude in acme:api:2
+                                  │
                                   │                                            Detected worktree 'ext'
                                   │
- a Add  q Quit  e Editor  t Terminal  o Files  n Claude  y YOLO  d Delete  s Settings  r Refresh  A Archived
+ a Add  q Quit  e Editor  t Terminal  o Files  n Claude  y YOLO  d Remove  s Settings  r Refresh  A Archived
 [forestui-0:forestui-dev-<hhmm>* 1:edit|alpha:wt-a  2:term|alpha:wt-a  3:files|alpha:wt-a  4:claude|alpha:wt-a >"<host>" <clock>

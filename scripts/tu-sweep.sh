@@ -975,7 +975,9 @@ for i,l in enumerate(lines):
   assert UC-110 entry-kept "acme" "$(cfg "d['workspaces'][0]['name']")"
   click_workspace; await "Workspace: acme"; sleep 0.5
 
-  # UC-111: child repositories change live.
+  # UC-111: child repositories change live. UC-109's "Resuming" toast must
+  # have expired first, or this frame and UC-112's depend on timing.
+  sidebar_gone_within_screen 'Resuming Claude' 8000
   git -c init.defaultBranch=main init -q "$WS/infra"
   await "3 repositories inside" 3000
   assert UC-111 child-added "yes" "$(screen_has '3 repositories inside')"
