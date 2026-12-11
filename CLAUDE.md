@@ -277,12 +277,15 @@ a workspace's root costs one `stat` and nothing more).
 - **The cost of no timer:** a Claude that dies without its `SessionEnd`
   hook (a crash, `kill -9`) leaves its heartbeat file — and, in a forestui
   window, its shell and so its window — behind, and nothing on disk changes.
-  While it was working, the per-second screen check also runs a live scan,
-  so its badge drops within a second. While idle, it stays "live" until the
+  While any session forestui displays is working or waiting, the agent
+  engine re-checks liveness (a live scan) every 5s (`LIVENESS_CHECK`), so a
+  Claude that dies mid-turn — in a forestui window or anywhere else — loses
+  its badge within seconds. While idle, it stays "live" until the
   next heartbeat event, selection change, focus return or `r`, rather than
   ageing out within 10s. Resume re-checks the session's heartbeat before
-  offering to switch to its window: a claude pid that is dead (a crash) lets
-  the resume through, while one that is merely suspended (Ctrl-Z — its pane is
+  offering to switch to its window (`live::claude_gone`, which fails closed:
+  no file or a `ps` that could not run counts as alive): a claude pid that is
+  dead (a crash) lets the resume through, while one that is merely suspended (Ctrl-Z — its pane is
   at a shell, but `fg` can continue it) keeps the Switch offer, as does a
   session known only from its window stamp. Delete re-checks both tmux and
   the heartbeats before removing a transcript.

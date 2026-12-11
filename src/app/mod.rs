@@ -948,7 +948,7 @@ impl App {
             self.sort_visible_sessions();
             self.sessions_refreshing.clear();
             self.scan_sessions(&path);
-            self.scan_live_sessions();
+            self.request_live_scan();
             self.watch_sync();
             return;
         }
@@ -991,7 +991,7 @@ impl App {
         // A new selection has nothing of the old one's refreshes to wait for.
         self.sessions_refreshing.clear();
         self.scan_sessions(&path);
-        self.scan_live_sessions();
+        self.request_live_scan();
         // The selected pane's session folders are watched.
         self.watch_sync();
 
@@ -1171,7 +1171,10 @@ impl App {
             }
             AppEvent::WorkspaceScanFailed { id } => {
                 self.workspace_scans_in_flight.remove(&id);
-                self.workspace_rescan.remove(&id);
+                // A change asked for since still gets its look.
+                if self.workspace_rescan.remove(&id) {
+                    self.scan_workspace(id);
+                }
             }
             AppEvent::Fs(paths) => self.fold_fs(paths),
             AppEvent::FsLost(reason) => self.fold_fs_lost(reason),

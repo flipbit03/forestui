@@ -94,6 +94,12 @@ struct Applied {
 
 /// How often a working or waiting session's screen is read.
 const SCREEN_CHECK: Duration = Duration::from_secs(1);
+/// How often liveness is re-checked (a live scan: heartbeats against `ps`)
+/// while a session forestui displays is working or waiting. With no timer
+/// otherwise, this is what notices a Claude that died mid-turn without its
+/// `SessionEnd` hook — in a forestui window or anywhere else — whose files
+/// stay behind and change nothing.
+const LIVENESS_CHECK: Duration = Duration::from_secs(5);
 /// How often the view is re-read while anything could need a "seen"
 /// decision — focus changes are the one thing tmux does not push.
 const VIEW_POLL: Duration = Duration::from_secs(1);
@@ -179,6 +185,8 @@ pub struct Agents {
     /// so a switch back to it can be told from staying on it.
     own_viewed: bool,
     last_screen_check: Option<Instant>,
+    /// When liveness was last re-checked; see [`LIVENESS_CHECK`].
+    last_liveness_check: Option<Instant>,
     screen_in_flight: bool,
     last_view_poll: Option<Instant>,
     view_in_flight: bool,
@@ -731,6 +739,12 @@ impl App {
         {
             self.agents_check_screens();
         }
+        // While something displayed is working or waiting, a crash would go
+        // unnoticed: nothing on disk changes. Re-check liveness, slowly.
+        if due(self.agents.last_liveness_check, LIVENESS_CHECK) && self.agents_any_active() {
+            self.agents.last_liveness_check = Some(Instant::now());
+            self.request_live_scan();
+        }
         if self.agents.tracker.watching() && due(self.agents.last_view_poll, VIEW_POLL) {
             self.agents_refresh_view();
         }
@@ -774,6 +788,15 @@ impl App {
             .any(|indicator| indicator == Indicator::Working)
     }
 
+    /// Whether any live session forestui displays is working or waiting.
+    fn agents_any_active(&self) -> bool {
+        self.live_sessions.values().any(|live| {
+            self.agents.tracker.active(&live.session_id)
+                && (matches!(live.place, LivePlace::Window { .. })
+                    || self.agents.owners.contains_key(&live.session_id))
+        })
+    }
+
     fn agents_check_screens(&mut self) {
         let recent = |session: &str| {
             self.agents
@@ -807,12 +830,6 @@ impl App {
         let Some(generation) = self.agents.generation else {
             return;
         };
-        // Nothing re-checks liveness on a timer any more, and a Claude that
-        // dies without its SessionEnd hook in a forestui window leaves its
-        // shell — and so its window and heartbeat — behind. While a session
-        // is taken to be working its pane is read anyway; the live scan rides
-        // along, so a crash mid-turn drops the badge within a second.
-        self.request_live_scan();
         self.agents.screen_in_flight = true;
         self.agents.last_screen_check = Some(Instant::now());
         let tx = self.tx.clone();

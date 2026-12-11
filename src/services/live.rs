@@ -200,6 +200,36 @@ pub fn heartbeat_alive(session_id: &str) -> bool {
         .any(|beat| beat.session_id == session_id)
 }
 
+/// Whether the claude recorded in `session_id`'s heartbeat is *definitely*
+/// gone: the file names a pid, and `ps` ran and says that pid is not a
+/// claude. Everything else — no file, an unreadable one, a `ps` that could not
+/// run — is `false`, because the caller (the resume guard) would otherwise
+/// start a second Claude on a conversation that may still be running. Reads
+/// one file and runs one `ps`; it never sweeps.
+pub fn claude_gone(session_id: &str) -> bool {
+    let file = live_dir().join(format!("{session_id}.json"));
+    let Some(beat) = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Heartbeat>(&raw).ok())
+    else {
+        return false;
+    };
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-o", "comm=,args=", "-p", &beat.pid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.trim();
+    if line.is_empty() {
+        // `ps -p` prints nothing for a pid that does not exist.
+        return true;
+    }
+    let (comm, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    !looks_like_claude(comm, args.trim())
+}
+
 /// Every heartbeat whose process is still a running claude. Stale files —
 /// a crash skipped `SessionEnd`, or the pid was reused by something else —
 /// are swept here, so the directory never accumulates lies.
@@ -424,6 +454,12 @@ mod tests {
 
     /// A missing directory is the common case (plugin not installed, nothing
     /// ever ran) and must be silence, not an error.
+    #[test]
+    fn the_resume_guard_never_reads_no_heartbeat_as_gone() {
+        // No heartbeat file for this id: "could not tell" is not "gone".
+        assert!(!claude_gone("forestui-test-no-such-session"));
+    }
+
     #[test]
     fn a_missing_live_dir_reads_as_no_heartbeats() {
         assert!(

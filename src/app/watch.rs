@@ -611,6 +611,11 @@ impl App {
                 if let Some(watcher) = self.watch.watcher.as_mut() {
                     let _ = watcher.unwatch(path);
                 }
+                // notify drops the watches below it too; forget them as well,
+                // or the rewatch would think they are still in place.
+                self.watch
+                    .watched
+                    .retain(|watched| !watched.starts_with(path));
                 add(Refresh::Rewatch, &mut refreshes);
             }
             for refresh in classify(path, &targets) {
@@ -699,7 +704,7 @@ impl App {
         // A session folder that came back (or went) since the list landed.
         self.note_missing_homes();
         self.refresh_visible_sessions();
-        self.scan_live_sessions();
+        self.request_live_scan();
         self.scan_all_worktrees();
         self.scan_all_workspaces();
         self.resolve_git_common_dirs();

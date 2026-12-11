@@ -343,7 +343,7 @@ impl App {
                     // The window closed between the scan and the click; the
                     // next sweep drops its badge.
                     self.notify(format!("Window {window_name} is gone"), Severity::Warning);
-                    self.scan_live_sessions();
+                    self.request_live_scan();
                 }
             }
             ConfirmAction::ForceResume {
@@ -591,10 +591,7 @@ impl App {
                 // window stamp (no plugin) keeps the Switch offer.
                 let session_id = session.id.clone();
                 let had_heartbeat = !live.cwd.is_empty();
-                if !cfg!(test)
-                    && had_heartbeat
-                    && !crate::services::live::heartbeat_alive(&session_id)
-                {
+                if !cfg!(test) && had_heartbeat && crate::services::live::claude_gone(&session_id) {
                     self.request_live_scan();
                     return false;
                 }

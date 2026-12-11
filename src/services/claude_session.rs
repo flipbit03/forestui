@@ -540,12 +540,7 @@ pub fn session_dirs(path: &str, under: bool) -> Vec<PathBuf> {
 pub fn session_folder_names(path: &str, under: bool) -> (String, Option<String>) {
     let resolved = resolved_string(path);
     let own = claude_folder_name(&resolved);
-    let prefix = under.then(|| {
-        let mut prefix = format!("{}-", claude_slug(&resolved));
-        prefix.truncate(MAX_FOLDER_LEN);
-        prefix
-    });
-    (own, prefix)
+    (own, under.then(|| under_prefix(&resolved)))
 }
 
 /// [`peek_sessions`] for a workspace's listing ([`get_sessions_under`]).
@@ -576,10 +571,7 @@ pub fn is_within(cwd: &str, root: &str) -> bool {
 /// qualify), which is why each transcript's recorded `cwd` decides.
 fn under_dirs(base: &Path, resolved: &str) -> Vec<PathBuf> {
     let own = claude_folder_name(resolved);
-    let mut prefix = format!("{}-", claude_slug(resolved));
-    // A folder name past the limit is truncated and hashed, so only its
-    // first MAX_FOLDER_LEN characters can be compared.
-    prefix.truncate(MAX_FOLDER_LEN);
+    let prefix = under_prefix(resolved);
     let Ok(entries) = std::fs::read_dir(base) else {
         return Vec::new();
     };
@@ -595,6 +587,19 @@ fn under_dirs(base: &Path, resolved: &str) -> Vec<PathBuf> {
         .collect();
     dirs.sort();
     dirs
+}
+
+/// The prefix every project folder below `resolved` starts with: its slug
+/// and a `-`. For `/` that is just `-` — every project folder. A folder name
+/// past the limit is truncated and hashed, so only its first
+/// `MAX_FOLDER_LEN` characters can be compared.
+fn under_prefix(resolved: &str) -> String {
+    if resolved == "/" {
+        return "-".to_string();
+    }
+    let mut prefix = format!("{}-", claude_slug(resolved));
+    prefix.truncate(MAX_FOLDER_LEN);
+    prefix
 }
 
 /// Whether a transcript belongs under the workspace at `resolved`: recorded
@@ -2069,6 +2074,24 @@ mod tests {
         assert!(owned_transcript_under_in(&base, &s(&ws), "outsider").is_err());
         delete_session_under_in(&base, &s(&ws), "moved").unwrap();
         assert!(!folder(&ws).join("moved.jsonl").exists());
+    }
+
+    /// A workspace at `/` holds every project folder, and its own folder.
+    #[test]
+    fn a_workspace_at_the_root_lists_every_folder() {
+        assert_eq!(under_prefix("/"), "-");
+        assert!(under_prefix("/w/acme").starts_with("-w-acme-"));
+        let root = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(root.path()).unwrap();
+        let base = real.join("projects");
+        let proj = real.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        transcript(
+            &base.join(claude_folder_name(&proj.to_string_lossy())),
+            "deep",
+            &proj.to_string_lossy(),
+        );
+        assert_eq!(ids(sessions_under_in(&base, "/", 10)), ["deep"]);
     }
 
     #[test]

@@ -134,9 +134,12 @@ impl App {
             self.workspace_rescan.remove(&id);
             return;
         }
-        // The folder changed again while this scan ran: look once more.
+        // The folder changed again while this scan ran: this result is
+        // already old — a folder swapped in place reads as missing for an
+        // instant — so it is not applied; the newer scan decides.
         if self.workspace_rescan.remove(&id) {
             self.scan_workspace(id);
+            return;
         }
         match children {
             None => {
@@ -600,6 +603,47 @@ mod tests {
         if app.state.selection == Selection::None {
             assert!(app.workspace_root.is_none(), "the pane let go");
         }
+    }
+
+    /// A "missing" result that a newer scan has already superseded (a folder
+    /// swapped in place) is not applied: the queued scan decides.
+    #[tokio::test]
+    async fn a_superseded_missing_result_hides_nothing() {
+        let (_dir, mut app, id, _) = with_workspace();
+        app.workspace_scans_in_flight.insert(id);
+        app.workspace_rescan.insert(id);
+        app.fold_workspace_scanned(id, None);
+        assert!(!app.state.hidden_workspaces.contains(&id));
+        assert_eq!(
+            app.state.selection,
+            Selection::Workspace(id),
+            "selection kept"
+        );
+        assert!(
+            app.workspace_scans_in_flight.contains(&id),
+            "the newer scan runs"
+        );
+    }
+
+    /// While a displayed session works, the tick re-checks liveness: a Claude
+    /// that died mid-turn changes nothing on disk.
+    #[tokio::test]
+    async fn liveness_is_rechecked_while_an_agent_works() {
+        use crate::services::live::{LivePlace, LiveSession};
+        let (_dir, mut app, _, root) = with_workspace();
+        let mut live = LiveSession::new("w1", LivePlace::Elsewhere { pid: 1 });
+        live.cwd = root.to_string_lossy().to_string();
+        app.live_sessions.insert("w1".into(), live);
+        app.agents
+            .tracker
+            .observe("w1", crate::agent_status::AgentState::Working, 1, false);
+        app.agents_index_owners();
+        app.live_scan_in_flight = false;
+        app.agents_tick();
+        assert!(
+            app.live_scan_in_flight,
+            "a working agent elsewhere is re-checked"
+        );
     }
 
     /// A folder check that could not run hides nothing.
