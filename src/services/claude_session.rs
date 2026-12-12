@@ -459,8 +459,8 @@ fn sessions_in(base: &Path, path: &str, limit: usize) -> Vec<ClaudeSession> {
     // so re-reading every transcript would produce the same list — unless a
     // neighbour that shares the folder has appeared or gone since, which
     // changes whose transcripts are whose without touching any of them. The
-    // per-card refresh re-asks that every tick, so a list that did not would
-    // re-add every ten seconds a card the refresh keeps removing.
+    // per-card refresh re-asks that on every refresh, so a list that did not
+    // would re-add on every rescan a card the refresh keeps removing.
     let cached = cache()
         .lock()
         .ok()
@@ -506,6 +506,263 @@ fn sessions_in(base: &Path, path: &str, limit: usize) -> Vec<ClaudeSession> {
         );
     }
     sessions
+}
+
+// ------------------------------------------------------------- workspaces
+
+/// The cache key a workspace's "everything under it" listing is kept under,
+/// apart from the same path's own-folder listing. NUL cannot occur in a path.
+fn under_key(path: &str) -> String {
+    format!("\0under:{path}")
+}
+
+/// The folders that hold a pane's sessions right now, for the watcher: the
+/// path's own folder (and borrowed ones), or — `under`, for a workspace —
+/// every folder that could hold a session below it.
+pub fn session_dirs(path: &str, under: bool) -> Vec<PathBuf> {
+    let base = claude_projects_dir();
+    let resolved = resolved_string(path);
+    let mut dirs = if under {
+        under_dirs(&base, &resolved)
+    } else {
+        let mut dirs = vec![own_dir(&base, &resolved)];
+        dirs.extend(borrowed_dirs_in(&base, &resolved));
+        dirs
+    };
+    dirs.retain(|d| d.is_dir());
+    dirs.into_iter()
+        .map(|d| std::fs::canonicalize(&d).unwrap_or(d))
+        .collect()
+}
+
+/// The names a project folder created later must have to hold this pane's
+/// sessions: its own folder name, and for a workspace the `<slug>-` prefix.
+pub fn session_folder_names(path: &str, under: bool) -> (String, Option<String>) {
+    let resolved = resolved_string(path);
+    let own = claude_folder_name(&resolved);
+    (own, under.then(|| under_prefix(&resolved)))
+}
+
+/// Whether `cwd` (as Claude records it: resolved) is `root` or inside it. The
+/// `/` boundary keeps `/w/acme` from holding `/w/acme-other`.
+pub fn is_within(cwd: &str, root: &str) -> bool {
+    if root.is_empty() {
+        return false;
+    }
+    let root = root.trim_end_matches('/');
+    // `/` itself: every absolute path is within it.
+    if root.is_empty() {
+        return cwd.starts_with('/');
+    }
+    cwd == root
+        || cwd
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Every project folder that could hold a session recorded at `resolved` or
+/// below it: the path's own folder and every folder whose name extends its
+/// slug with a `-`. The match is lossy (`/w/acme-other` and `/w/acme.x` both
+/// qualify), which is why each transcript's recorded `cwd` decides.
+fn under_dirs(base: &Path, resolved: &str) -> Vec<PathBuf> {
+    let own = claude_folder_name(resolved);
+    let prefix = under_prefix(resolved);
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name == own || name.starts_with(&prefix))
+        })
+        .map(|entry| entry.path())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// The prefix every project folder below `resolved` starts with: its slug
+/// and a `-`. For `/` that is just `-` — every project folder. A folder name
+/// past the limit is truncated and hashed, so only its first
+/// `MAX_FOLDER_LEN` characters can be compared.
+fn under_prefix(resolved: &str) -> String {
+    if resolved == "/" {
+        return "-".to_string();
+    }
+    let mut prefix = format!("{}-", claude_slug(resolved));
+    prefix.truncate(MAX_FOLDER_LEN);
+    prefix
+}
+
+/// Whether a transcript belongs under the workspace at `resolved`: recorded
+/// at or below it, or — with no recorded directory to say otherwise — sitting
+/// in the workspace's own folder.
+fn under_owns(base: &Path, resolved: &str, file: &Path, cwd: Option<&str>) -> bool {
+    match cwd {
+        Some(cwd) => is_within(cwd, resolved),
+        None => file.parent() == Some(own_dir(base, resolved).as_path()),
+    }
+}
+
+/// Sessions started in the workspace folder or anywhere below it, newest
+/// first, capped at `limit` (issue #74 D15). Cached like
+/// [`get_sessions_for_path`]: an unchanged set of folders and transcripts is
+/// never re-parsed.
+fn sessions_under_in(base: &Path, path: &str, limit: usize) -> Vec<ClaudeSession> {
+    let resolved = resolved_string(path);
+    let dirs = under_dirs(base, &resolved);
+    let key = (under_key(path), limit);
+    let current = dirs
+        .iter()
+        .map(|dir| fingerprint(dir))
+        .fold((0, None), |(count, newest): Fingerprint, (more, theirs)| {
+            (count + more, newest.max(theirs))
+        });
+    if let Some(entry) = cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&key).cloned())
+        && entry.fingerprint == current
+    {
+        return entry.sessions;
+    }
+    let sessions = read_sessions_dirs(&dirs, limit, &|file, session| {
+        under_owns(base, &resolved, file, session.cwd.as_deref())
+    });
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert(
+            key,
+            CacheEntry {
+                fingerprint: current,
+                sessions: sessions.clone(),
+                elsewhere: Vec::new(),
+            },
+        );
+    }
+    sessions
+}
+
+/// [`refresh_one`] for a session listed under a workspace: found in any of
+/// the workspace's folders, and kept only while it is still recorded inside.
+pub fn refresh_one_under(path: &str, session_id: &str) -> Option<ClaudeSession> {
+    refresh_one_under_in(&claude_projects_dir(), path, session_id)
+}
+
+fn refresh_one_under_in(base: &Path, path: &str, session_id: &str) -> Option<ClaudeSession> {
+    let resolved = resolved_string(path);
+    let name = format!("{session_id}.jsonl");
+    let file = under_dirs(base, &resolved)
+        .into_iter()
+        .map(|dir| dir.join(&name))
+        .find(|file| file.exists())?;
+    let modified = std::fs::metadata(&file).and_then(|m| m.modified()).ok()?;
+    parse_cached(&file, modified)
+        .filter(|session| under_owns(base, &resolved, &file, session.cwd.as_deref()))
+}
+
+/// The transcript of `session_id` if it is listed under the workspace at
+/// `path` — found in any of its folders, the way [`sessions_under_in`]
+/// found it, and checked against the file itself before anything acts on it.
+fn owned_transcript_under_in(base: &Path, path: &str, session_id: &str) -> Result<PathBuf, String> {
+    let resolved = resolved_string(path);
+    let name = format!("{session_id}.jsonl");
+    let file = under_dirs(base, &resolved)
+        .into_iter()
+        .map(|dir| dir.join(&name))
+        .find(|file| file.exists())
+        .ok_or_else(|| "Session transcript no longer exists".to_string())?;
+    if !under_owns(base, &resolved, &file, recorded_cwd(&file).as_deref()) {
+        return Err("Session belongs to another directory".to_string());
+    }
+    Ok(file)
+}
+
+/// [`rename_session`] for a session listed under a workspace.
+pub fn rename_session_under(path: &str, session_id: &str, name: &str) -> Result<(), String> {
+    let file = owned_transcript_under_in(&claude_projects_dir(), path, session_id)?;
+    rename_transcript(&file, session_id, name)
+}
+
+/// [`delete_session`] for a session listed under a workspace.
+pub fn delete_session_under(path: &str, session_id: &str) -> Result<(), String> {
+    delete_session_under_in(&claude_projects_dir(), path, session_id)
+}
+
+fn delete_session_under_in(base: &Path, path: &str, session_id: &str) -> Result<(), String> {
+    let file = owned_transcript_under_in(base, path, session_id)?;
+    std::fs::remove_file(&file).map_err(|error| error.to_string())
+}
+
+/// The cache key a workspace's whole-tree listing is kept under.
+fn tree_key(path: &str) -> String {
+    format!("\0tree:{path}")
+}
+
+/// A workspace's whole tree (issue #74 R7): every session below its folder
+/// ([`sessions_under_in`]) and every session in each of `worktrees` — its
+/// repositories' worktrees, which live in the forest folder, outside it —
+/// newest first, capped at `limit`, pinned ones kept. Each part goes through
+/// its own fingerprint cache, so a transcript written in one folder re-reads
+/// that folder alone. The merged list is remembered for
+/// [`peek_sessions_tree`].
+pub fn get_sessions_tree_with_pins(
+    path: &str,
+    worktrees: &[String],
+    limit: usize,
+    pinned: &[String],
+) -> Vec<ClaudeSession> {
+    sessions_tree_in(&claude_projects_dir(), path, worktrees, limit, pinned)
+}
+
+/// [`get_sessions_tree_with_pins`] under a given projects directory.
+fn sessions_tree_in(
+    base: &Path,
+    path: &str,
+    worktrees: &[String],
+    limit: usize,
+    pinned: &[String],
+) -> Vec<ClaudeSession> {
+    let mut sessions = sessions_under_in(base, path, limit);
+    for worktree in worktrees {
+        for session in sessions_in(base, worktree, limit) {
+            if !sessions.iter().any(|s| s.id == session.id) {
+                sessions.push(session);
+            }
+        }
+    }
+    sort_sessions(&mut sessions, &[]);
+    sessions.truncate(limit);
+    for id in pinned {
+        if sessions.iter().any(|s| &s.id == id) {
+            continue;
+        }
+        let found = refresh_one_under_in(base, path, id)
+            .or_else(|| worktrees.iter().find_map(|w| refresh_one_in(base, w, id)));
+        if let Some(session) = found {
+            sessions.push(session);
+        }
+    }
+    sort_sessions(&mut sessions, pinned);
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert(
+            (tree_key(path), limit),
+            CacheEntry {
+                fingerprint: (0, None),
+                sessions: sessions.clone(),
+                elsewhere: Vec::new(),
+            },
+        );
+    }
+    sessions
+}
+
+/// The last whole-tree listing of a workspace, to paint before its scan
+/// lands.
+pub fn peek_sessions_tree(path: &str, limit: usize) -> Option<Vec<ClaudeSession>> {
+    peek_sessions(&tree_key(path), limit)
 }
 
 /// Re-read one transcript. `None` means it is gone or no longer has any
@@ -556,8 +813,8 @@ fn read_sessions_dirs(
 
     // Stat first, parse second. One real project directory holds 542 MB across
     // 51 transcripts, and parsing all of them to sort by their last message and
-    // then show five took 1.9 seconds — on a sweep that now runs every ten
-    // seconds. A transcript's mtime is its last activity, which is the same
+    // then show five took 1.9 seconds — on a rescan that runs whenever a
+    // transcript changes. A transcript's mtime is its last activity, the same
     // ordering, and costs a stat.
     let mut candidates: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
     for entry in entries.flatten() {
@@ -1788,6 +2045,160 @@ mod tests {
         });
         std::fs::write(&file, format!("{record}\n")).unwrap();
         file
+    }
+
+    /// A workspace lists every session recorded at or below it (issue #74
+    /// D15) — and not one from a sibling whose folder name merely extends
+    /// its slug, nor one recorded elsewhere under a matching folder.
+    #[test]
+    fn a_workspace_lists_sessions_from_every_folder_below_it() {
+        let root = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(root.path()).unwrap();
+        let base = real.join("projects");
+        let ws = real.join("acme");
+        let api = ws.join("api");
+        let deep = api.join("src");
+        let other = real.join("acme-other");
+        for dir in [&ws, &api, &deep, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let folder = |p: &Path| base.join(claude_folder_name(&p.to_string_lossy()));
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        transcript(&folder(&ws), "root", &s(&ws));
+        transcript(&folder(&api), "api", &s(&api));
+        transcript(&folder(&deep), "deep", &s(&deep));
+        transcript(&folder(&other), "sibling", &s(&other));
+        // Filed under the workspace's own folder name but recorded at the
+        // sibling: the recorded directory decides.
+        transcript(&folder(&ws), "misfiled", &s(&other));
+
+        let ws_path = s(&ws);
+        assert_eq!(
+            ids(sessions_under_in(&base, &ws_path, 10)),
+            ["api", "deep", "root"]
+        );
+        // A second call with nothing changed is answered from the cache.
+        assert_eq!(
+            peek_sessions(&under_key(&ws_path), 10).map(ids),
+            Some(vec!["api".into(), "deep".into(), "root".into()])
+        );
+        // The pane's own listing is untouched by the workspace mode: it
+        // keeps trusting its own folder, as it always has (`owns`).
+        assert_eq!(ids(sessions_in(&base, &ws_path, 10)), ["misfiled", "root"]);
+        // A pinned session is found in whichever folder below it sits.
+        assert!(refresh_one_under_in(&base, &ws_path, "deep").is_some());
+        assert!(refresh_one_under_in(&base, &ws_path, "sibling").is_none());
+    }
+
+    /// A workspace's list is its whole tree (issue #74 R7): sessions at its
+    /// root, in a plain subfolder, in a repository inside it and in that
+    /// repository's worktree — which lives in the forest, outside the
+    /// workspace — and none from a sibling folder; a pin is kept even past
+    /// the limit, wherever in the tree it sits.
+    #[test]
+    fn a_workspace_lists_its_whole_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(root.path()).unwrap();
+        let base = real.join("projects");
+        let ws = real.join("acme");
+        let api = ws.join("api");
+        let notes = ws.join("notes");
+        let feat = real.join("forest/acme/api/feat");
+        let other = real.join("acme-other");
+        for dir in [&ws, &api, &notes, &feat, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let folder = |p: &Path| base.join(claude_folder_name(&p.to_string_lossy()));
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        transcript(&folder(&ws), "root", &s(&ws));
+        transcript(&folder(&notes), "notes", &s(&notes));
+        transcript(&folder(&api), "api", &s(&api));
+        transcript(&folder(&feat), "feat", &s(&feat));
+        transcript(&folder(&other), "sibling", &s(&other));
+
+        let worktrees = vec![s(&feat)];
+        let found = ids(sessions_tree_in(&base, &s(&ws), &worktrees, 10, &[]));
+        assert_eq!(found, ["api", "feat", "notes", "root"]);
+        assert_eq!(
+            peek_sessions(&tree_key(&s(&ws)), 10).map(|v| v.len()),
+            Some(4),
+            "remembered for the next selection"
+        );
+
+        // Capped at the limit, but a pinned worktree session stays.
+        let capped: Vec<String> =
+            sessions_tree_in(&base, &s(&ws), &worktrees, 1, &["feat".to_string()])
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+        assert_eq!(
+            capped.first().map(String::as_str),
+            Some("feat"),
+            "{capped:?}"
+        );
+        assert!(
+            capped.len() <= 2,
+            "the newest one, plus the pin: {capped:?}"
+        );
+    }
+
+    /// Deleting from a workspace finds the transcript wherever the listing
+    /// did — even filed under another folder — and refuses one recorded
+    /// outside the workspace.
+    #[test]
+    fn a_workspace_session_is_found_where_it_was_listed() {
+        let root = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(root.path()).unwrap();
+        let base = real.join("projects");
+        let ws = real.join("acme");
+        let api = ws.join("api");
+        let other = real.join("acme-other");
+        for dir in [&ws, &api, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        let folder = |p: &Path| base.join(claude_folder_name(&p.to_string_lossy()));
+        // Recorded in `api`, but filed under the workspace root's folder (a
+        // relocated transcript): its own cwd's folder does not hold it.
+        transcript(&folder(&ws), "moved", &s(&api));
+        transcript(&folder(&ws), "outsider", &s(&other));
+        assert!(owned_transcript_in(&base, &s(&api), "moved").is_err());
+        assert!(owned_transcript_under_in(&base, &s(&ws), "moved").is_ok());
+        assert!(owned_transcript_under_in(&base, &s(&ws), "outsider").is_err());
+        delete_session_under_in(&base, &s(&ws), "moved").unwrap();
+        assert!(!folder(&ws).join("moved.jsonl").exists());
+    }
+
+    /// A workspace at `/` holds every project folder, and its own folder.
+    #[test]
+    fn a_workspace_at_the_root_lists_every_folder() {
+        assert_eq!(under_prefix("/"), "-");
+        assert!(under_prefix("/w/acme").starts_with("-w-acme-"));
+        let root = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(root.path()).unwrap();
+        let base = real.join("projects");
+        let proj = real.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        transcript(
+            &base.join(claude_folder_name(&proj.to_string_lossy())),
+            "deep",
+            &proj.to_string_lossy(),
+        );
+        assert_eq!(ids(sessions_under_in(&base, "/", 10)), ["deep"]);
+    }
+
+    #[test]
+    fn is_within_needs_a_path_boundary() {
+        assert!(is_within("/w/acme", "/w/acme"));
+        assert!(is_within("/w/acme/api", "/w/acme"));
+        assert!(is_within("/w/acme/api", "/w/acme/"));
+        assert!(!is_within("/w/acme-other", "/w/acme"));
+        assert!(!is_within("/w", "/w/acme"));
+        assert!(!is_within("/w/acme", ""));
+        assert!(
+            is_within("/w/acme", "/"),
+            "a workspace at / holds everything"
+        );
     }
 
     fn ids(sessions: Vec<ClaudeSession>) -> Vec<String> {

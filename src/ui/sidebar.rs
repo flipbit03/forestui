@@ -27,9 +27,16 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) -> Option<HoverReveal>
     // Always the resting border colour: `#sidebar { border-right: solid $border }`
     // had no focus rule, and focus is already legible from the cursor row, which
     // is the thing that actually moves.
+    // Lit while the pointer rests on it or drags it, so the divider reads
+    // as something to grab (issue #74 R13.4).
+    let divider = if app.divider_drag || app.hovered == Some(HitTarget::Divider) {
+        theme::accent()
+    } else {
+        theme::border()
+    };
     let block = Block::default()
         .borders(Borders::RIGHT)
-        .border_style(theme::border());
+        .border_style(divider);
     let inner = block.inner(tree_area);
     let status_area = block.inner(header_area);
     frame.render_widget(block, area);
@@ -38,7 +45,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) -> Option<HoverReveal>
 
     if app.rows.is_empty() {
         let lines = vec![
-            Line::from(Span::styled("No repositories", theme::muted())),
+            Line::from(Span::styled(
+                "No repositories or workspaces",
+                theme::muted(),
+            )),
             Line::from(Span::styled("Press [a] to add one", theme::muted())),
         ];
         frame.render_widget(Paragraph::new(lines), inner);
@@ -89,24 +99,22 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) -> Option<HoverReveal>
             HitTarget::SidebarRow(index),
         );
         // The twisty is pushed after the row so it wins the click: folding a
-        // repository away must not also select it. Two cells wide, matching
-        // the glyph and the space after it.
-        if matches!(
-            app.rows.get(index),
-            Some(SidebarRow::Repository {
-                has_worktrees: true,
-                ..
-            })
-        ) {
-            app.push_hit(
-                Rect {
-                    x: inner.x,
-                    y: inner.y + screen_row,
-                    width: TWISTY_WIDTH.min(inner.width),
-                    height: 1,
-                },
-                HitTarget::SidebarToggle(index),
-            );
+        // repository or workspace away must not also select it. Two cells
+        // wide, matching the glyph and the space after it, and indented with
+        // its row.
+        if let Some(indent) = app.rows.get(index).and_then(twisty_column) {
+            let x = inner.x.saturating_add(indent);
+            if x < inner.right() {
+                app.push_hit(
+                    Rect {
+                        x,
+                        y: inner.y + screen_row,
+                        width: TWISTY_WIDTH.min(inner.right() - x),
+                        height: 1,
+                    },
+                    HitTarget::SidebarToggle(index),
+                );
+            }
         }
     }
 
@@ -174,6 +182,46 @@ pub fn draw_hover_reveal(frame: &mut Frame, reveal: HoverReveal) {
 /// Cells the `▾`/`▸` twisty and its trailing space occupy.
 const TWISTY_WIDTH: u16 = 2;
 
+/// Columns one tree level indents its rows by (issue #74 R13.1).
+const INDENT: u16 = 2;
+
+/// What a workspace row draws after its twisty (issue #74 R13.1). Two columns
+/// wide by `unicode-width`. Only ever drawn here — never sent to tmux.
+pub const WORKSPACE_MARK: &str = "📁";
+
+/// Where a row's fold twisty starts, for a row that has one.
+fn twisty_column(row: &SidebarRow) -> Option<u16> {
+    match row {
+        SidebarRow::Repository {
+            has_worktrees: true,
+            depth,
+            ..
+        } => Some(u16::from(*depth) * INDENT),
+        SidebarRow::Workspace {
+            has_repositories: true,
+            ..
+        } => Some(0),
+        _ => None,
+    }
+}
+
+/// The blank a row at `depth` starts with.
+fn indent(depth: u8) -> String {
+    " ".repeat(usize::from(depth) * usize::from(INDENT))
+}
+
+/// `▼`/`▶`, the glyphs the Textual tree used — not the smaller `▾`/`▸`,
+/// which read as a different control beside them. A row with nothing to
+/// fold gets a blank of the same width, so every name still starts in the
+/// same column.
+fn twisty(foldable: bool, collapsed: bool) -> &'static str {
+    match (foldable, collapsed) {
+        (false, _) => "  ",
+        (true, false) => "▼ ",
+        (true, true) => "▶ ",
+    }
+}
+
 fn draw_gh_status(frame: &mut Frame, app: &App, area: Rect) {
     let style = match app.gh_status.as_str() {
         s if s.starts_with("ok") => Style::default().fg(theme::active().success),
@@ -219,7 +267,11 @@ fn row_icon(app: &App, row: &SidebarRow) -> Option<Icon> {
             }
             app.agent_glyph_for_rows(&ids)
         }
-        SidebarRow::Worktree { id, .. } => app.agent_glyph_for_rows(&[*id]),
+        // A workspace owns every session in its tree (issue #74 R7), folded
+        // or not, so its own id already summarizes all of them.
+        SidebarRow::Worktree { id, .. } | SidebarRow::Workspace { id, .. } => {
+            app.agent_glyph_for_rows(&[*id])
+        }
         _ => None,
     }
 }
@@ -254,18 +306,25 @@ fn row_line(row: &SidebarRow, icon: Option<Icon>) -> Line<'static> {
             name,
             has_worktrees,
             collapsed,
+            depth,
             ..
         } => {
-            // A repository with nothing under it gets a blank of the same width,
-            // so every name still starts in the same column.
-            // `▼`/`▶`, the glyphs the Textual tree used — not the smaller
-            // `▾`/`▸`, which read as a different control beside them.
-            let twisty = match (has_worktrees, collapsed) {
-                (false, _) => "  ",
-                (true, false) => "▼ ",
-                (true, true) => "▶ ",
-            };
-            let mut spans = vec![Span::styled(twisty, theme::muted())];
+            let lead = format!("{}{}", indent(*depth), twisty(*has_worktrees, *collapsed));
+            let mut spans = vec![Span::styled(lead, theme::muted())];
+            spans.extend(icon_spans(icon));
+            spans.push(Span::styled(name.clone(), theme::title()));
+            Line::from(spans)
+        }
+        SidebarRow::Workspace {
+            name,
+            has_repositories,
+            collapsed,
+            ..
+        } => {
+            let mut spans = vec![
+                Span::styled(twisty(*has_repositories, *collapsed), theme::muted()),
+                Span::styled(format!("{WORKSPACE_MARK} "), theme::muted()),
+            ];
             spans.extend(icon_spans(icon));
             spans.push(Span::styled(name.clone(), theme::title()));
             Line::from(spans)
@@ -274,10 +333,14 @@ fn row_line(row: &SidebarRow, icon: Option<Icon>) -> Line<'static> {
             name,
             branch,
             is_last,
+            depth,
             ..
         } => {
             let connector = if *is_last { "└─" } else { "├─" };
-            let mut spans = vec![Span::styled(format!("{connector} "), theme::primary())];
+            let mut spans = vec![Span::styled(
+                format!("{}{connector} ", indent(*depth)),
+                theme::primary(),
+            )];
             spans.extend(icon_spans(icon));
             spans.push(Span::styled(name.clone(), theme::primary()));
             if let Some(branch) = branch {
@@ -310,6 +373,7 @@ mod tests {
             name: "wt-two".into(),
             branch: Some("release-2".into()),
             is_last: true,
+            depth: 0,
         };
         let rendered = format!("{:?}", row_to_item(&row, None, false));
         // The Textual build lost this to console-markup parsing; assert it survives.
@@ -327,6 +391,7 @@ mod tests {
             name: "wt-two".into(),
             branch: None,
             is_last: true,
+            depth: 0,
         };
         let rendered: String = row_line(&row, None)
             .spans
@@ -347,6 +412,7 @@ mod tests {
             name: "wt-two".into(),
             branch: None,
             is_last: false,
+            depth: 0,
         };
         let line = row_line(
             &row,

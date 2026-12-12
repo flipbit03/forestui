@@ -200,6 +200,47 @@ pub fn heartbeat_alive(session_id: &str) -> bool {
         .any(|beat| beat.session_id == session_id)
 }
 
+/// Whether the claude recorded in `session_id`'s heartbeat is *definitely*
+/// gone: the file names a pid, and `ps` ran and says that pid is not a
+/// claude. Everything else — no file, an unreadable one, a `ps` that could not
+/// run — is `false`, because the caller (the resume guard) would otherwise
+/// start a second Claude on a conversation that may still be running. Reads
+/// one file and runs one `ps`; it never sweeps.
+pub fn claude_gone(session_id: &str) -> bool {
+    let file = live_dir().join(format!("{session_id}.json"));
+    let Some(beat) = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Heartbeat>(&raw).ok())
+    else {
+        return false;
+    };
+    // One column per call, as `alive_claude_pids` reads them: macOS prints
+    // `comm` as a full path, which may hold spaces, so one line holding both
+    // could not be split reliably.
+    let pid = beat.pid.to_string();
+    let column = |field: &str| -> Option<String> {
+        let output = std::process::Command::new("ps")
+            .args(["-o", &format!("{field}="), "-p", &pid])
+            .output()
+            .ok()?;
+        // A `ps` that complained (one that does not know these options)
+        // said nothing about the pid — "could not tell", not "gone". (A pid
+        // that does not exist only sets the exit status.)
+        output
+            .stderr
+            .is_empty()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let (Some(comm), Some(args)) = (column("comm"), column("args")) else {
+        return false;
+    };
+    if comm.is_empty() {
+        // `ps -p` prints nothing for a pid that does not exist.
+        return true;
+    }
+    !looks_like_claude(&comm, &args)
+}
+
 /// Every heartbeat whose process is still a running claude. Stale files —
 /// a crash skipped `SessionEnd`, or the pid was reused by something else —
 /// are swept here, so the directory never accumulates lies.
@@ -422,6 +463,13 @@ mod tests {
         );
     }
 
+    /// No heartbeat file for a session: "could not tell" is not "gone", so
+    /// the resume guard keeps its Switch offer.
+    #[test]
+    fn the_resume_guard_never_reads_no_heartbeat_as_gone() {
+        assert!(!claude_gone("forestui-test-no-such-session"));
+    }
+
     /// A missing directory is the common case (plugin not installed, nothing
     /// ever ran) and must be silence, not an error.
     #[test]
@@ -491,7 +539,19 @@ mod tests {
                 Some(pane) => cmd.env("TMUX_PANE", pane),
                 None => cmd.env_remove("TMUX_PANE"),
             };
-            let mut child = cmd.spawn().expect("the script runs");
+            // Another test thread forking while this one had a script open
+            // for writing leaves the file busy for an instant (ETXTBSY);
+            // that is the test harness racing itself, so wait it out.
+            let mut child = (0..50)
+                .find_map(|_| match cmd.spawn() {
+                    Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        None
+                    }
+                    other => Some(other),
+                })
+                .expect("the script stayed busy")
+                .expect("the script runs");
             use std::io::Write;
             child
                 .stdin

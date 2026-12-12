@@ -11,9 +11,11 @@ pub mod agents;
 pub mod detail;
 mod keys;
 mod mouse;
+pub(crate) mod watch;
+mod workspaces;
 
 pub use detail::{Action, DetailItem, Field};
-pub use keys::BINDINGS;
+pub use keys::bindings_for;
 pub use mouse::{Direction, Hit, HitTarget, ModalClick, ScrollbarGeom};
 
 use crate::event::{AppEvent, DetailMeta, EventTx, Severity};
@@ -28,15 +30,13 @@ use uuid::Uuid;
 /// Textual's `App.NOTIFICATION_TIMEOUT`, which every `notify()` here inherited.
 pub const NOTIFICATION_TTL: Duration = Duration::from_secs(5);
 pub const ISSUE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
-/// How often every repository is re-checked against `git worktree list`, so
-/// worktrees created or removed outside forestui (an agent's `git worktree
-/// add`, a manual remove) converge into the sidebar without being asked for.
-pub const WORKTREE_SCAN_INTERVAL: Duration = Duration::from_secs(30);
-/// How often the session list is re-scanned while forestui is just sitting
-/// there. Frequent because a conversation in another window moves constantly,
-/// and affordable because an unchanged transcript is never re-parsed. The
-/// per-card refresh does *not* run on this timer — see `App::on_tick`.
-pub const SESSION_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+/// The longest a session's Resume shuts out a second one; see
+/// [`App::resumes_in_flight`]. The hold normally ends sooner, the moment the
+/// live map shows the resumed session.
+pub const RESUME_GAP: Duration = Duration::from_secs(30);
+/// How often the live map is re-checked under tmux older than 3.2, which
+/// pushes no window notices (everywhere else nothing re-checks it on a timer).
+pub const LEGACY_LIVE_SCAN: Duration = Duration::from_secs(10);
 pub const SESSION_LIMIT: usize = 5;
 pub const ISSUE_LIMIT: usize = 10;
 /// Lines the detail pane moves per wheel notch, matching Textual's
@@ -74,6 +74,8 @@ pub enum SidebarRow {
         /// not grow a twisty that would do nothing.
         has_worktrees: bool,
         collapsed: bool,
+        /// 0 at the top level, 1 inside a workspace (issue #74 R1).
+        depth: u8,
     },
     Worktree {
         repo_id: Uuid,
@@ -85,6 +87,16 @@ pub enum SidebarRow {
         /// is what gets truncated, leaving every row ending in `[feat/doc-impro`.
         branch: Option<String>,
         is_last: bool,
+        /// Its repository's depth: 0 at the top level, 1 inside a workspace.
+        depth: u8,
+    },
+    /// A tracked plain folder (issue #74). Folds open onto the repositories
+    /// directly inside it (R1).
+    Workspace {
+        id: Uuid,
+        name: String,
+        has_repositories: bool,
+        collapsed: bool,
     },
     ArchivedHeader,
     ArchivedWorktree {
@@ -96,11 +108,17 @@ pub enum SidebarRow {
 }
 
 impl SidebarRow {
-    pub fn ids(&self) -> Option<(Uuid, Option<Uuid>)> {
+    /// What selecting this row selects; `None` for a header.
+    pub fn selection(&self) -> Option<crate::models::Selection> {
+        use crate::models::Selection;
         match self {
-            SidebarRow::Repository { id, .. } => Some((*id, None)),
+            SidebarRow::Repository { id, .. } => Some(Selection::Repository(*id)),
             SidebarRow::Worktree { repo_id, id, .. }
-            | SidebarRow::ArchivedWorktree { repo_id, id, .. } => Some((*repo_id, Some(*id))),
+            | SidebarRow::ArchivedWorktree { repo_id, id, .. } => Some(Selection::Worktree {
+                repo: *repo_id,
+                worktree: *id,
+            }),
+            SidebarRow::Workspace { id, .. } => Some(Selection::Workspace(*id)),
             SidebarRow::ArchivedHeader => None,
         }
     }
@@ -148,13 +166,52 @@ pub struct App {
     /// concurrent duplicate fetches for identical results.
     issues_in_flight: std::collections::HashSet<String>,
     sessions_in_flight: std::collections::HashSet<String>,
+    /// Each workspace's child repositories from its last scan (issue #74
+    /// D12); absent while the first scan runs.
+    pub workspace_children: std::collections::HashMap<Uuid, Vec<String>>,
+    /// Workspaces with a folder scan already running.
+    workspace_scans_in_flight: std::collections::HashSet<Uuid>,
+    /// Scans asked for while one for the same target was already running.
+    /// Nothing re-checks on a timer any more, so a change that lands mid-scan
+    /// must queue one more scan rather than be dropped by the in-flight guard
+    /// — the last event of a burst would otherwise be lost for good.
+    sessions_rescan: std::collections::HashSet<String>,
+    /// forestui's own worktree creates still running, per repository. Their
+    /// scans wait (queued in `worktree_rescan`) until the create has folded.
+    pub(super) creates_in_flight: std::collections::HashMap<Uuid, usize>,
+    /// Sessions whose Resume was checked or started and whose new Claude the
+    /// live map does not show yet. A second Resume of one of them is ignored:
+    /// until the new Claude reports, nothing else would stop another Claude
+    /// starting on the same conversation. The hold ends when a live scan
+    /// shows the session (the normal guard takes over: Switch to it), or at
+    /// `RESUME_GAP` at the latest — a Claude that never came up frees it.
+    pub(super) resumes_in_flight: std::collections::HashMap<String, Instant>,
+    /// The window a resumed session's crashed Claude left behind, per held
+    /// session: the live map keeps showing the session there until the new
+    /// Claude reports, so that sighting must not release the hold.
+    pub(super) resume_stale_windows: std::collections::HashMap<String, String>,
+    /// Sessions whose "is its Claude gone?" check is running. A second
+    /// Resume meanwhile is ignored — independently of the hold above, which
+    /// a live scan may release while the check runs.
+    pub(super) resume_checks: std::collections::HashSet<String>,
+    /// When the legacy-tmux liveness check last ran; see `LEGACY_LIVE_SCAN`.
+    last_legacy_live_scan: Option<Instant>,
+    worktree_rescan: std::collections::HashSet<Uuid>,
+    workspace_rescan: std::collections::HashSet<Uuid>,
+    /// For the selected workspace: its resolved root, and the listed
+    /// sessions whose folder no longer exists — worked out when the list
+    /// changes, never while drawing, which must not touch the disk.
+    pub workspace_root: Option<std::path::PathBuf>,
+    /// The selected workspace's repository worktrees, resolved the way
+    /// Claude records a `cwd`, with the label their cards carry (`api:feat`).
+    /// Worked out on selection so drawing never touches the disk.
+    pub workspace_worktree_labels: Vec<(std::path::PathBuf, String)>,
+    pub missing_homes: std::collections::HashSet<String>,
+    /// The filesystem watcher and what it watches (`app/watch.rs`).
+    pub(crate) watch: watch::WatchState,
     /// Repositories with a `git worktree list` scan already running — the same
     /// duplicate-work guard as above, keyed by repository.
     worktree_scans_in_flight: std::collections::HashSet<Uuid>,
-    /// When the last periodic worktree sweep started.
-    last_worktree_scan: Instant,
-    /// When the last periodic session refresh started.
-    last_session_refresh: Instant,
     /// Session ids being re-read right now. Each one draws a spinner on its own
     /// card, so a slow transcript is visibly working rather than silently old.
     pub sessions_refreshing: std::collections::HashSet<String>,
@@ -203,6 +260,24 @@ pub struct App {
     /// one the pointer is over rather than to whichever one has focus.
     pub sidebar_rect: ratatui::layout::Rect,
     pub detail_rect: ratatui::layout::Rect,
+    /// Both panes together, for the divider's arithmetic.
+    pub body_rect: ratatui::layout::Rect,
+    /// The sidebar width chosen by dragging the divider (issue #74 R12),
+    /// live while a drag is under way; `settings.sidebar_width` is what was
+    /// last saved.
+    pub sidebar_width: u16,
+    /// A drag of the divider is under way.
+    pub divider_drag: bool,
+    /// The drag under way has moved the divider from where it was drawn:
+    /// only then does its release save — a plain click on it must not save
+    /// a width clamped by a narrow terminal.
+    pub divider_moved: bool,
+    /// At the press: the width drawn and the width chosen. A release with no
+    /// move puts the chosen one back, so widening the terminal later still
+    /// brings it back.
+    pub divider_grab: Option<(u16, u16)>,
+    /// When the divider was last pressed, to tell a double-click.
+    pub divider_last_press: Option<Instant>,
 
     /// First visible line of the detail pane.
     pub detail_scroll: u16,
@@ -256,6 +331,7 @@ impl App {
 
     /// Build an app around explicit state instead of reading disk.
     pub fn with_state(tx: EventTx, state: AppState, settings: Settings) -> Self {
+        let sidebar_width = settings.sidebar_width;
         // The renderers read the active theme from the global; activate the
         // saved one before the first frame so launch never flashes the default.
         // `theme_name` carries the chosen slug — not `theme`, the inert
@@ -285,8 +361,20 @@ impl App {
             issues_in_flight: std::collections::HashSet::new(),
             sessions_in_flight: std::collections::HashSet::new(),
             worktree_scans_in_flight: std::collections::HashSet::new(),
-            last_worktree_scan: Instant::now(),
-            last_session_refresh: Instant::now(),
+            workspace_children: std::collections::HashMap::new(),
+            workspace_scans_in_flight: std::collections::HashSet::new(),
+            sessions_rescan: std::collections::HashSet::new(),
+            creates_in_flight: std::collections::HashMap::new(),
+            resumes_in_flight: std::collections::HashMap::new(),
+            resume_stale_windows: std::collections::HashMap::new(),
+            resume_checks: std::collections::HashSet::new(),
+            last_legacy_live_scan: None,
+            worktree_rescan: std::collections::HashSet::new(),
+            workspace_rescan: std::collections::HashSet::new(),
+            workspace_root: None,
+            workspace_worktree_labels: Vec::new(),
+            missing_homes: std::collections::HashSet::new(),
+            watch: watch::WatchState::default(),
             sessions_refreshing: std::collections::HashSet::new(),
             live_sessions: std::collections::HashMap::new(),
             live_scan_in_flight: false,
@@ -299,6 +387,12 @@ impl App {
             pointer: None,
             redraw: true,
             sidebar_rect: ratatui::layout::Rect::default(),
+            body_rect: ratatui::layout::Rect::default(),
+            sidebar_width,
+            divider_drag: false,
+            divider_moved: false,
+            divider_grab: None,
+            divider_last_press: None,
             detail_rect: ratatui::layout::Rect::default(),
             detail_scroll: 0,
             detail_follow_focus: true,
@@ -385,16 +479,23 @@ impl App {
             // the flag exists for people whose prefix key it is eating.
             tmux::release_stranded_focus_events();
         }
-        if self.state.selection.repository_id.is_none()
-            && let Some(first) = self.state.repositories().first()
-        {
-            let id = first.id;
-            self.state.select_repository(id);
+        if self.state.selection == crate::models::Selection::None {
+            if let Some(first) = self.state.repositories().first() {
+                let id = first.id;
+                self.state.select_repository(id);
+            } else {
+                let first = self.state.visible_workspaces().next().map(|w| w.id);
+                if let Some(id) = first {
+                    self.state.select_workspace(id);
+                }
+            }
             self.rebuild_rows();
             self.sync_sidebar_index();
         }
+        self.watch_start();
         self.reload_detail();
         self.scan_all_worktrees();
+        self.scan_all_workspaces();
         self.load_gh_status();
         if self.self_update {
             self.check_for_update();
@@ -450,6 +551,7 @@ impl App {
         // One scan per path at a time: bouncing across the sidebar must not
         // stack duplicate directory walks for content the cache already shows.
         if !self.sessions_in_flight.insert(path.to_string()) {
+            self.sessions_rescan.insert(path.to_string());
             return;
         }
         let tx = self.tx.clone();
@@ -458,9 +560,29 @@ impl App {
         // Cloned here so the task needs nothing from state: pins are the app's
         // to own, the scan only honours them.
         let pinned = self.state.pinned_for(path);
+        // A workspace lists its whole tree: every session started anywhere
+        // inside it, and every one in its repositories' worktrees (issue #74
+        // R7), which live outside its folder.
+        let under = self.is_workspace_path(path);
+        let worktrees = self
+            .state
+            .workspaces()
+            .iter()
+            .find(|w| w.path == path)
+            .map(|w| self.workspace_worktree_paths(w.id))
+            .unwrap_or_default();
         tokio::spawn(async move {
             let sessions = tokio::task::spawn_blocking(move || {
-                claude_session::get_sessions_with_pins(&session_path, SESSION_LIMIT, &pinned)
+                if under {
+                    claude_session::get_sessions_tree_with_pins(
+                        &session_path,
+                        &worktrees,
+                        SESSION_LIMIT,
+                        &pinned,
+                    )
+                } else {
+                    claude_session::get_sessions_with_pins(&session_path, SESSION_LIMIT, &pinned)
+                }
             })
             .await
             .ok();
@@ -485,6 +607,16 @@ impl App {
                 .unwrap_or_default();
             tx.send(AppEvent::LiveSessions { sessions });
         });
+    }
+
+    /// A live scan now, or right after the one already running — a heartbeat
+    /// written mid-scan must not be lost to the in-flight guard.
+    pub(super) fn request_live_scan(&mut self) {
+        if self.live_scan_in_flight {
+            self.agents.rescan = true;
+        } else {
+            self.scan_live_sessions();
+        }
     }
 
     /// Which session card the focused detail control belongs to, if any.
@@ -576,17 +708,31 @@ impl App {
         let Some(sessions) = self.sessions.as_ref() else {
             return;
         };
-        for id in sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>() {
+        // A workspace's cards are found the way its list was: in any folder
+        // below it, so a transcript not filed under its own cwd's folder is
+        // not dropped by the refresh and re-added by the next scan — and a
+        // card from a repository's worktree at that worktree.
+        let scopes: Vec<(String, String, bool)> = sessions
+            .iter()
+            .map(|s| {
+                let (scope, under) = self.session_scope(&path, s);
+                (s.id.clone(), scope, under)
+            })
+            .collect();
+        for (id, read_path, under) in scopes {
             if !self.sessions_refreshing.insert(id.clone()) {
                 continue;
             }
             let tx = self.tx.clone();
-            let read_path = path.clone();
             let read_id = id.clone();
             let event_path = path.clone();
             tokio::spawn(async move {
                 let session = tokio::task::spawn_blocking(move || {
-                    claude_session::refresh_one(&read_path, &read_id)
+                    if under {
+                        claude_session::refresh_one_under(&read_path, &read_id)
+                    } else {
+                        claude_session::refresh_one(&read_path, &read_id)
+                    }
                 })
                 .await
                 .ok()
@@ -601,8 +747,8 @@ impl App {
     }
 
     /// Reconcile every repository against `git worktree list`. One cheap git
-    /// subprocess per repository, so this runs on startup, on tmux focus
-    /// return, and on the periodic sweep.
+    /// subprocess per repository: startup, focus return, `r`, and whenever a
+    /// repository's git admin folder changes (`app/watch.rs`).
     fn scan_all_worktrees(&mut self) {
         let ids: Vec<Uuid> = self.state.repositories().iter().map(|r| r.id).collect();
         for id in ids {
@@ -618,7 +764,10 @@ impl App {
         let Some(repo) = self.state.find_repository(repo_id) else {
             return;
         };
-        if !self.worktree_scans_in_flight.insert(repo_id) {
+        if self.creates_in_flight.contains_key(&repo_id)
+            || !self.worktree_scans_in_flight.insert(repo_id)
+        {
+            self.worktree_rescan.insert(repo_id);
             return;
         }
         let source = repo.source_path.clone();
@@ -695,44 +844,60 @@ impl App {
 
     pub fn rebuild_rows(&mut self) {
         let mut rows = Vec::new();
-        for repo in self.state.repositories() {
-            let active = repo.active_worktrees();
-            rows.push(SidebarRow::Repository {
-                id: repo.id,
-                name: repo.name.clone(),
-                has_worktrees: !active.is_empty(),
-                collapsed: self.collapsed.contains(&repo.id),
+        let top: Vec<&crate::models::Repository> = self.state.top_level_repositories().collect();
+        for repo in top {
+            self.push_repository_rows(&mut rows, repo, 0);
+        }
+
+        // Workspaces follow every top-level repository and its worktrees,
+        // ahead of the archived section, each folding open onto the
+        // repositories inside it (issue #74 R1); a workspace whose folder is
+        // missing is hidden with its whole subtree.
+        for workspace in self.state.visible_workspaces() {
+            let repos = self.state.repositories_in(workspace.id);
+            let collapsed = self.collapsed.contains(&workspace.id);
+            rows.push(SidebarRow::Workspace {
+                id: workspace.id,
+                name: workspace.name.clone(),
+                has_repositories: !repos.is_empty(),
+                collapsed,
             });
-            if self.collapsed.contains(&repo.id) {
+            if collapsed {
                 continue;
             }
-            let last_index = active.len().saturating_sub(1);
-            for (index, worktree) in active.iter().enumerate() {
-                rows.push(SidebarRow::Worktree {
-                    repo_id: repo.id,
-                    id: worktree.id,
-                    name: worktree.name.clone(),
-                    branch: informative_branch(
-                        &worktree.branch,
-                        &worktree.name,
-                        &self.settings.branch_prefix,
-                    ),
-                    is_last: index == last_index,
-                });
+            for repo in repos {
+                self.push_repository_rows(&mut rows, repo, 1);
             }
         }
 
         if self.state.show_archived && self.state.has_archived_worktrees() {
+            let header = rows.len();
             rows.push(SidebarRow::ArchivedHeader);
             for repo in self.state.repositories() {
+                // A repository the tree hides (gone, or in a workspace whose
+                // folder is gone) hides its archived worktrees too.
+                let hidden = self.state.hidden_repositories.contains(&repo.id)
+                    || self
+                        .state
+                        .workspace_of(repo)
+                        .is_some_and(|w| self.state.hidden_workspaces.contains(&w.id));
+                if hidden {
+                    continue;
+                }
                 for worktree in repo.archived_worktrees() {
                     rows.push(SidebarRow::ArchivedWorktree {
                         repo_id: repo.id,
                         id: worktree.id,
                         name: worktree.name.clone(),
-                        repo_name: repo.name.clone(),
+                        // `acme:api`, so two workspaces' `api` tell apart.
+                        repo_name: self.state.repository_label(repo),
                     });
                 }
+            }
+            // Every archived worktree hidden with its repository: no header
+            // over an empty section.
+            if rows.len() == header + 1 {
+                rows.pop();
             }
         }
 
@@ -747,15 +912,49 @@ impl App {
         }
     }
 
+    /// A repository's row and, unless it is folded shut, its worktrees'.
+    fn push_repository_rows(
+        &self,
+        rows: &mut Vec<SidebarRow>,
+        repo: &crate::models::Repository,
+        depth: u8,
+    ) {
+        let active = repo.active_worktrees();
+        rows.push(SidebarRow::Repository {
+            id: repo.id,
+            name: repo.name.clone(),
+            has_worktrees: !active.is_empty(),
+            collapsed: self.collapsed.contains(&repo.id),
+            depth,
+        });
+        if self.collapsed.contains(&repo.id) {
+            return;
+        }
+        let last_index = active.len().saturating_sub(1);
+        for (index, worktree) in active.iter().enumerate() {
+            rows.push(SidebarRow::Worktree {
+                repo_id: repo.id,
+                id: worktree.id,
+                name: worktree.name.clone(),
+                branch: informative_branch(
+                    &worktree.branch,
+                    &worktree.name,
+                    &self.settings.branch_prefix,
+                ),
+                is_last: index == last_index,
+                depth,
+            });
+        }
+    }
+
     /// Move the sidebar cursor onto whatever is currently selected.
     fn sync_sidebar_index(&mut self) {
         let selection = self.state.selection;
-        if let Some(index) = self.rows.iter().position(|row| match row.ids() {
-            Some((repo_id, worktree_id)) => {
-                selection.repository_id == Some(repo_id) && selection.worktree_id == worktree_id
-            }
-            None => false,
-        }) {
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| row.selection() == Some(selection))
+        {
             self.sidebar_index = index;
         }
     }
@@ -780,15 +979,23 @@ impl App {
         let Some(row) = self.rows.get(self.sidebar_index).cloned() else {
             return;
         };
-        match row.ids() {
-            Some((repo_id, Some(worktree_id))) => self.state.select_worktree(repo_id, worktree_id),
-            Some((repo_id, None)) => self.state.select_repository(repo_id),
-            None => return,
+        match row.selection() {
+            Some(crate::models::Selection::Worktree { repo, worktree }) => {
+                self.state.select_worktree(repo, worktree)
+            }
+            Some(crate::models::Selection::Repository(repo)) => self.state.select_repository(repo),
+            Some(crate::models::Selection::Workspace(id)) => {
+                self.state.select_workspace(id);
+                self.reload_detail();
+                self.scan_workspace(id);
+                return;
+            }
+            _ => return,
         }
         self.reload_detail();
         // Landing on a repository (or one of its worktrees) is the moment its
         // tree should be fresh — an agent may have added one since last look.
-        if let Some(repo_id) = self.state.selection.repository_id {
+        if let Some(repo_id) = self.state.selection.repository_id() {
             self.scan_worktrees(repo_id);
         }
     }
@@ -821,12 +1028,17 @@ impl App {
         self.drawn_items.clear();
         // A create-from-issue flow belongs to the selection that started it.
         self.pending_issue = None;
+        // So does what a workspace pane worked out about its sessions — even
+        // when the new selection is nothing at all.
+        self.workspace_root = None;
+        self.missing_homes.clear();
 
         let Some(path) = self.state.selected_path() else {
             self.meta = DetailMeta::default();
             return;
         };
         let is_repository = self.state.selection.is_repository();
+        let is_workspace = self.state.selection.is_workspace();
 
         // Reset the rename fields whenever the selected worktree changes.
         if let Some((_repo, worktree)) = self.state.selected_worktree() {
@@ -844,6 +1056,21 @@ impl App {
             path_exists: crate::util::path_exists(&path),
             ..DetailMeta::default()
         };
+
+        self.workspace_root = is_workspace.then(|| crate::state::resolve(&path));
+        self.refresh_workspace_labels();
+        if is_workspace {
+            // No git header for a workspace: asking git about a plain folder
+            // would answer for whatever repository happens to contain it.
+            self.sessions = claude_session::peek_sessions_tree(&path, SESSION_LIMIT);
+            self.note_missing_homes();
+            self.sort_visible_sessions();
+            self.sessions_refreshing.clear();
+            self.scan_sessions(&path);
+            self.request_live_scan();
+            self.watch_sync();
+            return;
+        }
 
         let tx = self.tx.clone();
         let meta_path = path.clone();
@@ -883,7 +1110,9 @@ impl App {
         // A new selection has nothing of the old one's refreshes to wait for.
         self.sessions_refreshing.clear();
         self.scan_sessions(&path);
-        self.scan_live_sessions();
+        self.request_live_scan();
+        // The selected pane's session folders are watched.
+        self.watch_sync();
 
         if is_repository {
             match github::peek_issues(&path) {
@@ -965,6 +1194,17 @@ impl App {
     /// paints nothing at all rather than ten frames a second.
     fn on_tick(&mut self) {
         self.spinner_index = self.spinner_index.wrapping_add(1);
+        // tmux older than 3.2 has no control connection, so no window-close
+        // or windows-changed notice ever arrives: there, and only there, the
+        // live map is re-checked on a slow timer as it always was.
+        if crate::services::tmux_control::legacy()
+            && self
+                .last_legacy_live_scan
+                .is_none_or(|at| at.elapsed() >= LEGACY_LIVE_SCAN)
+        {
+            self.last_legacy_live_scan = Some(Instant::now());
+            self.request_live_scan();
+        }
         if self.issue_spinner_visible() || !self.sessions_refreshing.is_empty() {
             self.redraw = true;
         }
@@ -990,28 +1230,10 @@ impl App {
             self.redraw = true;
         }
 
-        if self.last_worktree_scan.elapsed() >= WORKTREE_SCAN_INTERVAL {
-            self.last_worktree_scan = Instant::now();
-            // No repaint here: a sweep that changes nothing stays invisible,
-            // and one that does pays for its own when the fold lands.
-            self.scan_all_worktrees();
-        }
-
-        if self.last_session_refresh.elapsed() >= SESSION_REFRESH_INTERVAL {
-            self.last_session_refresh = Instant::now();
-            // The directory walk only — not the per-card refresh. A cached scan
-            // costs a fraction of a millisecond and repaints nothing when it
-            // finds nothing, whereas the per-card pass raises a spinner on
-            // every card, and one that clears before the next frame is a
-            // flicker every ten seconds with nothing to wait for.
-            if let Some(path) = self.state.selected_path() {
-                self.scan_sessions(&path);
-            }
-            // The live map ages the same way: a window closed in another tab
-            // should drop its badge without being asked. Its fold repaints
-            // only on change, so the common no-change sweep stays free.
-            self.scan_live_sessions();
-        }
+        self.watch_tick();
+        // Worktrees, sessions and live sessions are not re-checked here: their
+        // folders are watched (`app/watch.rs`), and what a watch can miss the
+        // reconcile on focus return catches (issue #74 D19–D20).
 
         if self.last_issue_refresh.elapsed() >= ISSUE_REFRESH_INTERVAL {
             self.last_issue_refresh = Instant::now();
@@ -1059,6 +1281,14 @@ impl App {
                     | AppEvent::Sessions { .. }
                     | AppEvent::LiveSessions { .. }
                     | AppEvent::Agents(_)
+                    // Folder events and the work they kick off repaint only
+                    // through what they change (their folds set `redraw`).
+                    | AppEvent::Fs(_)
+                    | AppEvent::FsLost(_)
+                    | AppEvent::WatchPlan(..)
+                    | AppEvent::WorkspaceScanned { .. }
+                    | AppEvent::WorkspaceScanFailed { .. }
+                    | AppEvent::GitCommonDir { .. }
             )
         {
             self.redraw = true;
@@ -1066,6 +1296,27 @@ impl App {
         match event {
             AppEvent::Term(term_event) => self.handle_term_event(term_event),
             AppEvent::Tick => self.on_tick(),
+            AppEvent::WorkspaceScanned { id, children } => {
+                self.fold_workspace_scanned(id, children)
+            }
+            AppEvent::WorkspaceScanFailed { id } => {
+                self.workspace_scans_in_flight.remove(&id);
+                // A change asked for since still gets its look.
+                if self.workspace_rescan.remove(&id) {
+                    self.scan_workspace(id);
+                }
+            }
+            AppEvent::Fs(paths) => self.fold_fs(paths),
+            AppEvent::ResumeChecked(check) => self.fold_resume_checked(*check),
+            AppEvent::FsLost(reason) => self.fold_fs_lost(reason),
+            AppEvent::WatchPlan(plan, resync) => self.fold_watch_plan(*plan, resync),
+            AppEvent::GitCommonDir { repo_id, dir } => {
+                self.watch.common_lookups.remove(&repo_id);
+                if let Some(dir) = dir {
+                    self.watch.git_common.insert(repo_id, dir);
+                    self.watch_sync();
+                }
+            }
             AppEvent::Agents(event) => self.agents_event(event),
             AppEvent::GhStatus(status, username) => {
                 self.gh_status = status.display(username.as_deref());
@@ -1100,6 +1351,10 @@ impl App {
             AppEvent::Sessions { path, sessions } => {
                 // Release the guard even for a result the checks below drop.
                 self.sessions_in_flight.remove(&path);
+                // Something changed while this scan ran: look once more.
+                if self.sessions_rescan.remove(&path) && path == self.meta.path {
+                    self.scan_sessions(&path);
+                }
                 // A failed scan (None) keeps whatever the cache painted; an
                 // empty *successful* scan is real content and lands normally.
                 if let Some(mut sessions) = sessions
@@ -1109,10 +1364,10 @@ impl App {
                     // but a pin toggled while it ran wins here.
                     claude_session::sort_sessions(&mut sessions, &self.state.pinned_for(&path));
                     if self.sessions.as_deref() != Some(sessions.as_slice()) {
-                        // Claims its own repaint, like the worktree sweep: this
-                        // runs on a timer and almost always finds exactly what
-                        // is already on screen.
+                        // Claims its own repaint: a rescan almost always finds
+                        // exactly what is already on screen.
                         self.sessions = Some(sessions);
+                        self.note_missing_homes();
                         self.redraw = true;
                     }
                 }
@@ -1128,8 +1383,25 @@ impl App {
                         .into_iter()
                         .map(|session| (session.session_id.clone(), session))
                         .collect();
-                // Claims its own repaint: this runs on the ten-second sweep
-                // and usually finds exactly the map it replaced.
+                // A resumed session the live map now shows is guarded by the
+                // map itself (Switch to it); its hold is no longer needed —
+                // unless the map still only shows it in the window its
+                // crashed Claude left behind, which says nothing about the
+                // new one.
+                let stale = &self.resume_stale_windows;
+                self.resumes_in_flight.retain(|id, _| match fresh.get(id) {
+                    None => true,
+                    Some(live) => matches!(
+                        &live.place,
+                        crate::services::live::LivePlace::Window { window_id, .. }
+                            if stale.get(id) == Some(window_id)
+                    ),
+                });
+                let held = &self.resumes_in_flight;
+                self.resume_stale_windows
+                    .retain(|id, _| held.contains_key(id));
+                // Claims its own repaint: a live scan usually finds exactly
+                // the map it replaced.
                 if fresh != self.live_sessions {
                     self.live_sessions = fresh;
                     self.redraw = true;
@@ -1214,6 +1486,19 @@ impl App {
             }
             AppEvent::Notify(text, severity) => self.notify(text, severity),
             AppEvent::UpdateChecked(status) => self.apply_update_status(status),
+            AppEvent::WorktreeCreateEnded { repo_id } => {
+                if let Some(count) = self.creates_in_flight.get_mut(&repo_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.creates_in_flight.remove(&repo_id);
+                        // A scan the create held back runs now, after the
+                        // create's own entry (and its epoch bump) landed.
+                        if self.worktree_rescan.remove(&repo_id) {
+                            self.scan_worktrees(repo_id);
+                        }
+                    }
+                }
+            }
             AppEvent::WorktreeAdded { repo_id, worktree } => {
                 // The repository can be removed while git runs; dropping the
                 // result beats resurrecting an entry nothing owns.
@@ -1224,10 +1509,18 @@ impl App {
                 let name = worktree.name.clone();
                 self.bump_worktree_epoch(repo_id);
                 self.state.add_worktree(repo_id, *worktree);
-                // Selecting a row a collapsed repository hides would leave the
-                // cursor pointing at nothing, so the fold opens to reveal what
-                // the user just created.
+                // Selecting a row a collapsed repository (or its workspace)
+                // hides would leave the cursor pointing at nothing, so the
+                // folds open to reveal what the user just created.
                 self.collapsed.remove(&repo_id);
+                if let Some(workspace) = self
+                    .state
+                    .find_repository(repo_id)
+                    .and_then(|repo| self.state.workspace_of(repo))
+                {
+                    let workspace = workspace.id;
+                    self.collapsed.remove(&workspace);
+                }
                 self.state.select_worktree(repo_id, worktree_id);
                 self.rebuild_rows();
                 self.sync_sidebar_index();
@@ -1245,9 +1538,28 @@ impl App {
             } => {
                 // Release the guard even for a result the checks below drop.
                 self.worktree_scans_in_flight.remove(&repo_id);
+                // A listing that lands while forestui is creating a worktree
+                // in this repository may show the half-made tree: drop it and
+                // list again once the create has folded. That covers a scan
+                // that was already running when the create began, which the
+                // hold in `scan_worktrees` cannot.
+                if self.creates_in_flight.contains_key(&repo_id) {
+                    self.worktree_rescan.insert(repo_id);
+                    return;
+                }
+                // Something changed while git ran: list once more. The epoch
+                // check below still decides what this listing may change.
+                if self.worktree_rescan.remove(&repo_id) {
+                    self.scan_worktrees(repo_id);
+                }
                 // A failed listing keeps state as-is: "could not list" must
                 // never read as "there are none" and prune the whole tree.
                 let Some(listed) = listed else { return };
+                // A repository whose git folder could not be found before (an
+                // unmounted drive at startup) is listable now: watch it.
+                if !self.watch.git_common.contains_key(&repo_id) {
+                    self.resolve_git_common_dirs();
+                }
                 // The repository can be removed while git runs.
                 if self.state.find_repository(repo_id).is_none() {
                     return;
@@ -1286,11 +1598,28 @@ impl App {
                 // scroll position are not stale, and a full reload on every
                 // external `git checkout` would yank them out from under the
                 // reader twice a minute.
+                // A selected workspace lists the sessions of its repositories'
+                // worktrees too (issue #74 R7): one coming or going changes
+                // which folders its list reads and the watch covers.
+                let in_selected_workspace = selected.workspace_id().is_some_and(|workspace| {
+                    self.state
+                        .find_repository(repo_id)
+                        .and_then(|repo| self.state.workspace_of(repo))
+                        .is_some_and(|w| w.id == workspace)
+                });
+                if in_selected_workspace
+                    && (!outcome.added.is_empty() || !outcome.removed.is_empty())
+                    && let Some(path) = self.state.selected_path()
+                {
+                    self.refresh_workspace_labels();
+                    self.scan_sessions(&path);
+                    self.watch_sync();
+                }
                 if self.state.selection != selected {
                     self.rename_target = None;
                     self.reload_detail();
                 } else if selected
-                    .worktree_id
+                    .worktree_id()
                     .is_some_and(|id| outcome.branch_updated.contains(&id))
                     && let Some((_, worktree)) = self.state.selected_worktree()
                 {
@@ -1431,10 +1760,7 @@ impl App {
                 // Not `reload_detail`: that is for a *new* selection and resets
                 // the focus index and scroll, which would yank the pane out
                 // from under someone who just switched back to the window.
-                self.last_session_refresh = Instant::now();
-                self.refresh_visible_sessions();
-                self.scan_live_sessions();
-                self.scan_all_worktrees();
+                self.reconcile_on_return();
             }
             _ => {}
         }
@@ -1501,10 +1827,7 @@ pub(crate) mod test_support {
         let archived_id = archived.id;
         state.add_worktree(repo_id, archived);
         state.set_archived(archived_id, true);
-        state.selection = Selection {
-            repository_id: Some(repo_id),
-            worktree_id: None,
-        };
+        state.selection = Selection::Repository(repo_id);
 
         // A bare channel: `event::start` would add a detached stdin-polling
         // thread per test. Dropping the receiver is fine — sends are
@@ -1666,7 +1989,7 @@ mod tests {
         let (_dir, mut app) = app_with_fixture();
         // Select the first worktree, which seeds the rename fields from it.
         app.handle_key(key(KeyCode::Down));
-        let worktree_id = app.state.selection.worktree_id.expect("a worktree");
+        let worktree_id = app.state.selection.worktree_id().expect("a worktree");
         let old_name = app.name_input.value().to_string();
 
         // The rename runs off the event loop now, and the user is free to move
@@ -1744,7 +2067,11 @@ mod tests {
     async fn delete_asks_for_confirmation_first() {
         let (_dir, mut app) = app_with_fixture();
         app.handle_key(key(KeyCode::Down));
-        let worktree_id = app.state.selection.worktree_id.expect("worktree selected");
+        let worktree_id = app
+            .state
+            .selection
+            .worktree_id()
+            .expect("worktree selected");
 
         app.handle_key(key(KeyCode::Char('d')));
         assert!(matches!(app.modals.last(), Some(Modal::Confirm(_))));
@@ -1767,7 +2094,11 @@ mod tests {
     async fn a_dirty_worktree_gets_a_second_confirmation() {
         let (_dir, mut app) = app_with_fixture();
         app.handle_key(key(KeyCode::Down));
-        let worktree_id = app.state.selection.worktree_id.expect("worktree selected");
+        let worktree_id = app
+            .state
+            .selection
+            .worktree_id()
+            .expect("worktree selected");
 
         app.handle_event(AppEvent::WorktreeRemoveResult {
             worktree_id,
@@ -1808,7 +2139,11 @@ mod tests {
     async fn a_failed_removal_keeps_the_entry_and_reports() {
         let (_dir, mut app) = app_with_fixture();
         app.handle_key(key(KeyCode::Down));
-        let worktree_id = app.state.selection.worktree_id.expect("worktree selected");
+        let worktree_id = app
+            .state
+            .selection
+            .worktree_id()
+            .expect("worktree selected");
 
         app.handle_event(AppEvent::WorktreeRemoveResult {
             worktree_id,
@@ -1870,7 +2205,11 @@ mod tests {
     async fn delete_is_ignored_while_a_removal_is_in_flight() {
         let (_dir, mut app) = app_with_fixture();
         app.handle_key(key(KeyCode::Down));
-        let worktree_id = app.state.selection.worktree_id.expect("worktree selected");
+        let worktree_id = app
+            .state
+            .selection
+            .worktree_id()
+            .expect("worktree selected");
 
         app.removals_in_flight.insert(worktree_id);
         app.handle_key(key(KeyCode::Char('d')));
@@ -1884,7 +2223,11 @@ mod tests {
     async fn quit_waits_for_an_in_flight_removal() {
         let (_dir, mut app) = app_with_fixture();
         app.handle_key(key(KeyCode::Down));
-        let worktree_id = app.state.selection.worktree_id.expect("worktree selected");
+        let worktree_id = app
+            .state
+            .selection
+            .worktree_id()
+            .expect("worktree selected");
         app.removals_in_flight.insert(worktree_id);
 
         app.handle_key(key(KeyCode::Char('q')));
@@ -1902,7 +2245,11 @@ mod tests {
     async fn a_second_quit_forces_out_past_an_in_flight_removal() {
         let (_dir, mut app) = app_with_fixture();
         app.handle_key(key(KeyCode::Down));
-        let worktree_id = app.state.selection.worktree_id.expect("worktree selected");
+        let worktree_id = app
+            .state
+            .selection
+            .worktree_id()
+            .expect("worktree selected");
         app.removals_in_flight.insert(worktree_id);
 
         app.handle_key(key(KeyCode::Char('q')));
@@ -1915,7 +2262,11 @@ mod tests {
     async fn archive_toggle_moves_the_worktree_out_of_the_active_list() {
         let (_dir, mut app) = app_with_fixture();
         app.handle_key(key(KeyCode::Down));
-        let worktree_id = app.state.selection.worktree_id.expect("worktree selected");
+        let worktree_id = app
+            .state
+            .selection
+            .worktree_id()
+            .expect("worktree selected");
 
         app.handle_key(key(KeyCode::Char('h')));
         let (_repo, worktree) = app.state.find_worktree(worktree_id).expect("still tracked");
@@ -1946,7 +2297,7 @@ mod tests {
         });
 
         assert!(app.state.find_worktree(worktree_id).is_some());
-        assert_eq!(app.state.selection.worktree_id, Some(worktree_id));
+        assert_eq!(app.state.selection.worktree_id(), Some(worktree_id));
         assert!(!app.collapsed.contains(&repo_id), "the fold stayed shut");
         assert!(
             app.rows
@@ -2075,8 +2426,8 @@ mod tests {
             worktrees.iter().any(|w| w.is_archived),
             "reconciling dropped the archived flag"
         );
-        assert_eq!(app.state.selection.repository_id, Some(repo_id));
-        assert_eq!(app.state.selection.worktree_id, None);
+        assert_eq!(app.state.selection.repository_id(), Some(repo_id));
+        assert_eq!(app.state.selection.worktree_id(), None);
 
         // In memory is not enough: an adoption that never reaches the config
         // is gone on the next launch, and the fold is the only writer.
@@ -2114,7 +2465,7 @@ mod tests {
         let repo_id = app.state.repositories()[0].id;
 
         app.handle_key(key(KeyCode::Down));
-        let selected = app.state.selection.worktree_id.expect("a worktree");
+        let selected = app.state.selection.worktree_id().expect("a worktree");
 
         let mut listed = scan_listing(&app, &[]);
         let removed_path = app
@@ -2128,8 +2479,8 @@ mod tests {
         app.handle_event(event);
 
         assert!(app.state.find_worktree(selected).is_none());
-        assert_eq!(app.state.selection.repository_id, Some(repo_id));
-        assert_eq!(app.state.selection.worktree_id, None);
+        assert_eq!(app.state.selection.repository_id(), Some(repo_id));
+        assert_eq!(app.state.selection.worktree_id(), None);
         let reloaded = AppState::load_from(dir.path().join(".forestui-config.json"));
         assert!(
             reloaded
@@ -2153,7 +2504,7 @@ mod tests {
         let stale = scanned(&app, repo_id, scan_listing(&app, &[]));
 
         app.handle_key(key(KeyCode::Down));
-        let worktree_id = app.state.selection.worktree_id.expect("a worktree");
+        let worktree_id = app.state.selection.worktree_id().expect("a worktree");
         app.handle_event(AppEvent::WorktreeBranchRenamed {
             worktree_id,
             branch: "feat/renamed".into(),
@@ -2235,20 +2586,20 @@ mod tests {
             "focus return did not re-read the cards on screen"
         );
 
-        // The tick keeps the list current too, but with the directory walk
-        // alone: a per-card pass raises a spinner on every card, and one that
-        // clears before the next frame is a flicker every ten seconds.
+        // The tick re-checks nothing: transcripts are watched (issue #74),
+        // and no number of ticks starts a scan or raises a spinner.
         app.sessions_refreshing.clear();
         app.sessions_in_flight.clear();
-        app.last_session_refresh = Instant::now() - SESSION_REFRESH_INTERVAL;
-        app.handle_event(AppEvent::Tick);
+        for _ in 0..200 {
+            app.handle_event(AppEvent::Tick);
+        }
         assert!(
             app.sessions_refreshing.is_empty(),
             "the tick must not raise per-card spinners"
         );
         assert!(
-            !app.sessions_in_flight.is_empty(),
-            "the tick did not scan for new or removed sessions"
+            app.sessions_in_flight.is_empty(),
+            "the tick must not scan sessions; folder events do"
         );
     }
 
@@ -2625,8 +2976,104 @@ mod tests {
         );
     }
 
+    /// With no timer to catch up, a change that lands while a scan runs must
+    /// queue one more scan rather than be dropped by the in-flight guard.
     #[tokio::test]
-    async fn focus_return_and_the_tick_kick_a_sweep() {
+    async fn a_change_during_a_scan_queues_one_more() {
+        let (_dir, mut app) = app_with_fixture();
+        let repo_id = app.state.repositories()[0].id;
+        app.worktree_scans_in_flight.clear();
+        app.scan_worktrees(repo_id);
+        app.scan_worktrees(repo_id);
+        assert!(app.worktree_rescan.contains(&repo_id));
+        app.handle_event(AppEvent::WorktreesScanned {
+            repo_id,
+            epoch: 0,
+            listed: None,
+        });
+        assert!(app.worktree_scans_in_flight.contains(&repo_id), "rescanned");
+        assert!(!app.worktree_rescan.contains(&repo_id));
+
+        let path = app.state.selected_path().expect("a selection");
+        app.meta.path = path.clone();
+        app.sessions_in_flight.clear();
+        app.scan_sessions(&path);
+        app.scan_sessions(&path);
+        app.handle_event(AppEvent::Sessions {
+            path: path.clone(),
+            sessions: None,
+        });
+        assert!(app.sessions_in_flight.contains(&path), "rescanned");
+        assert!(!app.sessions_rescan.contains(&path));
+    }
+
+    /// A listing that lands during a create — even one started before it —
+    /// is dropped and re-run once the create has folded.
+    #[tokio::test]
+    async fn a_scan_landing_during_a_create_waits_for_it() {
+        let (_dir, mut app) = app_with_fixture();
+        let repo_id = app.state.repositories()[0].id;
+        let listed = scan_listing(&app, &[]);
+        let names = |app: &App| -> Vec<String> {
+            app.state.repositories()[0]
+                .worktrees
+                .iter()
+                .map(|w| w.name.clone())
+                .collect()
+        };
+        let before = names(&app);
+        app.creates_in_flight.insert(repo_id, 1);
+        app.handle_event(AppEvent::WorktreesScanned {
+            repo_id,
+            epoch: 0,
+            listed: Some(listed),
+        });
+        assert_eq!(before, names(&app), "nothing folded during the create");
+        assert!(app.worktree_rescan.contains(&repo_id), "re-queued");
+    }
+
+    /// The hold is released however the create task ends — a panic
+    /// included — because the release is a drop guard.
+    #[tokio::test]
+    async fn a_create_that_panics_still_releases_its_hold() {
+        let (_dir, mut app) = app_with_fixture();
+        let repo_id = app.state.repositories()[0].id;
+        let (tx, mut rx) = crate::event::test_channel();
+        let task = tokio::spawn(async move {
+            let _release = super::actions::CreateEnded { tx, repo_id };
+            panic!("the create task failed");
+        });
+        assert!(task.await.is_err(), "the task panicked");
+        let event = rx.try_recv().expect("the guard sent its release");
+        assert!(matches!(event, AppEvent::WorktreeCreateEnded { repo_id: id } if id == repo_id));
+        app.creates_in_flight.insert(repo_id, 1);
+        app.handle_event(event);
+        assert!(app.creates_in_flight.is_empty());
+    }
+
+    /// While forestui creates a worktree, its repository's scans wait: git
+    /// writes the admin folder before the checkout ends, and a scan could
+    /// adopt the half-made tree under a name of its own. The held scan runs
+    /// once the create has folded.
+    #[tokio::test]
+    async fn scans_wait_for_a_create_to_fold() {
+        let (_dir, mut app) = app_with_fixture();
+        let repo_id = app.state.repositories()[0].id;
+        app.worktree_scans_in_flight.clear();
+        app.creates_in_flight.insert(repo_id, 1);
+        app.scan_worktrees(repo_id);
+        assert!(!app.worktree_scans_in_flight.contains(&repo_id), "held");
+        assert!(app.worktree_rescan.contains(&repo_id), "and queued");
+        app.handle_event(AppEvent::WorktreeCreateEnded { repo_id });
+        assert!(app.creates_in_flight.is_empty());
+        assert!(
+            app.worktree_scans_in_flight.contains(&repo_id),
+            "runs after"
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_return_kicks_a_sweep_and_the_tick_does_not() {
         let (_dir, mut app) = app_with_fixture();
 
         app.handle_event(AppEvent::Term(
@@ -2637,12 +3084,14 @@ mod tests {
             "focus return did not start a scan"
         );
 
+        // No periodic sweep any more: git's admin folders are watched.
         app.worktree_scans_in_flight.clear();
-        app.last_worktree_scan = Instant::now() - WORKTREE_SCAN_INTERVAL;
-        app.handle_event(AppEvent::Tick);
+        for _ in 0..400 {
+            app.handle_event(AppEvent::Tick);
+        }
         assert!(
-            !app.worktree_scans_in_flight.is_empty(),
-            "the periodic sweep did not start a scan"
+            app.worktree_scans_in_flight.is_empty(),
+            "the tick must not sweep worktrees"
         );
     }
 
@@ -2654,7 +3103,7 @@ mod tests {
         let (_dir, mut app) = app_with_fixture();
         let repo_id = app.state.repositories()[0].id;
         app.handle_key(key(KeyCode::Down));
-        let worktree_id = app.state.selection.worktree_id.expect("a worktree");
+        let worktree_id = app.state.selection.worktree_id().expect("a worktree");
 
         let mut listed = scan_listing(&app, &[]);
         let path = app
@@ -2693,7 +3142,7 @@ mod tests {
     async fn a_branch_rename_lands_only_when_git_agrees() {
         let (dir, mut app) = app_with_fixture();
         app.handle_key(key(KeyCode::Down));
-        let worktree_id = app.state.selection.worktree_id.expect("a worktree");
+        let worktree_id = app.state.selection.worktree_id().expect("a worktree");
         let original = app
             .state
             .find_worktree(worktree_id)
@@ -2740,7 +3189,7 @@ mod tests {
 
         // The user moved on to a worktree while the scan was still running.
         app.handle_key(key(KeyCode::Down));
-        let selected = app.state.selection.worktree_id.expect("a worktree");
+        let selected = app.state.selection.worktree_id().expect("a worktree");
         app.sessions = Some(Vec::new());
 
         let adhoc = dir.path().join("late-adhoc");
@@ -2750,7 +3199,7 @@ mod tests {
         app.handle_event(event);
 
         assert_eq!(
-            app.state.selection.worktree_id,
+            app.state.selection.worktree_id(),
             Some(selected),
             "the scan yanked the cursor back to the repository"
         );
@@ -3070,7 +3519,11 @@ mod tests {
     async fn clicking_confirm_delete_runs_the_deletion() {
         let (_dir, mut app) = app_with_fixture();
         app.handle_key(key(KeyCode::Down));
-        let worktree_id = app.state.selection.worktree_id.expect("worktree selected");
+        let worktree_id = app
+            .state
+            .selection
+            .worktree_id()
+            .expect("worktree selected");
         app.handle_key(key(KeyCode::Char('d')));
         assert!(matches!(app.modals.last(), Some(Modal::Confirm(_))));
 

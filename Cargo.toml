@@ -50,6 +50,13 @@ tokio = { version = "1", features = [
     "fs",
 ] }
 uuid = { version = "1.24.0", features = ["v4", "serde"] }
+# Filesystem events (inotify on Linux, FSEvents on macOS) for every folder
+# forestui keeps current — heartbeats, transcripts, worktrees, workspaces —
+# instead of timers that re-check them (issue #74). Used directly rather than
+# through a debouncer crate: `app/watch.rs` batches events itself so that an
+# overflowed event queue (a `Rescan` event, which carries no path and which
+# the mini debouncer drops) still reaches the app as "reconcile everything".
+notify = "8"
 
 # Signal handlers. Resetting the terminal when a pane is killed has to happen
 # inside the handler itself, and the async-signal-safe primitives that allows

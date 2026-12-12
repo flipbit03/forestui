@@ -1,0 +1,44 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                              ┌──────────────────────────────────────────────────────────────────────────────┐
+                              │                                                                              │
+                              │   Remove Workspace                                                           │
+                              │                                                                              │
+                              │  Remove 'acme' from forestui? The folder is not touched.                     │
+                              │                                                                              │
+                              │                            ┌────────┐ ┌────────┐                             │
+                              │                            │ Cancel │ │ Remove │                             │
+                              │                            └────────┘ └────────┘                             │
+                              │                                                                              │
+                              │  y confirm · n / Esc cancel                                                  │
+                              │                                                                              │
+                              └──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[forestui-0:forestui-dev-<hhmm>* 1:edit|alpha:wt-a  2:term|alpha:wt-a  3:files|alpha:wt-a  4:claude|alpha:wt-a >"<host>" <clock>

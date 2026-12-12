@@ -1,0 +1,80 @@
+                                                              forestui v<version>
+                                  │
+     gh cli: ok (sweep-user)      │
+──────────────────────────────────│  WORKTREE
+▼ alpha                           │  Repository: api
+└─ wt-a-renamed [feat/wt-a-v2]    │  Worktree:   feat
+  beta                            │  Branch:     feat/feat
+▼ gamma                           │  Based on:   main (<sha>)
+└─ gamma-imported [feat/imported] │  Commit:     <sha> (<rel>)
+▼ 📁  acme                         │
+  ▼ api                           │  ┌────────────────────────┐
+  └─ feat                         │  │ ↓ Git Pull (No remote) │
+    web                           │  └────────────────────────┘
+                                  │
+                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────────
+                                  │
+                                  │  LOCATION
+                                  │  ┌────────────────────────────────────────────┐
+                                  │  │ <ROOT>/forest/acme/api/feat │
+                                  │  └────────────────────────────────────────────┘
+                                  │
+                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────────
+                                  │
+                                  │  OPEN IN
+                                  │
+                                  │  ┌────────┐ ┌──────────┐ ┌───────┐
+                                  │  │ Editor │ │ Terminal │ │ Files │
+                                  │  └────────┘ └──────────┘ └───────┘
+                                  │
+                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────────
+                                  │
+                                  │  CLAUDE: NEW SESSION
+                                  │
+                                  │  ┌────────┐ ┌──────┐ ┌──────┐
+                                  │  │ Claude │ │ YOLO │ │ Opus │
+                                  │  └────────┘ └──────┘ └──────┘
+                                  │
+                                  │  CLAUDE: RECENT SESSIONS
+                                  │  No sessions found
+                                  │
+                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────────
+                                  │
+                                  │  RENAME
+                                  │  Worktree name  feat
+                                  │  Branch name    feat/feat
+                                  │
+                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────────
+                                  │
+                                  │  MANAGE
+                                  │
+                                  │  ┌─────────┐ ┌────────┐
+                                  │  │ Archive │ │ Delete │
+                                  │  └─────────┘ └────────┘
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │                                            Created worktree 'feat'
+                                  │
+ a Add  q Quit  w Add Worktree  e Editor  t Terminal  o Files  n Claude  y YOLO  h Archive  d Delete  s Settings  r Refresh  A Archived
+[forestui-0:forestui-dev-<hhmm>* 1:edit|alpha:wt-a  2:term|alpha:wt-a  3:files|alpha:wt-a  4:claude|alpha:wt-a >"<host>" <clock>
