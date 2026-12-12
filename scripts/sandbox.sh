@@ -336,7 +336,8 @@ cat <<EOF
   forestui from $CHECKOUT, on a private tmux server — your own tmux is untouched.
 
   Open a Claude window with n (or y for YOLO) and use it as you normally would.
-  The workspace (📁, below the repositories) starts Claude where START IN points.
+  The workspace (📁, below the repositories) folds open onto its repositories;
+  each node starts Claude in its own folder.
   The first prompt in the sandbox's fresh Claude config can be swallowed by
   Claude's first-run notices; just send it again.
   Quit forestui with q, then detach (or close the tab) to clean everything up.

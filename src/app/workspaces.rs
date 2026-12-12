@@ -23,9 +23,13 @@ pub fn child_repositories(dir: &Path) -> Option<Vec<String>> {
         .map(|entries| {
             entries
                 .flatten()
+                // A main checkout only: its `.git` is a folder. A linked
+                // worktree or a submodule has a `.git` *file*, and is part
+                // of another repository already — adopting it would show
+                // one checkout twice.
                 .filter(|entry| {
                     let path = entry.path();
-                    path.is_dir() && path.join(".git").exists()
+                    path.is_dir() && path.join(".git").is_dir()
                 })
                 .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
                 .collect()
@@ -159,7 +163,16 @@ impl App {
                 self.workspace_children.remove(&id);
                 if self.state.hidden_workspaces.insert(id) {
                     self.rebuild_rows();
-                    if self.state.selection == Selection::Workspace(id) {
+                    // The workspace, or a repository or worktree inside it,
+                    // was selected: its row is gone with the subtree.
+                    let inside = self
+                        .state
+                        .selection
+                        .repository_id()
+                        .and_then(|repo| self.state.find_repository(repo))
+                        .and_then(|repo| self.state.workspace_of(repo))
+                        .is_some_and(|w| w.id == id);
+                    if inside || self.state.selection == Selection::Workspace(id) {
                         self.select_after_row_vanished();
                     } else {
                         self.sync_sidebar_index();
@@ -171,7 +184,7 @@ impl App {
             Some(children) => {
                 let came_back = self.state.hidden_workspaces.remove(&id);
                 let changed = self.workspace_children.get(&id) != Some(&children);
-                let tree_changed = self.adopt_workspace_children(id, &children);
+                let tree_changed = self.adopt_workspace_children(id, &children, came_back);
                 self.workspace_children.insert(id, children);
                 if came_back || tree_changed {
                     self.rebuild_rows();
@@ -212,12 +225,20 @@ impl App {
     /// Runs on the main loop, the config's single writer, so two scans
     /// landing together can never track one folder twice. Whether the tree
     /// changed.
-    pub(super) fn adopt_workspace_children(&mut self, id: Uuid, children: &[String]) -> bool {
+    pub(super) fn adopt_workspace_children(
+        &mut self,
+        id: Uuid,
+        children: &[String],
+        workspace_came_back: bool,
+    ) -> bool {
         let Some(workspace) = self.state.find_workspace(id) else {
             return false;
         };
         let root = crate::util::expanduser(&workspace.path);
         let mut changed = false;
+        // Repositories new to the tree or back in it: each is listed again,
+        // and its git folder looked up if that never worked — with no timer,
+        // nothing else would.
         let mut adopted = Vec::new();
         for name in children {
             let path = root.join(name);
@@ -229,7 +250,11 @@ impl App {
                 .find(|r| crate::util::expanduser(&r.source_path) == path)
                 .map(|r| r.id);
             if let Some(repo_id) = same {
-                changed |= self.state.hidden_repositories.remove(&repo_id);
+                let back = self.state.hidden_repositories.remove(&repo_id) || workspace_came_back;
+                if back {
+                    adopted.push(repo_id);
+                }
+                changed |= back;
                 continue;
             }
             // A top-level repository added through another spelling of this
@@ -699,6 +724,109 @@ mod tests {
         assert!(!row_names(&app).iter().any(|n| n.starts_with("1:")));
     }
 
+    /// Only a main checkout is a repository of the tree: a linked worktree
+    /// or a submodule (a `.git` *file*) belongs to another repository.
+    #[test]
+    fn a_linked_worktree_inside_is_not_a_repository_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("api/.git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("api-hotfix")).unwrap();
+        std::fs::write(
+            dir.path().join("api-hotfix/.git"),
+            "gitdir: ../api/.git/worktrees/x\n",
+        )
+        .unwrap();
+        assert_eq!(
+            child_repositories(dir.path()),
+            Some(vec!["api".to_string()])
+        );
+    }
+
+    /// A workspace folder vanishing while a repository inside it is
+    /// selected moves the selection off the hidden row.
+    #[tokio::test]
+    async fn a_hidden_workspace_lets_go_of_a_selection_inside_it() {
+        let (_dir, mut app, id, _) = with_workspace();
+        let api = repo_named(&app, "api");
+        app.state.select_repository(api);
+        app.rebuild_rows();
+        app.fold_workspace_scanned(id, None);
+        assert_ne!(app.state.selection, Selection::Repository(api));
+        assert!(
+            app.rows
+                .get(app.sidebar_index)
+                .and_then(SidebarRow::selection)
+                .is_none_or(|s| s == app.state.selection),
+            "the cursor sits on what is selected"
+        );
+    }
+
+    /// The archived section follows the tree: a hidden repository's archived
+    /// worktrees are not listed, and a workspace repository's carry the
+    /// workspace's name.
+    #[tokio::test]
+    async fn archived_rows_follow_the_tree() {
+        let (_dir, mut app, id, _) = with_workspace();
+        let api = repo_named(&app, "api");
+        let mut old =
+            crate::models::Worktree::new("old".into(), "old".into(), "/f/acme/api/old".into());
+        old.is_archived = true;
+        app.state.add_worktree(api, old);
+        app.state.show_archived = true;
+        app.rebuild_rows();
+        let archived = |app: &App| {
+            app.rows
+                .iter()
+                .filter_map(|r| match r {
+                    SidebarRow::ArchivedWorktree { repo_name, .. } => Some(repo_name.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            archived(&app).contains(&"acme:api".to_string()),
+            "{:?}",
+            archived(&app)
+        );
+        app.fold_workspace_scanned(id, None);
+        assert!(!archived(&app).contains(&"acme:api".to_string()));
+    }
+
+    /// A worktree folder that would land inside another checkout is refused
+    /// before git runs (R8's collision).
+    #[test]
+    fn a_worktree_never_lands_inside_another_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let forest = dir.path().to_path_buf();
+        // A top-level repository `acme` with a worktree called `api`.
+        std::fs::create_dir_all(forest.join("acme/api")).unwrap();
+        std::fs::write(forest.join("acme/api/.git"), "gitdir: x\n").unwrap();
+        let target = forest.join("acme/api/feat");
+        assert_eq!(
+            crate::app::actions::checkout_holding(&target, &forest),
+            Some(forest.join("acme/api"))
+        );
+        assert_eq!(
+            crate::app::actions::checkout_holding(&forest.join("web/feat"), &forest),
+            None
+        );
+    }
+
+    /// A press anywhere ends a divider drag whose release never arrived.
+    #[tokio::test]
+    async fn a_lost_release_never_leaves_the_divider_dragging() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let (_dir, mut app, _, _) = with_workspace();
+        app.divider_drag = true;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 80,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.divider_drag);
+    }
+
     /// Where each card of a workspace says it ran (R7): a folder below the
     /// root, or a repository's worktree outside it; nothing at the root.
     #[tokio::test]
@@ -1145,12 +1273,11 @@ mod tests {
             ..check
         };
         let before = app.notifications.len();
-        app.resumes_in_flight
-            .insert("s1".into(), std::time::Instant::now());
+        app.resume_checks.insert("s1".into());
         app.handle_event(crate::event::AppEvent::ResumeChecked(Box::new(gone)));
         assert!(app.modals.is_empty());
         assert!(
-            !app.resumes_in_flight.contains_key("s1"),
+            !app.resumes_in_flight.contains_key("s1") && !app.resume_checks.contains("s1"),
             "a resume that could not start frees the next click"
         );
         assert!(app.notifications.len() > before);
@@ -1217,6 +1344,86 @@ mod tests {
             )],
         });
         assert!(!app.resumes_in_flight.contains_key("s1"), "hold released");
+    }
+
+    /// A Resume whose "is it gone?" check is running ignores a second click
+    /// even after a live scan; a resume started from a crashed window keeps
+    /// its hold while the map only shows that old window, and a check that
+    /// lands after another resume started starts nothing.
+    #[tokio::test]
+    async fn a_resume_check_and_its_hold_survive_live_scans() {
+        use crate::services::live::{LivePlace, LiveSession};
+        let (_dir, mut app, _, root) = with_workspace();
+        app.sessions = Some(vec![crate::models::ClaudeSession {
+            id: "s1".into(),
+            title: "s1".into(),
+            custom_title: None,
+            recent_turns: Vec::new(),
+            last_timestamp: chrono::Utc::now(),
+            message_count: 1,
+            git_branch: None,
+            tokens: Default::default(),
+            model: None,
+            cwd: Some(root.to_string_lossy().to_string()),
+        }]);
+        let path = app.state.selected_path().unwrap();
+        app.resume_checks.insert("s1".into());
+        app.handle_event(crate::event::AppEvent::LiveSessions {
+            sessions: Vec::new(),
+        });
+        assert!(
+            app.guard_open_session(0, &path, false, None),
+            "held by the check"
+        );
+        assert!(
+            app.notifications
+                .last()
+                .is_some_and(|n| n.text.contains("already being opened"))
+        );
+
+        // The hold of a started resume, and the crashed window it replaces.
+        app.resume_checks.clear();
+        app.resumes_in_flight
+            .insert("s1".into(), std::time::Instant::now());
+        app.resume_stale_windows.insert("s1".into(), "@3".into());
+        let at = |window: &str| {
+            vec![LiveSession::new(
+                "s1",
+                LivePlace::Window {
+                    window_id: window.into(),
+                    window_name: "acme".into(),
+                },
+            )]
+        };
+        app.handle_event(crate::event::AppEvent::LiveSessions { sessions: at("@3") });
+        assert!(
+            app.resumes_in_flight.contains_key("s1"),
+            "the old window says nothing"
+        );
+        // A check that lands now must not start a second Claude.
+        let check = crate::event::ResumeCheck {
+            gone: true,
+            home: root.to_string_lossy().to_string(),
+            session_id: "s1".into(),
+            yolo: false,
+            custom_button: None,
+            seed: None,
+            window_id: "@3".into(),
+            window_name: "acme".into(),
+        };
+        app.handle_event(crate::event::AppEvent::ResumeChecked(Box::new(check)));
+        assert!(
+            app.notifications
+                .last()
+                .is_some_and(|n| n.text.contains("already being opened")),
+            "nothing started"
+        );
+        app.handle_event(crate::event::AppEvent::LiveSessions { sessions: at("@9") });
+        assert!(
+            !app.resumes_in_flight.contains_key("s1"),
+            "the new window ends it"
+        );
+        assert!(app.resume_stale_windows.is_empty());
     }
 
     /// A listing that lands while a newer scan is queued is still applied

@@ -585,10 +585,9 @@ impl App {
         // Entries past the gap say nothing any more.
         self.resumes_in_flight
             .retain(|_, at| at.elapsed() < super::RESUME_GAP);
-        if self
-            .session_id(index)
-            .is_some_and(|id| self.resumes_in_flight.contains_key(&id))
-        {
+        if self.session_id(index).is_some_and(|id| {
+            self.resumes_in_flight.contains_key(&id) || self.resume_checks.contains(&id)
+        }) {
             self.notify(
                 "This session is already being opened",
                 Severity::Information,
@@ -633,7 +632,7 @@ impl App {
                         window_id,
                         window_name,
                     };
-                    self.resumes_in_flight.insert(id, std::time::Instant::now());
+                    self.resume_checks.insert(id);
                     let tx = self.tx.clone();
                     tokio::spawn(async move {
                         let id = check.session_id.clone();
@@ -693,10 +692,19 @@ impl App {
     /// gone is resumed where it was started; anything else is offered as the
     /// window to switch to.
     pub(super) fn fold_resume_checked(&mut self, check: crate::event::ResumeCheck) {
+        self.resume_checks.remove(&check.session_id);
         if !check.gone {
             // Nothing was started; the next click may check again.
-            self.resumes_in_flight.remove(&check.session_id);
             self.offer_switch(check.window_id, check.window_name);
+            return;
+        }
+        // Another resume of this session started while this check ran: one
+        // Claude per conversation.
+        if self.resumes_in_flight.contains_key(&check.session_id) {
+            self.notify(
+                "This session is already being opened",
+                Severity::Information,
+            );
             return;
         }
         // Resuming: the id stays in flight for `RESUME_GAP`, so a second click
@@ -705,7 +713,6 @@ impl App {
         self.request_live_scan();
         if !crate::util::path_exists(&check.home) {
             // Nothing was started; the next click may try again at once.
-            self.resumes_in_flight.remove(&check.session_id);
             self.notify(
                 format!("Directory no longer exists: {}", check.home),
                 Severity::Error,
@@ -713,6 +720,10 @@ impl App {
             return;
         }
         let custom = check.custom_button.and_then(|i| self.custom_button(i));
+        // The live map shows the session in its crashed Claude's window
+        // until the new one reports; that sighting must not end the hold.
+        self.resume_stale_windows
+            .insert(check.session_id.clone(), check.window_id.clone());
         self.start_claude(
             &check.home,
             Some(&check.session_id),
@@ -760,8 +771,7 @@ impl App {
             return;
         }
 
-        // New windows open where START IN points on a workspace (issue #74
-        // D13); everywhere else that is the selected path itself.
+        // New windows open in the selected node's own folder (issue #74 R6).
         let opens_window = matches!(
             action,
             Action::Editor
@@ -775,7 +785,7 @@ impl App {
             match self.launch_dir() {
                 Some(dir) => dir,
                 None => {
-                    self.notify("The START IN folder no longer exists", Severity::Warning);
+                    self.notify("The workspace folder no longer exists", Severity::Warning);
                     return;
                 }
             }
@@ -1249,6 +1259,21 @@ impl App {
                 )
             };
 
+            // A worktree folder must never land inside another checkout:
+            // a top-level repository named like a workspace can own a
+            // worktree at `<forest>/acme/api`, exactly where workspace
+            // `acme`'s repository `api` keeps its worktrees (issue #74 R8).
+            // git refuses a folder that exists; a folder *inside* one it
+            // would happily create, so that is refused here.
+            let forest = settings_service::get_forest_path();
+            if let Some(checkout) = checkout_holding(&worktree_path, &forest) {
+                tx.error(format!(
+                    "Failed to create worktree: {} is inside the checkout at {}",
+                    worktree_path.display(),
+                    checkout.display()
+                ));
+                return;
+            }
             if let Err(error) = git::create_worktree(
                 &source_path,
                 &worktree_path,
@@ -1281,6 +1306,22 @@ impl App {
 /// Sends [`AppEvent::WorktreeCreateEnded`] when dropped: the create task's
 /// release of its hold on the repository's scans, on every exit. Dropped at
 /// the end of the task, so after `WorktreeAdded` was sent on the same channel.
+/// The checkout a new worktree folder would land inside, if any: a folder
+/// between the forest and the worktree path holding a `.git` (issue #74 R8's
+/// collision — a top-level repository's worktree where a workspace
+/// repository keeps its own). Blocking: run off the loop.
+pub(super) fn checkout_holding(
+    worktree_path: &std::path::Path,
+    forest: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    worktree_path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(forest) && *dir != forest)
+        .find(|dir| dir.join(".git").exists())
+        .map(|dir| dir.to_path_buf())
+}
+
 pub(super) struct CreateEnded {
     pub(super) tx: crate::event::EventTx,
     pub(super) repo_id: Uuid,

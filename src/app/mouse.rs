@@ -278,6 +278,12 @@ impl App {
                 return;
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                // A release that never arrived (the button let go outside
+                // the terminal) must not leave the divider following every
+                // later drag: the next press ends that drag where it stood.
+                if self.divider_drag {
+                    self.release_divider();
+                }
                 if !modal_open && self.hit_at(mouse.column, mouse.row) == Some(HitTarget::Divider) {
                     self.grab_divider();
                     return;

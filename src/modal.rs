@@ -2543,6 +2543,9 @@ mod tests {
         assert_eq!(name("gone"), "Name already in use by workspace 'gone'");
         assert_eq!(name("api:auth"), "Name cannot contain ':' or '/'");
         assert_eq!(name("a/b"), "Name cannot contain ':' or '/'");
+        // The name is a folder too (`<forest>/<name>/<repo>/…`).
+        assert_eq!(name(".."), "Name cannot be '.' or '..'");
+        assert_eq!(name("."), "Name cannot be '.' or '..'");
         assert_eq!(name("acme"), "Adds a Workspace");
     }
 

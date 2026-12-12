@@ -165,6 +165,12 @@ pub fn validate_workspace_name(name: &str) -> Option<String> {
     if trimmed.contains([':', '/']) {
         return Some("Name cannot contain ':' or '/'".into());
     }
+    // The name is also a folder: its repositories' worktrees go to
+    // `<forest>/<name>/<repo>/` (issue #74 R8), and `.` or `..` would put
+    // them in the forest itself or outside it.
+    if trimmed == "." || trimmed == ".." {
+        return Some("Name cannot be '.' or '..'".into());
+    }
     None
 }
 

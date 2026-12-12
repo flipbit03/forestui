@@ -186,6 +186,14 @@ pub struct App {
     /// shows the session (the normal guard takes over: Switch to it), or at
     /// `RESUME_GAP` at the latest — a Claude that never came up frees it.
     pub(super) resumes_in_flight: std::collections::HashMap<String, Instant>,
+    /// The window a resumed session's crashed Claude left behind, per held
+    /// session: the live map keeps showing the session there until the new
+    /// Claude reports, so that sighting must not release the hold.
+    pub(super) resume_stale_windows: std::collections::HashMap<String, String>,
+    /// Sessions whose "is its Claude gone?" check is running. A second
+    /// Resume meanwhile is ignored — independently of the hold above, which
+    /// a live scan may release while the check runs.
+    pub(super) resume_checks: std::collections::HashSet<String>,
     /// When the legacy-tmux liveness check last ran; see `LEGACY_LIVE_SCAN`.
     last_legacy_live_scan: Option<Instant>,
     worktree_rescan: std::collections::HashSet<Uuid>,
@@ -346,6 +354,8 @@ impl App {
             sessions_rescan: std::collections::HashSet::new(),
             creates_in_flight: std::collections::HashMap::new(),
             resumes_in_flight: std::collections::HashMap::new(),
+            resume_stale_windows: std::collections::HashMap::new(),
+            resume_checks: std::collections::HashSet::new(),
             last_legacy_live_scan: None,
             worktree_rescan: std::collections::HashSet::new(),
             workspace_rescan: std::collections::HashSet::new(),
@@ -846,16 +856,33 @@ impl App {
         }
 
         if self.state.show_archived && self.state.has_archived_worktrees() {
+            let header = rows.len();
             rows.push(SidebarRow::ArchivedHeader);
             for repo in self.state.repositories() {
+                // A repository the tree hides (gone, or in a workspace whose
+                // folder is gone) hides its archived worktrees too.
+                let hidden = self.state.hidden_repositories.contains(&repo.id)
+                    || self
+                        .state
+                        .workspace_of(repo)
+                        .is_some_and(|w| self.state.hidden_workspaces.contains(&w.id));
+                if hidden {
+                    continue;
+                }
                 for worktree in repo.archived_worktrees() {
                     rows.push(SidebarRow::ArchivedWorktree {
                         repo_id: repo.id,
                         id: worktree.id,
                         name: worktree.name.clone(),
-                        repo_name: repo.name.clone(),
+                        // `acme:api`, so two workspaces' `api` tell apart.
+                        repo_name: self.state.repository_label(repo),
                     });
                 }
+            }
+            // Every archived worktree hidden with its repository: no header
+            // over an empty section.
+            if rows.len() == header + 1 {
+                rows.pop();
             }
         }
 
@@ -1341,9 +1368,22 @@ impl App {
                         .map(|session| (session.session_id.clone(), session))
                         .collect();
                 // A resumed session the live map now shows is guarded by the
-                // map itself (Switch to it); its hold is no longer needed.
-                self.resumes_in_flight
-                    .retain(|id, _| !fresh.contains_key(id));
+                // map itself (Switch to it); its hold is no longer needed —
+                // unless the map still only shows it in the window its
+                // crashed Claude left behind, which says nothing about the
+                // new one.
+                let stale = &self.resume_stale_windows;
+                self.resumes_in_flight.retain(|id, _| match fresh.get(id) {
+                    None => true,
+                    Some(live) => matches!(
+                        &live.place,
+                        crate::services::live::LivePlace::Window { window_id, .. }
+                            if stale.get(id) == Some(window_id)
+                    ),
+                });
+                let held = &self.resumes_in_flight;
+                self.resume_stale_windows
+                    .retain(|id, _| held.contains_key(id));
                 // Claims its own repaint: a live scan usually finds exactly
                 // the map it replaced.
                 if fresh != self.live_sessions {
