@@ -76,7 +76,7 @@ forestui/
 │   │   ├── keys.rs           # Keyboard input and the rename fields
 │   │   ├── mouse.rs          # Hit testing, hover, wheel routing, scrollbar
 │   │   ├── actions.rs        # What activating a control does; spawned flows
-│   │   ├── workspaces.rs     # Workspaces: add/remove, scans, START IN
+│   │   ├── workspaces.rs     # Workspaces: add/remove, scans, the repository tree
 │   │   └── watch.rs          # Filesystem events for every folder check
 │   ├── event.rs              # AppEvent + the single event channel
 │   ├── modal.rs              # Modal stack: state, focus model, key handling
@@ -786,49 +786,80 @@ update, which is why a test asserts the shape.
 ### Workspaces
 
 A **workspace** (issue #74) is a plain folder — usually holding several
-repositories — tracked for running agents in. It is a separate type,
-`models::Workspace { id, name, path }`, in its own `workspaces` list of
-`.forestui-config.json`, and deliberately **not** a flag on `Repository`:
-every function that takes a `Repository` assumes git (worktree scans, the
-reconcile, Git Pull, issues), and none of them can be handed a workspace.
+repositories — tracked for running agents in, and shown as a **tree**:
+workspace › the git repositories directly inside it › their worktrees. The
+workspace itself is a separate type, `models::Workspace { id, name, path }`,
+in its own `workspaces` list of `.forestui-config.json`, and deliberately
+**not** a flag on `Repository`: every function that takes a `Repository`
+assumes git, and none of them can be handed a workspace. The repositories
+inside it, on the other hand, are ordinary `Repository` entries — worktrees,
+Git Pull, issues, agent status and all — so all the per-repository machinery
+(worktree scans, git-dir watches, epochs, in-flight sets) serves them as is.
 `Selection` is an enum (`None`, `Repository`, `Worktree`, `Workspace`); it is
 not persisted, so its shape is free.
 
+- **Membership is derived, never stored.** A repository belongs to the
+  workspace whose folder is its folder's parent (`AppState::workspace_of`,
+  lexical so drawing can ask freely). The workspace's child scan
+  (`workspaces::child_repositories`, off the loop) lists the direct children
+  holding `.git`, and its fold (`adopt_workspace_children`, on the loop — the
+  config's single writer) tracks a new one, moves a top-level repository
+  that is the same folder under another spelling (a symlink) instead of
+  tracking it twice, and **hides** one that went away
+  (`AppState::hidden_repositories`, runtime only) — never untracks it, so it
+  returns with its worktree names. Plain subfolders and deeper repositories
+  get no node. Removing a workspace untracks every repository inside it
+  (and drops their pins); folders, worktrees and windows are never touched.
 - **Adding.** One modal under `a`, and the path decides the kind: a folder
-  with `.git` can only be a repository, any other directory only a workspace
-  (so a toggle would only ever offer one choice). A workspace gets a Name
-  field that follows the folder name until edited; names may not repeat a
-  tracked repository's or workspace's, and no path — compared resolved — may
-  be tracked twice. Nesting is allowed both ways.
-- **The pane** is the Claude half of a repository's, built by `workspace()` in
-  the content walk: header with "N repositories inside" (direct children
-  holding `.git`, scanned off the loop), LOCATION, START IN, OPEN IN, CLAUDE,
-  RECENT SESSIONS, MANAGE.
-- **START IN** picks the launch folder — root or a child repository — for
-  every new window (`App::launch_dir`, the one place every launch resolves
-  through, so none can forget it); remembered per workspace for the run. A
-  launch is named `<workspace>` or `<workspace>:<child>`; `tmux_window_name`
-  resolves paths inside a workspace and never falls back to `session` there.
-- **Sessions** include every transcript recorded at or below the workspace
-  (`claude_session::get_sessions_under`: folders whose name extends the
-  workspace's slug, kept only when the recorded `cwd` is inside, with a `/`
-  boundary). A resume starts in the folder the session was started in
-  (`App::session_home`), which is where Claude looks it up; refresh, rename
-  and delete find the transcript under the pane's own path
-  (`refresh_one_under`, `rename_session_under`, `delete_session_under`), so a
-  transcript filed under another folder is still reached.
+  with `.git` can only be a repository, any other directory only a workspace.
+  A workspace gets a Name field that follows the folder name until edited;
+  names may not repeat a tracked repository's or workspace's, and no path —
+  compared resolved — may be tracked twice. A repository directly inside a
+  tracked workspace is refused as `Part of workspace '<name>'` (checked before
+  "Already tracked", since the scan has usually tracked it already); adding a
+  workspace absorbs the top-level repositories inside it.
+- **The workspace pane** is the Claude half of a repository's, built by
+  `workspace()` in the content walk: header with "N repositories inside",
+  LOCATION, OPEN IN, CLAUDE, RECENT SESSIONS, MANAGE. New windows open in the
+  selected node's own folder (`App::launch_dir`) — the workspace's root here;
+  to start inside a repository, select its node. A repository inside a
+  workspace gets today's repository pane plus a `Workspace:` line, and no
+  MANAGE: it is untracked only with its workspace, so `d` is hidden there.
+- **Names and folders.** Windows are `acme`, `acme:api`, `acme:api:<wt>`, and
+  `acme:<relative path>` for any other folder inside (`AppState::
+  repository_label`, `tmux_window_name`). A repository inside a workspace
+  creates its worktrees in `<forest>/<workspace>/<repo>/<name>`
+  (`AppState::worktree_parent`), so two workspaces' `api` never share one.
+- **Sessions are the whole tree.** The workspace lists every transcript
+  recorded at or below its folder (folders whose name extends its slug, kept
+  only when the recorded `cwd` is inside, with a `/` boundary) **plus** every
+  session in its repositories' worktrees, which live outside it
+  (`claude_session::get_sessions_tree_with_pins`; each folder through its
+  own fingerprint cache, and those worktrees' session folders join the watch
+  while it is selected). Cards say where they ran (`in api/`, `in api:feat`,
+  `App::session_subdir`). A resume starts in the folder the session was
+  started in (`App::session_home`); refresh, rename and delete use
+  `App::session_scope` — the `_under` lookups for a folder inside the
+  workspace, the worktree's own for a worktree session.
 - **Live status is multi-owner.** A session counts for the deepest tracked
-  repository or worktree holding it (as before) *and* every workspace that
-  contains it, so a session in a repository inside a workspace lights both
-  rows. The outer summary stays per session.
+  repository or worktree holding it *and* for its workspace — by path for
+  folders inside it, by membership for its repositories' worktrees — so the
+  workspace row summarizes its whole tree, folded or not. The outer summary
+  stays per session.
 - **A missing folder hides the row** (`AppState::hidden_workspaces`, runtime
-  only) and keeps the entry; the row returns when the folder does. Sessions
-  follow the path, by Claude's own rule, so a different folder appearing at
-  the same path shows that path's sessions — as for repositories.
+  only) with its whole subtree, and keeps the entry; the row returns when the
+  folder does.
 - **The footer** hides keys that do not apply to the selected kind
-  (`keys::binding_applies`), and a hidden key typed does nothing. `d` reads
-  "Remove" on a repository or workspace (it only stops tracking — the folder
-  is never touched) and "Delete" on a worktree (it deletes files).
+  (`keys::binding_applies`, `AppState::selection_kind` — which tells a
+  repository inside a workspace apart), and a hidden key typed does nothing.
+  `d` reads "Remove" on a repository or workspace (it only stops tracking —
+  the folder is never touched) and "Delete" on a worktree (it deletes files).
+- **The divider is draggable.** The sidebar's right border is a hit target
+  (`HitTarget::Divider`): a press starts a drag, motion resizes live, the
+  release saves `sidebar_width` to `settings.json` once, and a second press
+  within 400ms puts the default (35) back. The width is clamped where it is
+  drawn (`ui::sidebar_width_for`: at least 20, at most half the body), so a
+  narrow terminal draws it narrower without forgetting the choice.
 
 ### Multi-Forest Support
 The forest directory is a CLI argument, not a setting:
@@ -924,6 +955,11 @@ able to produce a torn file.
    unrelated settings to save space; every page has `SETTINGS_PAGE_ROWS`, the
    tallest page's height, and raising it is the honest fix.
 3. Settings are persisted to `~/.config/forestui/settings.json`
+4. A setting with no control in the dialog — `sidebar_width`, set by dragging
+   the divider — must still be carried through `SettingsModal` (read in
+   `new`, written back in `to_settings`), or saving the dialog resets it.
+   Code that saves one outside the dialog skips the write under `cfg!(test)`:
+   unit tests must never touch the real settings file.
 
 ## Testing
 
@@ -992,13 +1028,13 @@ interactions, or UI regressions. Use the `test-forestui` skill to drive forestui
 in a headless terminal with `tu` and verify the change works. Do this
 proactively, not only when asked.
 
-`doc/rust-rewrite/TU_USECASES.md` is the acceptance playbook: 114 numbered
+`doc/rust-rewrite/TU_USECASES.md` is the acceptance playbook: 115 numbered
 scenarios with exact keystrokes and expected output. The P0 cases are the
 regression suite — run the relevant ones after any behavioural change.
 
 UC-53–70 (except the retired UC-59), the flow cases UC-78–84/86, the
 guards UC-90/96, the tab-tag cases UC-99–102 and the workspace cases
-UC-103–114 are automated —
+UC-103–115 are automated —
 frames plus on-disk assertions (`ASSERTIONS.txt`). Capture a build and compare
 two builds with:
 

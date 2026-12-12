@@ -1689,14 +1689,18 @@ the window is viewed, the separator back in its slot.
 ## Area O — Workspaces (added to the sweep)
 
 Issue #74 added a second kind of sidebar entry: a **workspace**, a plain folder
-(usually holding several repositories) tracked for running agents in, with no
-git features. It also moved every folder check off timers and onto filesystem
-events. The fixture holds `<ROOT>/work/acme` (repositories `api` and `web`, a
-plain folder `notes`), a sibling `acme-other`, a plain `second`, an untracked
-repository `<ROOT>/src/delta`, and three transcripts recording their own `cwd`:
-at the `acme` root, in `acme/api`, and in `acme-other`. The workspace is added
-through the modal in UC-103, so every frame before it is unchanged; the block
-removes it again (and closes its windows) before UC-101. Rust only.
+tracked for running agents in, which folds open onto the git repositories
+directly inside it (Revision 2: a tree — workspace › repository › worktree).
+Each repository inside is an ordinary repository, discovered by the
+workspace's own scan. It also moved every folder check off timers and onto
+filesystem events. The fixture holds `<ROOT>/work/acme` (repositories `api`
+and `web`, a plain folder `notes`), a sibling `acme-other`, a plain `second`
+holding a repository `svc`, an untracked repository `<ROOT>/src/delta`, and
+three transcripts recording their own `cwd`: at the `acme` root, in
+`acme/api`, and in `acme-other` (two more, in `acme/notes` and in `api`'s
+worktree, are written during UC-109). The workspace is added through the
+modal in UC-103, so every frame before it is unchanged; the block removes it
+again (and closes its windows) before UC-101. UC-115 runs last. Rust only.
 
 ### UC-103 — The add modal decides the kind from the path
 **Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
@@ -1704,67 +1708,79 @@ removes it again (and closes its windows) before UC-101. Rust only.
 **Expected:** for `delta`, `Adds a Repository: delta`, button `Add Repository`,
 no Name field. For `acme`, `Adds a Workspace`, a `Workspace Name` field
 pre-filled `acme`, button `Add Workspace`. `Enter` adds and selects it — the
-pane reads `Workspace: acme` and `.forestui-config.json` has
-`workspaces[0].name == "acme"`.
+pane reads `Workspace: acme`, has no START IN, and `.forestui-config.json`
+has `workspaces[0].name == "acme"`.
 **Fails if:** a git folder can be added as a workspace, or a plain folder is
 refused as "Not a git repository".
 
 ### UC-104 — Duplicates are refused
 **Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
-**Steps:** `a`; type `<ROOT>/work/acme`, then the same with a trailing `/`; then
-`<ROOT>/work/second`, `Tab` to the Name field, `Ctrl+U`, type `beta`. `Esc`.
+**Steps:** `a`; type `<ROOT>/work/acme`, then the same with a trailing `/`;
+then `<ROOT>/work/acme/web`; then `<ROOT>/work/second`, `Tab` to the Name
+field, `Ctrl+U`, type `beta`. `Esc`.
 **Expected:** `Already tracked as workspace 'acme'` for both spellings;
-`Name already in use by repository 'beta'` for the name.
+`Part of workspace 'acme'` for `web` (R4); `Name already in use by
+repository 'beta'` for the name.
 
-### UC-105 — The workspace row and its pane
+### UC-105 — The workspace is a tree
 **Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
-**Steps:** capture at 140x80 with the workspace selected; at the end of the
-block, `d` on the workspace and `y`.
-**Expected:** the sidebar row `📁 acme` sits below every repository row; the
-pane's sections are WORKSPACE, LOCATION, START IN, OPEN IN, CLAUDE: NEW
-SESSION, CLAUDE: RECENT SESSIONS, MANAGE (`Remove Workspace`) in that order,
-with no Git Pull, Branch line or issues. `d` asks "Remove 'acme' from forestui?
-The folder is not touched."; `y` drops it from the config and the folder stays.
+**Steps:** capture at 140x80 with the workspace selected; click its twisty
+twice; at the end of the block, `d` on the workspace and `y`.
+**Expected:** the row `▼ 📁 acme` sits below every top-level repository row,
+with `api` and `web` indented under it (no node for the plain `notes`); the
+twisty folds them away and back. The pane's sections are WORKSPACE (`2
+repositories inside`), LOCATION, OPEN IN, CLAUDE: NEW SESSION, CLAUDE:
+RECENT SESSIONS, MANAGE (`Remove Workspace`) in that order — no START IN,
+Git Pull, Branch line or issues. `d` asks "Remove 'acme' from forestui? The
+folder is not touched."; `y` drops it and its repositories from the config
+and the folders stay.
 
 ### UC-106 — The footer shows the keys that apply
 **Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
-**Steps:** read the footer with the workspace, the repository `beta` and the
-worktree `wt-a-renamed` selected.
+**Steps:** read the footer with the workspace, the repository `beta`, the
+worktree `wt-a-renamed` and the repository `api` (inside the workspace)
+selected.
 **Expected:** `a Add` everywhere. Workspace: no `w Add Worktree`, no
-`h Archive`, `n Claude` present. Repository: `w Add Worktree`, no `h Archive`.
-Worktree: every key.
+`h Archive`, `n Claude` and `d Remove` present. Repository: `w Add Worktree`,
+no `h Archive`. Worktree: every key. `api`: `w Add Worktree`, no `d` — it is
+untracked only with its workspace.
 
-### UC-107 — Repository count and START IN
+### UC-107 — A repository inside a workspace is a full repository
 **Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
-**Steps:** click the START IN control three times.
-**Expected:** `2 repositories inside`; the control reads `acme/ ▸`, `api/ ▸`,
-`web/ ▸`, `acme/ ▸`.
+**Steps:** select `api`; `w`, type `feat`, `Enter`.
+**Expected:** the dialog previews `…/acme/api/feat`; the worktree is created
+at `<ROOT>/forest/acme/api/feat` and selected, its row `└─ feat` under `api`.
 
-### UC-108 — Launches start where START IN points
+### UC-108 — Every node launches in its own folder
 **Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
-**Steps:** `n` at the root; START IN `api/`, `n`; then `t`.
-**Expected:** windows `acme` (kind `claude`, tag `claude`, `@forestui_path` and
-pane path the root), `acme:api` (Claude, path `acme/api`) and a `term` window
-`acme:api` whose pane path is `acme/api`.
+**Steps:** `n` on the workspace; `n` and `t` on `api`; `n` on `feat`.
+**Expected:** windows `acme` (kind `claude`, tag `claude`, `@forestui_path`
+and pane path the root), `acme:api` (Claude, path `acme/api`), a `term`
+window `acme:api` in `acme/api`, and `acme:api:feat` in the worktree.
 
-### UC-109 — Sessions from every folder inside, resumed where they began
+### UC-109 — The workspace lists its whole tree
 **Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
-**Steps:** read RECENT SESSIONS; click `Claude` on the `api` session's card.
-**Expected:** the root session and the `api` one (marked `in api/`) are
-listed; the `acme-other` one is not. The resume opens `acme:api:2` with its
-pane in `acme/api`.
+**Steps:** with the workspace on screen, write transcripts in `api`'s
+worktree and in `acme/notes`; read RECENT SESSIONS; click `Claude` on the
+`api` card and on the worktree's card; then select `api`.
+**Expected:** the two new sessions appear with no keypress. The list holds the
+root session, `in notes/`, `in api/` and `in api:feat`, not the `acme-other`
+one. The resumes open `acme:api:2` in `acme/api` and `acme:api:feat:2` in the
+worktree. `api`'s own pane lists only its own session.
 
 ### UC-110 — A vanished folder hides its row, and it comes back
 **Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
 **Steps:** `mv acme acme.bak` while forestui is on screen; then move it back.
-**Expected:** the row disappears within 3s with no keypress and returns the
-same way, still named `acme` (the config entry was kept throughout).
+Then the same with `acme/api`.
+**Expected:** the workspace row disappears within 3s with no keypress and
+returns the same way, still named `acme`. `api` leaves the tree the same way
+while its config entry stays, and returns with its worktree `feat`.
 
 ### UC-111 — Child repositories change live
 **Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
 **Steps:** `git init acme/infra`; then `rm -rf acme/infra`.
-**Expected:** `3 repositories inside`, then `2 repositories inside`, with no
-keypress.
+**Expected:** an `infra` node and `3 repositories inside`, then neither, with
+no keypress.
 
 ### UC-112 — External worktrees show without the 30s sweep
 **Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
@@ -1773,18 +1789,30 @@ forestui; then `git worktree remove` it.
 **Expected:** the sidebar row `└─ ext` appears within 3s with no keypress, and
 goes the same way — git's admin folder is watched; nothing polls it.
 
-### UC-113 — Heartbeats still drive the agent status
+### UC-113 — Heartbeats drive the agent status, on both rows
 **Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
 **Steps:** with a stand-in process named `claude-hb` alive, write a heartbeat
 for it (`cwd` `acme/api`, `status` `working`); then `idle`.
-**Expected:** the workspace row shows the spinner within 3s, and loses it when
-the report changes — with the per-tick `stat` of the heartbeat directory gone.
+**Expected:** the `api` row and the workspace row both show the spinner within
+3s, and the workspace loses it when the report changes — with the per-tick
+`stat` of the heartbeat directory gone.
 
-### UC-114 — A session inside a repository inside a workspace shows on both
+### UC-114 — Adding a workspace absorbs its repositories
 **Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
-**Steps:** add `acme/api` as a repository (UC-113's heartbeat running).
-**Expected:** both the `api` repository row and the `acme` workspace row show
-the working spinner.
+**Steps:** add `<ROOT>/work/second/svc` as a repository; then add
+`<ROOT>/work/second` as a workspace; then `d`, `y` on it.
+**Expected:** `svc` first sits at the top level, then moves under `📁 second`
+with one config entry (no duplicate). Removing the workspace untracks `svc`;
+its folder stays.
+
+### UC-115 — The divider is draggable and kept
+**Area:** Workspaces | **Priority:** P0 | 🟢 EXECUTED (Rust)
+**Steps:** drag the divider (column 34) to column 49; quit and restart
+forestui; drag it to column 2, then to column 139; double-click it.
+**Expected:** the divider follows to column 49 and `settings.json` gets
+`sidebar_width: 50` on release; after the restart it is still at 49; it
+holds at 19 (20 columns) and at 69 (half the 140-column body); the
+double-click puts it back at 34 and saves 35.
 
 ## Known visual divergences (accepted, not defects)
 
@@ -1827,7 +1855,7 @@ composite shows a difference not listed above, treat it as a regression.
 | Hand-driven, unscripted | 71–77 | 4 |
 | Flows & mouse | 78–89 | 8 |
 | Visual parity | 90–94 (93 retired) | 1 |
-| Workspaces (issue #74) | 103–114 | 12 |
+| Workspaces (issue #74) | 103–115 | 13 |
 
 **96 numbered use cases, 3 retired with the `?` binding (UC-26, 59, 93) —
 93 active · 52 P0 · 78 executed live · 17 written from source only.**
@@ -1836,7 +1864,7 @@ UC-01–52 were written against the Python build on 2026-08-14 (35 executed).
 UC-53–70 are the automated sweep and have been executed against **both** builds
 (UC-59 has since retired and is no longer captured);
 UC-71–76 were hand-driven against the Rust build; UC-77 is blocked on `gh` auth.
-UC-103–114 (workspaces, issue #74) are automated in the sweep, Rust only.
+UC-103–115 (workspaces, issue #74) are automated in the sweep, Rust only.
 
 Written from source, never driven live: UC-02, 03, 05, 15, 18, 19, 25, 35, 37, 38,
 41, 44, 45, 46, 47, 51, 52. Everything else in this file was transcribed from a real

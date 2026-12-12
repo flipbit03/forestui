@@ -23,9 +23,10 @@
 #   - a throwaway forest. By default it holds a demo repository with two
 #     worktrees. `--repo <path>` (repeatable) clones a real repository in
 #     instead — a clone, so the original is never touched;
-#   - a workspace (a plain folder of repositories, issue #74). By default a
-#     demo one, `acme`, holding the repositories `api` and `web` and a plain
-#     folder `notes`. `--workspace <path>` (repeatable) stages a real one
+#   - a workspace (a plain folder of repositories, issue #74), shown as a
+#     tree of the repositories inside it. By default a demo one, `acme`,
+#     holding the repositories `api` (with one worktree, so all three levels
+#     show) and `web` and a plain folder `notes`. `--workspace <path>` (repeatable) stages a real one
 #     instead: every direct child that is a git repository is cloned in, every
 #     other direct child folder is created empty — again, the original is
 #     never touched.
@@ -238,6 +239,10 @@ if [ "$NWORKSPACES" -eq 0 ]; then
   demo_repo "$acme/api" "# api — a demo service inside the acme workspace"
   demo_repo "$acme/web" "# web — a demo frontend inside the acme workspace"
   printf 'Plain notes, not a repository.\n' > "$acme/notes/todo.md"
+  # Where forestui puts a workspace repository's worktrees:
+  # <forest>/<workspace>/<repo>/<name>. forestui finds it on its first scan.
+  mkdir -p "$FOREST/acme/api"
+  git -C "$acme/api" worktree add -q "$FOREST/acme/api/feature-c" -b feat/feature-c
   add_workspace acme "$acme"
 else
   for ws in ${WORKSPACES[@]+"${WORKSPACES[@]}"}; do
@@ -274,14 +279,20 @@ GLOBAL="{}"
 # folder by folder); drop your project list and MCP servers.
 trusted="$(
   for repo in "$SRC"/*; do git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p'; done
-  # Each workspace and its direct children: a session can start in any of
-  # them (START IN), and Claude trusts folder by folder.
+  # Each workspace, its direct children and their worktrees: a session can
+  # start at any node of the tree, and Claude trusts folder by folder.
   for ws in "$WORK"/*/; do
     [ -d "$ws" ] || continue
     (cd "$ws" && pwd -P)
     # `|| continue`, not `&&`: with no subfolder the glob stays literal, and
     # a failing last test would fail this whole substitution under `set -e`.
-    for child in "$ws"*/; do [ -d "$child" ] || continue; (cd "$child" && pwd -P); done
+    for child in "$ws"*/; do
+      [ -d "$child" ] || continue
+      (cd "$child" && pwd -P)
+      if [ -e "$child/.git" ]; then
+        git -C "$child" worktree list --porcelain | sed -n 's/^worktree //p'
+      fi
+    done
   done
 )"
 trusted="$(printf '%s\n' "$trusted" | sed '/^$/d' | jq -R . | jq -s .)"

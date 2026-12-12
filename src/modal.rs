@@ -581,6 +581,18 @@ impl AddRepositoryModal {
         } else {
             AddKind::Workspace
         };
+        // A repository directly inside a tracked workspace is part of its
+        // tree (issue #74 R4) — said first, since the workspace's scan has
+        // usually tracked it already; a deeper one is not, and may be added
+        // on its own.
+        if kind == AddKind::Repository
+            && let Some((_, name)) = self
+                .workspace_folders
+                .iter()
+                .find(|(folder, _)| resolved.parent() == Some(folder.as_path()))
+        {
+            return fail(format!("Part of workspace '{name}'"), Some(kind));
+        }
         if let Some(entry) = self.tracked.iter().find(|t| t.resolved == resolved) {
             return fail(
                 format!("Already tracked as {} '{}'", entry.kind, entry.name),
@@ -589,16 +601,6 @@ impl AddRepositoryModal {
         }
         match kind {
             AddKind::Repository => {
-                // A repository directly inside a tracked workspace is already
-                // in its tree (issue #74 R4); a deeper one is not, and may be
-                // added on its own.
-                if let Some((_, name)) = self
-                    .workspace_folders
-                    .iter()
-                    .find(|(folder, _)| resolved.parent() == Some(folder.as_path()))
-                {
-                    return fail(format!("Part of workspace '{name}'"), Some(kind));
-                }
                 // Allowed (a repository has no name to change), but said: its
                 // windows would share a name with the workspace's.
                 let name = self.folder_name();

@@ -301,27 +301,36 @@ Supported TUI editors: `vim`, `nvim`, `vi`, `emacs`, `nano`, `helix`, `hx`,
 
 Not everyone works one repository at a time. A **workspace** is a plain folder
 — typically one holding several repositories — that you run Claude in for work
-spanning them. forestui never treats it as a git repository: it has no branch,
-Git Pull, worktrees or issues, just the Claude half of forestui.
+spanning them, and sometimes inside one of those repositories for a smaller
+task. forestui shows it as a tree: the workspace, the git repositories
+directly inside it, and their worktrees.
+
+```
+▼ 📁 acme          ← sessions here start in ~/work/acme; its list is the whole tree
+  ▼ api            ← a full repository: worktrees, Git Pull, issues, its own sessions
+    └─ feat        ← a worktree, created in <forest>/acme/api/feat
+    web
+```
 
 - **Adding one:** press `a` and give the folder's path. A folder containing
   `.git` becomes a repository; any other folder becomes a workspace, with a
-  name you can edit (it starts as the folder's name). A git folder cannot be
-  added as a workspace, and nothing can be tracked twice.
-- **In the sidebar,** workspaces are marked `📁` and listed after the
-  repositories.
-- **START IN** picks where new windows open: the workspace root, or any
-  repository directly inside it. Editor, Terminal, Files and every Claude
-  button follow it. A window opened at the root is named after the workspace
-  (`acme`); one opened inside a repository is `acme:api`.
-- **Recent sessions** include every Claude session started anywhere inside the
-  workspace, each marked with the folder it ran in (`in api/`), and resuming
-  one runs it there. A session inside a repository you also track shows under
-  both, and so does its agent status.
-- **A workspace whose folder disappears** — deleted, renamed, an unmounted
-  drive — drops out of the sidebar and comes back by itself when the folder
-  does. Removing a workspace (`d`) only stops tracking it; the folder is never
-  touched.
+  name you can edit (it starts as the folder's name). Its repositories show up
+  by themselves — any repository you had already added from inside it moves
+  under it — and new ones appear as you create them.
+- **Each node starts things in its own folder.** Select the workspace to open
+  Claude, the editor or a terminal at its root (window `acme`); select a
+  repository to start inside it (`acme:api`); select a worktree for that
+  (`acme:api:feat`).
+- **The workspace's recent sessions are its whole tree** — the root, any
+  folder inside, its repositories and their worktrees — each card saying where
+  it ran (`in api/`, `in api:feat`); resuming one runs it there. Its sidebar
+  row shows the agent status of everything in the tree. A repository's own
+  page lists only its own sessions.
+- **Folders that disappear** — deleted, renamed, an unmounted drive — drop out
+  of the sidebar and come back by themselves, as they were, when the folder
+  does. Removing a workspace (`d`) stops tracking it and the repositories
+  inside it; no folder is ever touched. A repository inside a workspace has
+  no remove of its own.
 
 forestui notices folder changes — workspaces, worktrees made outside it,
 Claude's transcripts and heartbeats — through filesystem events rather than
@@ -329,10 +338,11 @@ by re-checking on a timer, and re-checks everything when you switch back to
 it or press `r`. Folders on network mounts or WSL's `/mnt/*` may not report
 changes live; the re-check covers them.
 
-Workspaces are saved per forest. The release before the one that added them
-does not know them and drops them from `.forestui-config.json` if it saves the
-file — after running an older build, re-add them (your folders and sessions
-are untouched).
+Workspaces are saved per forest.
+
+**Resizing the sidebar:** drag the line between the sidebar and the page with
+the mouse. The width is remembered (in `~/.config/forestui/settings.json`);
+double-click the line to put it back.
 
 ### Multi-Forest Support
 
