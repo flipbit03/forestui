@@ -849,14 +849,48 @@ mod tests {
         std::fs::create_dir_all(forest.join("acme/api")).unwrap();
         std::fs::write(forest.join("acme/api/.git"), "gitdir: x\n").unwrap();
         let target = forest.join("acme/api/feat");
+        let none = "/nonexistent";
         assert_eq!(
-            crate::app::actions::checkout_holding(&target, &forest),
+            crate::app::actions::checkout_holding(&target, &forest, none),
             Some(forest.join("acme/api"))
         );
         assert_eq!(
-            crate::app::actions::checkout_holding(&forest.join("web/feat"), &forest),
+            crate::app::actions::checkout_holding(&forest.join("web/feat"), &forest, none),
             None
         );
+        // A repository cloned inside the forest folder puts its worktrees
+        // beside its own checkout, as it always has.
+        std::fs::create_dir_all(forest.join("solo/.git")).unwrap();
+        let own = forest.join("solo").to_string_lossy().to_string();
+        assert_eq!(
+            crate::app::actions::checkout_holding(&forest.join("solo/feat"), &forest, &own),
+            None
+        );
+    }
+
+    /// On a terminal too narrow for the chosen width, a press and release on
+    /// the divider without moving it saves nothing and keeps the choice.
+    #[tokio::test]
+    async fn a_click_on_a_clamped_divider_keeps_the_chosen_width() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+        let (_dir, mut app, _, _) = with_workspace();
+        app.sidebar_width = 60;
+        app.settings.sidebar_width = 60;
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert_eq!(app.sidebar_rect.width, 40, "drawn at half the body");
+        let divider = app.sidebar_rect.right() - 1;
+        let at = |kind| MouseEvent {
+            kind,
+            column: divider,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left)));
+        app.handle_mouse(at(MouseEventKind::Up(MouseButton::Left)));
+        assert_eq!(app.sidebar_width, 60, "the choice is kept");
+        assert_eq!(app.settings.sidebar_width, 60, "nothing saved");
     }
 
     /// A press anywhere ends a divider drag whose release never arrived.

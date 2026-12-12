@@ -369,6 +369,7 @@ impl App {
         self.divider_last_press = Some(now);
         self.divider_drag = true;
         self.divider_moved = false;
+        self.divider_grab = Some((self.sidebar_rect.width, self.sidebar_width));
         self.redraw = true;
     }
 
@@ -379,9 +380,18 @@ impl App {
     fn drag_divider(&mut self, column: u16) {
         let wanted = column.saturating_sub(self.body_rect.x).saturating_add(1);
         let width = crate::ui::sidebar_width_for(wanted, self.body_rect.width);
+        // Moved means away from where it was *drawn*: on a terminal too
+        // narrow for the chosen width, the divider sits short of it, and a
+        // press there is not a choice of that clamped width.
+        let drawn = self
+            .divider_grab
+            .map_or(self.sidebar_rect.width, |(drawn, _)| drawn);
+        if !self.divider_moved && width == drawn {
+            return;
+        }
+        self.divider_moved = true;
         if width != self.sidebar_width {
             self.sidebar_width = width;
-            self.divider_moved = true;
             self.redraw = true;
         }
     }
@@ -389,8 +399,11 @@ impl App {
     /// The button came up: the drag is over, and its width is kept.
     fn release_divider(&mut self) {
         self.divider_drag = false;
+        let grab = self.divider_grab.take();
         if std::mem::take(&mut self.divider_moved) {
             self.save_sidebar_width();
+        } else if let Some((_, chosen)) = grab {
+            self.sidebar_width = chosen;
         }
         self.redraw = true;
     }

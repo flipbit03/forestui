@@ -268,10 +268,14 @@ pub struct App {
     pub sidebar_width: u16,
     /// A drag of the divider is under way.
     pub divider_drag: bool,
-    /// The drag under way has moved the divider: only then does its release
-    /// save — a plain click on it must not save a width clamped by a narrow
-    /// terminal.
+    /// The drag under way has moved the divider from where it was drawn:
+    /// only then does its release save — a plain click on it must not save
+    /// a width clamped by a narrow terminal.
     pub divider_moved: bool,
+    /// At the press: the width drawn and the width chosen. A release with no
+    /// move puts the chosen one back, so widening the terminal later still
+    /// brings it back.
+    pub divider_grab: Option<(u16, u16)>,
     /// When the divider was last pressed, to tell a double-click.
     pub divider_last_press: Option<Instant>,
 
@@ -387,6 +391,7 @@ impl App {
             sidebar_width,
             divider_drag: false,
             divider_moved: false,
+            divider_grab: None,
             divider_last_press: None,
             detail_rect: ratatui::layout::Rect::default(),
             detail_scroll: 0,

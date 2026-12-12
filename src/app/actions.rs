@@ -1271,7 +1271,7 @@ impl App {
             // git refuses a folder that exists; a folder *inside* one it
             // would happily create, so that is refused here.
             let forest = settings_service::get_forest_path();
-            if let Some(checkout) = checkout_holding(&worktree_path, &forest) {
+            if let Some(checkout) = checkout_holding(&worktree_path, &forest, &source_path) {
                 tx.error(format!(
                     "Failed to create worktree: {} is inside the checkout at {}",
                     worktree_path.display(),
@@ -1311,19 +1311,24 @@ impl App {
 /// Sends [`AppEvent::WorktreeCreateEnded`] when dropped: the create task's
 /// release of its hold on the repository's scans, on every exit. Dropped at
 /// the end of the task, so after `WorktreeAdded` was sent on the same channel.
-/// The checkout a new worktree folder would land inside, if any: a folder
-/// between the forest and the worktree path holding a `.git` (issue #74 R8's
-/// collision — a top-level repository's worktree where a workspace
-/// repository keeps its own). Blocking: run off the loop.
+/// The *other* checkout a new worktree folder would land inside, if any: a
+/// folder between the forest and the worktree path holding a `.git` (issue
+/// #74 R8's collision — a top-level repository's worktree where a workspace
+/// repository keeps its own). The repository's own main checkout does not
+/// count: a repository cloned inside the forest folder puts its worktrees
+/// beside it, as it always has. Blocking: run off the loop.
 pub(super) fn checkout_holding(
     worktree_path: &std::path::Path,
     forest: &std::path::Path,
+    own_checkout: &str,
 ) -> Option<std::path::PathBuf> {
+    let own = std::fs::canonicalize(crate::util::expanduser(own_checkout)).ok();
     worktree_path
         .ancestors()
         .skip(1)
         .take_while(|dir| dir.starts_with(forest) && *dir != forest)
-        .find(|dir| dir.join(".git").exists())
+        .filter(|dir| dir.join(".git").exists())
+        .find(|dir| own.is_none() || std::fs::canonicalize(dir).ok() != own)
         .map(|dir| dir.to_path_buf())
 }
 

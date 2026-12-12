@@ -586,6 +586,7 @@ impl AddRepositoryModal {
         // usually tracked it already; a deeper one is not, and may be added
         // on its own.
         if kind == AddKind::Repository
+            && path.join(".git").is_dir()
             && let Some((_, name)) = self
                 .workspace_folders
                 .iter()
