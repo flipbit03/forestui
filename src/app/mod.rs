@@ -202,6 +202,10 @@ pub struct App {
     /// sessions whose folder no longer exists — worked out when the list
     /// changes, never while drawing, which must not touch the disk.
     pub workspace_root: Option<std::path::PathBuf>,
+    /// The selected workspace's repository worktrees, resolved the way
+    /// Claude records a `cwd`, with the label their cards carry (`api:feat`).
+    /// Worked out on selection so drawing never touches the disk.
+    pub workspace_worktree_labels: Vec<(std::path::PathBuf, String)>,
     pub missing_homes: std::collections::HashSet<String>,
     /// The filesystem watcher and what it watches (`app/watch.rs`).
     pub(crate) watch: watch::WatchState,
@@ -264,6 +268,10 @@ pub struct App {
     pub sidebar_width: u16,
     /// A drag of the divider is under way.
     pub divider_drag: bool,
+    /// The drag under way has moved the divider: only then does its release
+    /// save — a plain click on it must not save a width clamped by a narrow
+    /// terminal.
+    pub divider_moved: bool,
     /// When the divider was last pressed, to tell a double-click.
     pub divider_last_press: Option<Instant>,
 
@@ -360,6 +368,7 @@ impl App {
             worktree_rescan: std::collections::HashSet::new(),
             workspace_rescan: std::collections::HashSet::new(),
             workspace_root: None,
+            workspace_worktree_labels: Vec::new(),
             missing_homes: std::collections::HashSet::new(),
             watch: watch::WatchState::default(),
             sessions_refreshing: std::collections::HashSet::new(),
@@ -377,6 +386,7 @@ impl App {
             body_rect: ratatui::layout::Rect::default(),
             sidebar_width,
             divider_drag: false,
+            divider_moved: false,
             divider_last_press: None,
             detail_rect: ratatui::layout::Rect::default(),
             detail_scroll: 0,
@@ -1043,6 +1053,7 @@ impl App {
         };
 
         self.workspace_root = is_workspace.then(|| crate::state::resolve(&path));
+        self.refresh_workspace_labels();
         if is_workspace {
             // No git header for a workspace: asking git about a plain folder
             // would answer for whatever repository happens to contain it.
@@ -1595,6 +1606,7 @@ impl App {
                     && (!outcome.added.is_empty() || !outcome.removed.is_empty())
                     && let Some(path) = self.state.selected_path()
                 {
+                    self.refresh_workspace_labels();
                     self.scan_sessions(&path);
                     self.watch_sync();
                 }

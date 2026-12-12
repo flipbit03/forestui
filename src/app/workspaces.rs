@@ -14,29 +14,29 @@ use uuid::Uuid;
 
 /// The direct children of `dir` that hold a git repository, sorted by name —
 /// what "N repositories inside" counts and the tree shows. `None` when the
-/// folder itself is missing. Blocking; run off the loop.
-pub fn child_repositories(dir: &Path) -> Option<Vec<String>> {
+/// folder itself is missing, and an error when the folder is there but could
+/// not be listed — which must never read as "no repositories" and hide the
+/// whole tree. Blocking; run off the loop.
+pub fn child_repositories(dir: &Path) -> std::io::Result<Option<Vec<String>>> {
     if !dir.is_dir() {
-        return None;
+        return Ok(None);
     }
-    let mut children: Vec<String> = std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                // A main checkout only: its `.git` is a folder. A linked
-                // worktree or a submodule has a `.git` *file*, and is part
-                // of another repository already — adopting it would show
-                // one checkout twice.
-                .filter(|entry| {
-                    let path = entry.path();
-                    path.is_dir() && path.join(".git").is_dir()
-                })
-                .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut children: Vec<String> = std::fs::read_dir(dir).map(|entries| {
+        entries
+            .flatten()
+            // A main checkout only: its `.git` is a folder. A linked
+            // worktree or a submodule has a `.git` *file*, and is part
+            // of another repository already — adopting it would show
+            // one checkout twice.
+            .filter(|entry| {
+                let path = entry.path();
+                path.is_dir() && path.join(".git").is_dir()
+            })
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .collect()
+    })?;
     children.sort();
-    Some(children)
+    Ok(Some(children))
 }
 
 /// "No repositories inside", "1 repository inside", "N repositories inside".
@@ -123,7 +123,8 @@ impl App {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             match tokio::task::spawn_blocking(move || child_repositories(&path)).await {
-                Ok(children) => tx.send(AppEvent::WorkspaceScanned { id, children }),
+                Ok(Ok(children)) => tx.send(AppEvent::WorkspaceScanned { id, children }),
+                Ok(Err(_)) => tx.send(AppEvent::WorkspaceScanFailed { id }),
                 // "Could not check" must never read as "the folder is gone":
                 // that would hide a workspace whose folder is right there.
                 Err(_) => tx.send(AppEvent::WorkspaceScanFailed { id }),
@@ -240,6 +241,11 @@ impl App {
         // and its git folder looked up if that never worked — with no timer,
         // nothing else would.
         let mut adopted = Vec::new();
+        let mut new_repositories: Vec<(Uuid, std::path::PathBuf)> = Vec::new();
+        let mut pending: Vec<Repository> = Vec::new();
+        // Every tracked repository's resolved folder, worked out once and
+        // only if some child is new to the tree.
+        let mut resolved_repositories: Option<Vec<(Uuid, std::path::PathBuf, bool)>> = None;
         for name in children {
             let path = root.join(name);
             let spelled = path.to_string_lossy().into_owned();
@@ -259,29 +265,55 @@ impl App {
             }
             // A top-level repository added through another spelling of this
             // folder (a symlink) moves here instead of being tracked twice.
-            // Resolving touches the disk, but only for a folder the tree did
-            // not have yet.
+            // One already inside a workspace stays where it is: this child
+            // is then only another name for it (`api-link` -> `api`), and
+            // moving it would flip it between the two spellings on every
+            // scan. Resolving touches the disk, but only for a folder the
+            // tree did not have yet.
             let resolved = crate::state::resolve(&spelled);
-            let other = self
-                .state
-                .repositories()
+            let known = resolved_repositories.get_or_insert_with(|| {
+                self.state
+                    .repositories()
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.id,
+                            crate::state::resolve(&r.source_path),
+                            self.state.workspace_of(r).is_some(),
+                        )
+                    })
+                    .collect()
+            });
+            let already = known
                 .iter()
-                .find(|r| crate::state::resolve(&r.source_path) == resolved)
-                .map(|r| r.id);
-            match other {
-                Some(repo_id) => {
+                .find(|(_, path, _)| *path == resolved)
+                .map(|(id, _, inside)| (*id, *inside))
+                .or_else(|| {
+                    new_repositories
+                        .iter()
+                        .find(|(_, path)| *path == resolved)
+                        .map(|(id, _)| (*id, true))
+                });
+            match already {
+                Some((_, true)) => continue,
+                Some((repo_id, false)) => {
                     self.state.rehome_repository(repo_id, spelled);
                     self.state.hidden_repositories.remove(&repo_id);
                     adopted.push(repo_id);
+                    if let Some(entry) = known.iter_mut().find(|(id, _, _)| *id == repo_id) {
+                        entry.2 = true;
+                    }
                 }
                 None => {
                     let repo = Repository::new(name.clone(), spelled);
                     adopted.push(repo.id);
-                    self.state.add_repository(repo);
+                    new_repositories.push((repo.id, resolved));
+                    pending.push(repo);
                 }
             }
             changed = true;
         }
+        self.state.add_repositories(pending);
         for repo_id in self.state.all_repositories_in(id) {
             let present = self
                 .state
@@ -361,7 +393,7 @@ impl App {
     /// workspace root or on any other pane. Pure: drawing calls it, and the
     /// root was resolved on selection.
     pub fn session_subdir(&self, session: &ClaudeSession) -> Option<String> {
-        let workspace = self.state.selected_workspace()?;
+        self.state.selected_workspace()?;
         let cwd = session.cwd.as_deref()?;
         if let Some(root) = self.workspace_root.as_ref()
             && let Ok(rest) = Path::new(cwd).strip_prefix(root)
@@ -370,20 +402,35 @@ impl App {
             return (!rest.is_empty()).then(|| format!("{rest}/"));
         }
         let cwd = Path::new(cwd);
-        self.state
+        self.workspace_worktree_labels
+            .iter()
+            .find(|(path, _)| path == cwd)
+            .map(|(_, label)| label.clone())
+    }
+
+    /// Work out [`Self::workspace_worktree_labels`] for the selected
+    /// workspace: resolved, since Claude records a resolved `cwd` and a
+    /// forest reached through a symlink (macOS `/tmp`) would never match.
+    pub(super) fn refresh_workspace_labels(&mut self) {
+        self.workspace_worktree_labels.clear();
+        let Some(id) = self.state.selection.workspace_id() else {
+            return;
+        };
+        let labels: Vec<(std::path::PathBuf, String)> = self
+            .state
             .repositories()
             .iter()
-            .filter(|r| {
-                self.state
-                    .workspace_of(r)
-                    .is_some_and(|w| w.id == workspace.id)
+            .filter(|r| self.state.workspace_of(r).is_some_and(|w| w.id == id))
+            .flat_map(|repo| {
+                repo.worktrees.iter().map(move |w| {
+                    (
+                        crate::state::resolve(&w.path),
+                        format!("{}:{}", repo.name, w.name),
+                    )
+                })
             })
-            .find_map(|repo| {
-                repo.worktrees
-                    .iter()
-                    .find(|w| crate::util::expanduser(&w.path) == cwd)
-                    .map(|w| format!("{}:{}", repo.name, w.name))
-            })
+            .collect();
+        self.workspace_worktree_labels = labels;
     }
 
     /// The worktree folders of a workspace's repositories: outside the
@@ -449,7 +496,7 @@ mod tests {
         }
         app.add_workspace(root.to_string_lossy().to_string(), "acme".into());
         let id = app.state.workspaces()[0].id;
-        let children = child_repositories(&root);
+        let children = child_repositories(&root).unwrap();
         app.fold_workspace_scanned(id, children);
         (dir, app, id, root)
     }
@@ -665,7 +712,7 @@ mod tests {
 
         app.add_workspace(root.to_string_lossy().to_string(), "acme".into());
         let id = app.state.workspaces()[0].id;
-        app.fold_workspace_scanned(id, child_repositories(&root));
+        app.fold_workspace_scanned(id, child_repositories(&root).unwrap());
         assert_eq!(app.state.repositories().len(), before, "no duplicates");
         let inside: Vec<Uuid> = app.state.repositories_in(id).iter().map(|r| r.id).collect();
         assert!(
@@ -705,7 +752,7 @@ mod tests {
         );
         app.state.select_repository(api);
         std::fs::rename(root.join("api"), root.join("api.away")).unwrap();
-        app.fold_workspace_scanned(id, child_repositories(&root));
+        app.fold_workspace_scanned(id, child_repositories(&root).unwrap());
         assert!(app.state.hidden_repositories.contains(&api));
         assert!(app.state.find_repository(api).is_some(), "kept");
         assert!(!row_names(&app).contains(&"1:api".to_string()));
@@ -716,7 +763,7 @@ mod tests {
         );
 
         std::fs::rename(root.join("api.away"), root.join("api")).unwrap();
-        app.fold_workspace_scanned(id, child_repositories(&root));
+        app.fold_workspace_scanned(id, child_repositories(&root).unwrap());
         assert!(!app.state.hidden_repositories.contains(&api));
         assert!(row_names(&app).contains(&"1:└named".to_string()));
 
@@ -737,7 +784,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            child_repositories(dir.path()),
+            child_repositories(dir.path()).unwrap(),
             Some(vec!["api".to_string()])
         );
     }
@@ -837,6 +884,21 @@ mod tests {
             api,
             crate::models::Worktree::new("feat".into(), "feat".into(), "/f/acme/api/feat".into()),
         );
+        // A forest reached through a symlink: the config spells the link,
+        // Claude records the resolved folder.
+        let real = root.with_file_name("forest-real");
+        std::fs::create_dir_all(real.join("acme/api/linked")).unwrap();
+        std::os::unix::fs::symlink(&real, root.with_file_name("forest-link")).unwrap();
+        let via_link = root.with_file_name("forest-link").join("acme/api/linked");
+        app.state.add_worktree(
+            api,
+            crate::models::Worktree::new(
+                "linked".into(),
+                "linked".into(),
+                via_link.to_string_lossy().to_string(),
+            ),
+        );
+        app.refresh_workspace_labels();
         let card = |cwd: &str| ClaudeSession {
             id: "c".into(),
             title: "c".into(),
@@ -864,8 +926,14 @@ mod tests {
             Some("api:feat")
         );
         assert_eq!(
+            app.session_subdir(&card(&s(real.join("acme/api/linked"))))
+                .as_deref(),
+            Some("api:linked"),
+            "matched on the resolved folder"
+        );
+        assert_eq!(
             app.workspace_worktree_paths(app.state.workspaces()[0].id),
-            ["/f/acme/api/feat"]
+            ["/f/acme/api/feat".to_string(), s(via_link.clone())]
         );
         // The worktree card's own operations run at the worktree.
         let pane = s(root.clone());
@@ -897,7 +965,7 @@ mod tests {
         );
         assert!(app.state.find_workspace(id).is_some(), "the entry is kept");
 
-        app.fold_workspace_scanned(id, child_repositories(&root));
+        app.fold_workspace_scanned(id, child_repositories(&root).unwrap());
         assert!(!app.state.hidden_workspaces.contains(&id));
         assert!(
             app.rows
@@ -1632,10 +1700,10 @@ mod tests {
         std::fs::create_dir(dir.path().join("notes")).unwrap();
         std::fs::write(dir.path().join("README"), "x").unwrap();
         assert_eq!(
-            child_repositories(dir.path()),
+            child_repositories(dir.path()).unwrap(),
             Some(vec!["api".to_string(), "web".to_string()])
         );
-        assert_eq!(child_repositories(&dir.path().join("gone")), None);
+        assert_eq!(child_repositories(&dir.path().join("gone")).unwrap(), None);
     }
 
     #[test]

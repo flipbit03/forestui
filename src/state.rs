@@ -149,6 +149,16 @@ impl AppState {
         self.save();
     }
 
+    /// Track several repositories with one write — a workspace's scan can
+    /// find dozens at once.
+    pub fn add_repositories(&mut self, repositories: Vec<Repository>) {
+        if repositories.is_empty() {
+            return;
+        }
+        self.repositories.extend(repositories);
+        self.save();
+    }
+
     pub fn remove_repository(&mut self, repo_id: Uuid) {
         self.repositories.retain(|r| r.id != repo_id);
         if self.selection.repository_id() == Some(repo_id) {

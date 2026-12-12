@@ -446,13 +446,18 @@ impl App {
                 let Some(repo) = self.state.find_repository(repo_id) else {
                     return;
                 };
+                // Previewed where the create will put it (issue #74 R8).
+                let mut forest_dir = settings_service::get_forest_path();
+                if let Some(workspace) = self.state.workspace_of(repo) {
+                    forest_dir = forest_dir.join(&workspace.name);
+                }
                 self.modals
                     .push(Modal::CreateFromIssue(Box::new(CreateFromIssueModal::new(
                         repo,
                         &issue,
                         branches,
                         remotes,
-                        settings_service::get_forest_path(),
+                        forest_dir,
                         &self.settings.branch_prefix,
                         &current_branch,
                     ))));
