@@ -1,17 +1,19 @@
 //! Workspaces (issue #74): plain folders tracked for running agents in.
 //!
-//! A workspace is the Claude half of forestui on any directory — no git, no
-//! worktrees, no issues. Everything here keeps the git code paths unaware of
-//! it: a workspace is never handed to anything that takes a `Repository`.
+//! A workspace is the Claude half of forestui on any directory — no git of
+//! its own — that folds open onto the git repositories directly inside it
+//! (Revision 2, R1–R3). Those are ordinary repositories, discovered by the
+//! workspace's child scan and adopted here; a workspace itself is never
+//! handed to anything that takes a `Repository`.
 
 use super::App;
 use crate::event::AppEvent;
-use crate::models::{ClaudeSession, Selection, Workspace};
+use crate::models::{ClaudeSession, Repository, Selection, Workspace};
 use std::path::Path;
 use uuid::Uuid;
 
 /// The direct children of `dir` that hold a git repository, sorted by name —
-/// what "N repositories inside" counts and START IN offers. `None` when the
+/// what "N repositories inside" counts and the tree shows. `None` when the
 /// folder itself is missing. Blocking; run off the loop.
 pub fn child_repositories(dir: &Path) -> Option<Vec<String>> {
     if !dir.is_dir() {
@@ -65,9 +67,14 @@ impl App {
             .find_workspace(id)
             .map(|w| w.name.clone())
             .unwrap_or_default();
+        let children = self.state.all_repositories_in(id);
         self.state.remove_workspace(id);
         self.workspace_children.remove(&id);
-        self.start_in.remove(&id);
+        self.collapsed.remove(&id);
+        for child in &children {
+            self.collapsed.remove(child);
+            self.watch.git_common.remove(child);
+        }
         self.rebuild_rows();
         self.select_after_row_vanished();
         self.watch_sync();
@@ -163,16 +170,21 @@ impl App {
             }
             Some(children) => {
                 let came_back = self.state.hidden_workspaces.remove(&id);
-                if let Some(Some(chosen)) = self.start_in.get(&id)
-                    && !children.contains(chosen)
-                {
-                    self.start_in.insert(id, None);
-                }
                 let changed = self.workspace_children.get(&id) != Some(&children);
+                let tree_changed = self.adopt_workspace_children(id, &children);
                 self.workspace_children.insert(id, children);
-                if came_back {
+                if came_back || tree_changed {
                     self.rebuild_rows();
-                    self.sync_sidebar_index();
+                    let selection_hidden = self
+                        .state
+                        .selection
+                        .repository_id()
+                        .is_some_and(|repo| self.state.hidden_repositories.contains(&repo));
+                    if selection_hidden {
+                        self.select_after_row_vanished();
+                    } else {
+                        self.sync_sidebar_index();
+                    }
                     self.watch_sync();
                 }
                 // Any change in the folder can take a session's folder away or
@@ -185,53 +197,98 @@ impl App {
                         self.redraw = true;
                     }
                 }
-                if came_back || changed {
+                if came_back || changed || tree_changed {
                     self.redraw = true;
                 }
             }
         }
     }
 
-    /// The START IN choice for a workspace: `None` is its root.
-    pub fn start_in_choice(&self, id: Uuid) -> Option<&str> {
-        self.start_in.get(&id).and_then(|c| c.as_deref())
-    }
-
-    /// Advance START IN to the next choice: root, then each child repository
-    /// in name order, then back to the root.
-    pub(super) fn cycle_start_in(&mut self) {
-        let Some(id) = self.state.selection.workspace_id() else {
-            return;
+    /// Bring the tracked repositories in line with a workspace's listing
+    /// (issue #74 R2, R3, R10): a repository folder that appeared is tracked
+    /// (or, already tracked at the top level under another spelling, moved
+    /// here), one that went away is hidden — never untracked, so it comes
+    /// back with its worktree names — and one that came back is shown.
+    /// Runs on the main loop, the config's single writer, so two scans
+    /// landing together can never track one folder twice. Whether the tree
+    /// changed.
+    pub(super) fn adopt_workspace_children(&mut self, id: Uuid, children: &[String]) -> bool {
+        let Some(workspace) = self.state.find_workspace(id) else {
+            return false;
         };
-        let children = self
-            .workspace_children
-            .get(&id)
-            .cloned()
-            .unwrap_or_default();
-        let next = match self.start_in_choice(id) {
-            None => children.first().cloned(),
-            Some(current) => children
+        let root = crate::util::expanduser(&workspace.path);
+        let mut changed = false;
+        let mut adopted = Vec::new();
+        for name in children {
+            let path = root.join(name);
+            let spelled = path.to_string_lossy().into_owned();
+            let same = self
+                .state
+                .repositories()
                 .iter()
-                .position(|c| c == current)
-                .and_then(|i| children.get(i + 1))
-                .cloned(),
-        };
-        self.start_in.insert(id, next);
-        self.redraw = true;
+                .find(|r| crate::util::expanduser(&r.source_path) == path)
+                .map(|r| r.id);
+            if let Some(repo_id) = same {
+                changed |= self.state.hidden_repositories.remove(&repo_id);
+                continue;
+            }
+            // A top-level repository added through another spelling of this
+            // folder (a symlink) moves here instead of being tracked twice.
+            // Resolving touches the disk, but only for a folder the tree did
+            // not have yet.
+            let resolved = crate::state::resolve(&spelled);
+            let other = self
+                .state
+                .repositories()
+                .iter()
+                .find(|r| crate::state::resolve(&r.source_path) == resolved)
+                .map(|r| r.id);
+            match other {
+                Some(repo_id) => {
+                    self.state.rehome_repository(repo_id, spelled);
+                    self.state.hidden_repositories.remove(&repo_id);
+                    adopted.push(repo_id);
+                }
+                None => {
+                    let repo = Repository::new(name.clone(), spelled);
+                    adopted.push(repo.id);
+                    self.state.add_repository(repo);
+                }
+            }
+            changed = true;
+        }
+        for repo_id in self.state.all_repositories_in(id) {
+            let present = self
+                .state
+                .find_repository(repo_id)
+                .and_then(|r| {
+                    crate::util::expanduser(&r.source_path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .is_some_and(|folder| children.contains(&folder));
+            if !present {
+                changed |= self.state.hidden_repositories.insert(repo_id);
+            }
+        }
+        if !adopted.is_empty() {
+            self.report_save_error();
+            for repo_id in adopted {
+                self.scan_worktrees(repo_id);
+            }
+            self.resolve_git_common_dirs();
+        }
+        changed
     }
 
     /// Where a new window for the current selection opens: the selected
-    /// repository or worktree, or the workspace's START IN folder. `None` when
-    /// nothing is selected or the chosen folder is gone — no action may launch
-    /// into a folder that does not exist.
+    /// workspace, repository or worktree's own folder (issue #74 R6). `None`
+    /// when nothing is selected or a workspace's folder is gone — no action
+    /// may launch into a folder that does not exist.
     pub(super) fn launch_dir(&self) -> Option<String> {
         if let Some(workspace) = self.state.selected_workspace() {
             let root = crate::util::expanduser(&workspace.path);
-            let dir = match self.start_in_choice(workspace.id) {
-                Some(child) => root.join(child),
-                None => root,
-            };
-            return dir.is_dir().then(|| dir.to_string_lossy().into_owned());
+            return root.is_dir().then(|| root.to_string_lossy().into_owned());
         }
         self.state.selected_path()
     }
@@ -273,16 +330,79 @@ impl App {
         pane_path.to_string()
     }
 
-    /// The relative folder a workspace session card names (`api/`), or
-    /// `None` for a session at the workspace root or on any other pane.
-    /// Pure: drawing calls it, and the root was resolved on selection.
+    /// Where a workspace session card says it ran: a folder below the root
+    /// (`api/`, `notes/`), or a worktree of one of the workspace's
+    /// repositories (`api:feat`, issue #74 R7). `None` for a session at the
+    /// workspace root or on any other pane. Pure: drawing calls it, and the
+    /// root was resolved on selection.
     pub fn session_subdir(&self, session: &ClaudeSession) -> Option<String> {
-        self.state.selected_workspace()?;
-        let root = self.workspace_root.as_ref()?;
+        let workspace = self.state.selected_workspace()?;
         let cwd = session.cwd.as_deref()?;
-        let rest = Path::new(cwd).strip_prefix(root).ok()?;
-        let rest = rest.to_string_lossy();
-        (!rest.is_empty()).then(|| format!("{rest}/"))
+        if let Some(root) = self.workspace_root.as_ref()
+            && let Ok(rest) = Path::new(cwd).strip_prefix(root)
+        {
+            let rest = rest.to_string_lossy();
+            return (!rest.is_empty()).then(|| format!("{rest}/"));
+        }
+        let cwd = Path::new(cwd);
+        self.state
+            .repositories()
+            .iter()
+            .filter(|r| {
+                self.state
+                    .workspace_of(r)
+                    .is_some_and(|w| w.id == workspace.id)
+            })
+            .find_map(|repo| {
+                repo.worktrees
+                    .iter()
+                    .find(|w| crate::util::expanduser(&w.path) == cwd)
+                    .map(|w| format!("{}:{}", repo.name, w.name))
+            })
+    }
+
+    /// The worktree folders of a workspace's repositories: outside the
+    /// workspace's own folder, yet part of its tree (issue #74 R7), so its
+    /// session list reads them too.
+    pub fn workspace_worktree_paths(&self, id: Uuid) -> Vec<String> {
+        self.state
+            .repositories()
+            .iter()
+            .filter(|r| self.state.workspace_of(r).is_some_and(|w| w.id == id))
+            .flat_map(|r| r.worktrees.iter().map(|w| w.path.clone()))
+            .collect()
+    }
+
+    /// [`Self::session_scope`] for a session listed on the pane by id; one no
+    /// longer listed is looked up as the pane's own.
+    pub(super) fn scope_of(&self, pane_path: &str, session_id: &str) -> (String, bool) {
+        match self.sessions.iter().flatten().find(|s| s.id == session_id) {
+            Some(session) => self.session_scope(pane_path, session),
+            None => (pane_path.to_string(), self.is_workspace_path(pane_path)),
+        }
+    }
+
+    /// Which path and lookup a session's own operations (refresh, rename,
+    /// delete) use. On a workspace pane, a session inside the workspace's
+    /// folder is found across the workspace the way the list found it (the
+    /// `_under` lookups, `true`); one in a repository's worktree is found at
+    /// that worktree. Elsewhere it is the pane's own path.
+    pub fn session_scope(&self, pane_path: &str, session: &ClaudeSession) -> (String, bool) {
+        if self.is_workspace_path(pane_path)
+            && let Some(cwd) = session.cwd.as_deref()
+        {
+            let root = crate::util::expanduser(pane_path);
+            let inside = self
+                .workspace_root
+                .as_ref()
+                .is_some_and(|r| Path::new(cwd).starts_with(r))
+                || Path::new(cwd).starts_with(&root);
+            if !inside {
+                return (cwd.to_string(), false);
+            }
+            return (pane_path.to_string(), true);
+        }
+        (pane_path.to_string(), false)
     }
 }
 
@@ -334,7 +454,12 @@ mod tests {
                 SidebarRow::ArchivedWorktree { .. } => "old",
             })
             .collect();
-        assert_eq!(kinds, ["repo", "wt", "wt", "ws", "archived", "old"]);
+        // The workspace folds open onto `api` and `web` (issue #74 R1),
+        // ahead of the archived section.
+        assert_eq!(
+            kinds,
+            ["repo", "wt", "wt", "ws", "repo", "repo", "archived", "old"]
+        );
         assert_eq!(app.state.selection, Selection::Workspace(id));
         assert_eq!(
             app.rows[app.sidebar_index].selection(),
@@ -350,7 +475,6 @@ mod tests {
             [
                 "WORKSPACE",
                 "LOCATION",
-                "START IN",
                 "OPEN IN",
                 "CLAUDE: NEW SESSION",
                 "CLAUDE: RECENT SESSIONS",
@@ -358,9 +482,8 @@ mod tests {
             ]
         );
         let items = app.detail_items();
-        assert_eq!(items[0], DetailItem::Action(Action::StartIn));
         assert_eq!(
-            items[1..4],
+            items[0..3],
             [
                 DetailItem::Action(Action::Editor),
                 DetailItem::Action(Action::Terminal),
@@ -386,31 +509,247 @@ mod tests {
         assert!(text.contains("2 repositories inside"), "{text}");
     }
 
+    /// New windows open in the selected node's own folder (issue #74 R6):
+    /// the workspace's root, or a repository inside it — and never in a
+    /// workspace folder that is gone.
     #[tokio::test]
-    async fn start_in_cycles_and_drives_every_launch_folder() {
-        let (_dir, mut app, id, root) = with_workspace();
+    async fn every_launch_runs_in_the_selected_nodes_own_folder() {
+        let (_dir, mut app, _, root) = with_workspace();
         let at = |p: &std::path::Path| Some(p.to_string_lossy().to_string());
         assert_eq!(app.launch_dir(), at(&root));
-        app.cycle_start_in();
-        assert_eq!(app.start_in_choice(id), Some("api"));
+        let api = repo_named(&app, "api");
+        app.state.select_repository(api);
         assert_eq!(app.launch_dir(), at(&root.join("api")));
-        app.cycle_start_in();
-        assert_eq!(app.start_in_choice(id), Some("web"));
-        app.cycle_start_in();
-        assert_eq!(app.start_in_choice(id), None, "back to the root");
-
-        // A chosen child that disappears falls back to the root.
-        app.cycle_start_in();
-        std::fs::remove_dir_all(root.join("api")).unwrap();
+        let workspace = app.state.workspaces()[0].id;
+        app.state.select_workspace(workspace);
+        std::fs::rename(&root, root.with_extension("away")).unwrap();
         assert_eq!(app.launch_dir(), None, "never launch into a missing folder");
-        app.fold_workspace_scanned(id, child_repositories(&root));
-        assert_eq!(app.start_in_choice(id), None);
-        assert_eq!(app.launch_dir(), at(&root));
+    }
 
-        // Elsewhere the launch folder is the selection's own path.
-        let repo_id = app.state.repositories()[0].id;
-        app.state.select_repository(repo_id);
-        assert_eq!(app.launch_dir(), app.state.selected_path());
+    fn repo_named(app: &App, name: &str) -> Uuid {
+        app.state
+            .repositories()
+            .iter()
+            .find(|r| r.name == name)
+            .map(|r| r.id)
+            .unwrap()
+    }
+
+    fn row_names(app: &App) -> Vec<String> {
+        app.rows
+            .iter()
+            .map(|row| match row {
+                SidebarRow::Repository { name, depth, .. } => format!("{depth}:{name}"),
+                SidebarRow::Worktree { name, depth, .. } => format!("{depth}:└{name}"),
+                SidebarRow::Workspace { name, .. } => format!("ws:{name}"),
+                SidebarRow::ArchivedHeader => "archived".into(),
+                SidebarRow::ArchivedWorktree { name, .. } => format!("old:{name}"),
+            })
+            .collect()
+    }
+
+    /// The scan adopts each repository directly inside (R2) as an ordinary
+    /// repository, by folder name (R13.5), one level deep; a plain folder
+    /// gets no node, and the worktrees of a repository inside sit one level
+    /// deeper still. Folding works at each level.
+    #[tokio::test]
+    async fn the_workspace_is_a_tree_of_its_repositories() {
+        let (_dir, mut app, id, root) = with_workspace();
+        let api = repo_named(&app, "api");
+        assert_eq!(
+            app.state
+                .find_repository(api)
+                .map(|r| r.source_path.clone()),
+            Some(root.join("api").to_string_lossy().to_string())
+        );
+        app.state.add_worktree(
+            api,
+            crate::models::Worktree::new("feat".into(), "feat".into(), "/f/acme/api/feat".into()),
+        );
+        app.rebuild_rows();
+        let names = row_names(&app);
+        let at = names.iter().position(|n| n == "ws:acme").unwrap();
+        assert_eq!(names[at..at + 4], ["ws:acme", "1:api", "1:└feat", "1:web"]);
+        assert!(!names.iter().any(|n| n.contains("notes")), "{names:?}");
+
+        // Folding `api` hides its worktree; folding the workspace hides all.
+        let api_row = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, SidebarRow::Repository { id, .. } if *id == api))
+            .unwrap();
+        app.toggle_collapsed(api_row);
+        assert!(!row_names(&app).contains(&"1:└feat".to_string()));
+        app.toggle_collapsed(at);
+        let names = row_names(&app);
+        assert_eq!(names.last().map(String::as_str), Some("ws:acme"));
+        app.toggle_collapsed(at);
+        assert!(row_names(&app).contains(&"1:api".to_string()));
+
+        // Folding the workspace away from a selected repository inside it
+        // selects the workspace.
+        app.state.select_repository(api);
+        app.toggle_collapsed(at);
+        assert_eq!(app.state.selection, Selection::Workspace(id));
+    }
+
+    /// Membership is the folder's parent (R2): a direct child only, with a
+    /// path boundary — `acme-other/x` and `acme/services/x` are not in it.
+    #[tokio::test]
+    async fn a_repository_belongs_to_the_workspace_it_sits_directly_in() {
+        let (_dir, app, id, root) = with_workspace();
+        let member = |path: std::path::PathBuf| {
+            let repo = Repository::new("x".into(), path.to_string_lossy().to_string());
+            app.state.workspace_of(&repo).map(|w| w.id)
+        };
+        assert_eq!(member(root.join("x")), Some(id));
+        assert_eq!(member(root.join("services").join("x")), None);
+        assert_eq!(member(root.with_file_name("acme-other").join("x")), None);
+        assert_eq!(member(root.clone()), None, "the workspace folder itself");
+    }
+
+    /// A top-level repository that turns out to sit in a new workspace moves
+    /// under it — same entry, same worktree labels, no duplicate (R3) — even
+    /// when it was added through a symlink; removing the workspace untracks
+    /// every repository inside, with their pins, and touches no folder.
+    #[tokio::test]
+    async fn adding_a_workspace_absorbs_its_repositories_and_removing_untracks_them() {
+        let (dir, mut app) = app_with_fixture();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("acme");
+        for child in ["api/.git", "web/.git"] {
+            std::fs::create_dir_all(root.join(child)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("web"), base.join("web-link")).unwrap();
+        let api = Repository::new("api".into(), root.join("api").to_string_lossy().to_string());
+        let api_id = api.id;
+        app.state.add_repository(api);
+        let web = Repository::new(
+            "web".into(),
+            base.join("web-link").to_string_lossy().to_string(),
+        );
+        let web_id = web.id;
+        app.state.add_repository(web);
+        let wt_path = "/f/api/kept".to_string();
+        app.state.add_worktree(
+            api_id,
+            crate::models::Worktree::new("kept".into(), "kept".into(), wt_path.clone()),
+        );
+        app.state.toggle_pin(&wt_path, "s1");
+        let before = app.state.repositories().len();
+
+        app.add_workspace(root.to_string_lossy().to_string(), "acme".into());
+        let id = app.state.workspaces()[0].id;
+        app.fold_workspace_scanned(id, child_repositories(&root));
+        assert_eq!(app.state.repositories().len(), before, "no duplicates");
+        let inside: Vec<Uuid> = app.state.repositories_in(id).iter().map(|r| r.id).collect();
+        assert!(
+            inside.contains(&api_id) && inside.contains(&web_id),
+            "{inside:?}"
+        );
+        assert_eq!(
+            app.state
+                .find_repository(web_id)
+                .map(|r| r.source_path.clone()),
+            Some(root.join("web").to_string_lossy().to_string()),
+            "the symlinked spelling moved to the workspace's"
+        );
+        assert_eq!(
+            app.state.find_repository(api_id).map(|r| r.worktrees.len()),
+            Some(1),
+            "worktree labels kept"
+        );
+
+        app.remove_workspace(id);
+        assert!(app.state.find_repository(api_id).is_none());
+        assert!(app.state.find_repository(web_id).is_none());
+        assert!(app.state.pinned_for(&wt_path).is_empty(), "pins dropped");
+        assert!(root.join("api/.git").is_dir() && root.join("web/.git").is_dir());
+    }
+
+    /// A repository inside that goes away is hidden, not untracked (R10),
+    /// and comes back with its worktree names; a hidden workspace hides its
+    /// whole subtree.
+    #[tokio::test]
+    async fn a_vanished_repository_returns_as_it_was() {
+        let (_dir, mut app, id, root) = with_workspace();
+        let api = repo_named(&app, "api");
+        app.state.add_worktree(
+            api,
+            crate::models::Worktree::new("named".into(), "b".into(), "/f/acme/api/x".into()),
+        );
+        app.state.select_repository(api);
+        std::fs::rename(root.join("api"), root.join("api.away")).unwrap();
+        app.fold_workspace_scanned(id, child_repositories(&root));
+        assert!(app.state.hidden_repositories.contains(&api));
+        assert!(app.state.find_repository(api).is_some(), "kept");
+        assert!(!row_names(&app).contains(&"1:api".to_string()));
+        assert_ne!(
+            app.state.selection,
+            Selection::Repository(api),
+            "selection moved off"
+        );
+
+        std::fs::rename(root.join("api.away"), root.join("api")).unwrap();
+        app.fold_workspace_scanned(id, child_repositories(&root));
+        assert!(!app.state.hidden_repositories.contains(&api));
+        assert!(row_names(&app).contains(&"1:└named".to_string()));
+
+        app.fold_workspace_scanned(id, None);
+        assert!(!row_names(&app).iter().any(|n| n.starts_with("1:")));
+    }
+
+    /// Where each card of a workspace says it ran (R7): a folder below the
+    /// root, or a repository's worktree outside it; nothing at the root.
+    #[tokio::test]
+    async fn workspace_cards_say_where_they_ran() {
+        let (_dir, mut app, _, root) = with_workspace();
+        let api = repo_named(&app, "api");
+        app.state.add_worktree(
+            api,
+            crate::models::Worktree::new("feat".into(), "feat".into(), "/f/acme/api/feat".into()),
+        );
+        let card = |cwd: &str| ClaudeSession {
+            id: "c".into(),
+            title: "c".into(),
+            custom_title: None,
+            recent_turns: Vec::new(),
+            last_timestamp: chrono::Utc::now(),
+            message_count: 1,
+            git_branch: None,
+            tokens: Default::default(),
+            model: None,
+            cwd: Some(cwd.to_string()),
+        };
+        let s = |p: std::path::PathBuf| p.to_string_lossy().to_string();
+        assert_eq!(app.session_subdir(&card(&s(root.clone()))), None);
+        assert_eq!(
+            app.session_subdir(&card(&s(root.join("notes")))).as_deref(),
+            Some("notes/")
+        );
+        assert_eq!(
+            app.session_subdir(&card(&s(root.join("api")))).as_deref(),
+            Some("api/")
+        );
+        assert_eq!(
+            app.session_subdir(&card("/f/acme/api/feat")).as_deref(),
+            Some("api:feat")
+        );
+        assert_eq!(
+            app.workspace_worktree_paths(app.state.workspaces()[0].id),
+            ["/f/acme/api/feat"]
+        );
+        // The worktree card's own operations run at the worktree.
+        let pane = s(root.clone());
+        assert_eq!(
+            app.session_scope(&pane, &card("/f/acme/api/feat")),
+            ("/f/acme/api/feat".to_string(), false)
+        );
+        assert_eq!(
+            app.session_scope(&pane, &card(&s(root.join("api")))),
+            (pane.clone(), true)
+        );
+        app.sessions = None;
     }
 
     #[tokio::test]
@@ -441,6 +780,106 @@ mod tests {
             app.state.find_workspace(id).map(|w| w.name.as_str()),
             Some("acme")
         );
+    }
+
+    /// A repository inside a workspace is selected as its own kind, and `d`
+    /// does nothing there: removing the workspace untracks it (R5).
+    #[tokio::test]
+    async fn a_repository_inside_a_workspace_has_no_removal_of_its_own() {
+        let (_dir, mut app, _, _) = with_workspace();
+        let api = repo_named(&app, "api");
+        app.state.select_repository(api);
+        app.reload_detail();
+        assert_eq!(
+            app.state.selection_kind(),
+            crate::models::SelectionKind::WorkspaceRepository
+        );
+        app.focus = Focus::Sidebar;
+        app.run_binding('d');
+        assert!(app.modals.is_empty(), "d opened {:?}", app.modals.last());
+        let items = app.detail_items();
+        assert!(!items.contains(&DetailItem::Action(Action::RemoveRepository)));
+        assert!(items.contains(&DetailItem::Action(Action::AddWorktree)));
+        let text: String = crate::app::detail::content(&app)
+            .into_iter()
+            .filter_map(|node| match node {
+                DetailNode::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Workspace:  acme"), "{text}");
+        // A top-level repository keeps both.
+        let demo = repo_named(&app, "demo");
+        app.state.select_repository(demo);
+        assert_eq!(
+            app.state.selection_kind(),
+            crate::models::SelectionKind::Repository
+        );
+        assert!(
+            app.detail_items()
+                .contains(&DetailItem::Action(Action::RemoveRepository))
+        );
+    }
+
+    /// Issue #74 R12: the drawn width is at least 20 columns and at most half
+    /// the body, and leaves the detail pane ten columns on a tiny terminal.
+    #[test]
+    fn the_sidebar_width_is_clamped_where_it_is_drawn() {
+        use crate::ui::sidebar_width_for;
+        assert_eq!(sidebar_width_for(35, 200), 35);
+        assert_eq!(sidebar_width_for(5, 200), 20, "the minimum");
+        assert_eq!(sidebar_width_for(150, 200), 100, "half the body");
+        assert_eq!(sidebar_width_for(35, 50), 25, "half a narrow body");
+        assert_eq!(sidebar_width_for(35, 24), 14, "the detail pane keeps 10");
+    }
+
+    /// Dragging the divider moves it live and saves once, on release; a
+    /// double-click puts it back to 35; a settings file without the key
+    /// loads the default.
+    #[tokio::test]
+    async fn dragging_the_divider_saves_once_on_release() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+        let (_dir, mut app, _, _) = with_workspace();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let divider = app.sidebar_rect.right() - 1;
+        let at = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left), divider));
+        assert!(app.divider_drag);
+        app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 49));
+        assert_eq!(app.sidebar_width, 50);
+        assert_eq!(app.settings.sidebar_width, 35, "not saved mid-drag");
+        // Past the limits the divider holds at them.
+        app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 2));
+        assert_eq!(app.sidebar_width, 20);
+        app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 119));
+        assert_eq!(app.sidebar_width, 60);
+        // Released anywhere — here over the detail pane — the drag ends.
+        app.handle_mouse(at(MouseEventKind::Up(MouseButton::Left), 44));
+        assert!(!app.divider_drag);
+        assert_eq!(app.sidebar_width, 45);
+        assert_eq!(app.settings.sidebar_width, 45, "saved on release");
+
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let divider = app.sidebar_rect.right() - 1;
+        assert_eq!(divider, 44);
+        app.divider_last_press = None;
+        app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left), divider));
+        app.handle_mouse(at(MouseEventKind::Up(MouseButton::Left), divider));
+        app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left), divider));
+        assert_eq!(app.sidebar_width, 35, "a double-click resets");
+        assert_eq!(app.settings.sidebar_width, 35);
+        assert!(!app.divider_drag);
+
+        let settings: crate::models::Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.sidebar_width, 35);
     }
 
     #[tokio::test]
@@ -479,22 +918,29 @@ mod tests {
         );
     }
 
-    /// Issue #74 D17: a session in a repository inside a workspace lights both
-    /// rows; one in a plain folder inside only the workspace; a sibling that
-    /// shares the prefix neither.
+    /// A session in a repository inside a workspace lights both rows; one
+    /// in that repository's worktree — outside the workspace's folder —
+    /// lights the worktree and the workspace (issue #74 R7); one in a plain
+    /// folder inside only the workspace; a sibling that shares the prefix
+    /// neither.
     #[tokio::test]
     async fn live_status_belongs_to_every_owning_row() {
         use crate::services::live::{LivePlace, LiveSession};
         let (_dir, mut app, ws, root) = with_workspace();
-        let api = crate::models::Repository::new(
-            "api".into(),
-            root.join("api").to_string_lossy().to_string(),
+        let api_id = repo_named(&app, "api");
+        let feat = root.with_file_name("forest").join("feat");
+        std::fs::create_dir_all(&feat).unwrap();
+        let wt = crate::models::Worktree::new(
+            "feat".into(),
+            "feat".into(),
+            feat.to_string_lossy().to_string(),
         );
-        let api_id = api.id;
-        app.state.add_repository(api);
+        let wt_id = wt.id;
+        app.state.add_worktree(api_id, wt);
         std::fs::create_dir_all(root.with_file_name("acme-other")).unwrap();
         for (id, cwd) in [
             ("in-api", root.join("api")),
+            ("in-feat", feat.clone()),
             ("in-notes", root.join("notes")),
             ("sibling", root.with_file_name("acme-other")),
         ] {
@@ -517,12 +963,15 @@ mod tests {
         );
         let owners = |id: &str| app.agents_owners_of(id);
         assert_eq!(owners("in-api"), vec![api_id, ws]);
+        assert_eq!(owners("in-feat"), vec![wt_id, ws]);
         assert_eq!(owners("in-notes"), vec![ws]);
         assert!(owners("sibling").is_empty());
     }
 
+    /// R13.1: a workspace row is its twisty, then 📁, then the name; its
+    /// repositories are indented one level and draw like any repository.
     #[tokio::test]
-    async fn the_sidebar_draws_the_workspace_mark_in_the_twisty_slot() {
+    async fn the_sidebar_draws_the_workspace_tree() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
         let (_dir, mut app, _, _) = with_workspace();
@@ -548,14 +997,18 @@ mod tests {
         };
         let ws_row = row_of("acme");
         let repo_row = row_of("demo");
+        let api_row = row_of("api");
+        assert_eq!(buffer[(0, ws_row)].symbol(), "▼");
         assert_eq!(
-            buffer[(0, ws_row)].symbol(),
+            buffer[(2, ws_row)].symbol(),
             crate::ui::sidebar::WORKSPACE_MARK
         );
+        assert_eq!(column_of(ws_row, "a"), 5);
+        assert!(api_row > ws_row);
         assert_eq!(
-            column_of(ws_row, "a"),
-            column_of(repo_row, "d"),
-            "the workspace name lines up with the repository name"
+            column_of(api_row, "a"),
+            column_of(repo_row, "d") + 2,
+            "a repository inside is indented one level"
         );
     }
 

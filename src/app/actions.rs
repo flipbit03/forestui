@@ -232,11 +232,12 @@ impl App {
             None => {
                 let tx = self.tx.clone();
                 // On a workspace pane the transcript is found the way the list
-                // found it: in any folder below the workspace.
-                let under = self.is_workspace_path(&path);
+                // found it: in any folder below the workspace, or at the
+                // repository worktree it ran in.
+                let (scope, under) = self.scope_of(&path, &session_id);
                 tokio::spawn(async move {
                     let (read_path, read_id, rename_name) =
-                        (path.clone(), session_id.clone(), name.clone());
+                        (scope.clone(), session_id.clone(), name.clone());
                     let result = tokio::task::spawn_blocking(move || {
                         if under {
                             claude_session::rename_session_under(&read_path, &read_id, &rename_name)
@@ -247,7 +248,7 @@ impl App {
                     .await
                     .unwrap_or_else(|_| Err("the rename task panicked".to_string()));
                     let session = if result.is_ok() {
-                        let (p, id) = (path.clone(), session_id.clone());
+                        let (p, id) = (scope, session_id.clone());
                         tokio::task::spawn_blocking(move || {
                             if under {
                                 claude_session::refresh_one_under(&p, &id)
@@ -297,8 +298,7 @@ impl App {
                 title,
             } => {
                 let tx = self.tx.clone();
-                let under = self.is_workspace_path(&path);
-                let task_path = path.clone();
+                let (task_path, under) = self.scope_of(&path, &session_id);
                 let task_id = session_id.clone();
                 tokio::spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
@@ -423,12 +423,19 @@ impl App {
                 let Some(repo) = self.state.find_repository(repo_id) else {
                     return;
                 };
+                // The modal previews `<forest_dir>/<repo>/<name>`; a
+                // repository inside a workspace nests one level deeper
+                // (issue #74 R8), so the preview says where it will land.
+                let mut forest_dir = settings_service::get_forest_path();
+                if let Some(workspace) = self.state.workspace_of(repo) {
+                    forest_dir = forest_dir.join(&workspace.name);
+                }
                 self.modals
                     .push(Modal::AddWorktree(Box::new(AddWorktreeModal::new(
                         repo,
                         branches,
                         remotes,
-                        settings_service::get_forest_path(),
+                        forest_dir,
                         self.settings.branch_prefix.clone(),
                     ))));
             }
@@ -507,6 +514,11 @@ impl App {
                 ConfirmAction::DeleteWorktree(id),
             )));
         } else if let Some(repo) = self.state.selected_repository() {
+            // A repository inside a workspace is untracked only with its
+            // workspace (issue #74 R5).
+            if self.state.workspace_of(repo).is_some() {
+                return;
+            }
             let name = repo.name.clone();
             let id = repo.id;
             self.modals.push(Modal::Confirm(ConfirmModal::new(
@@ -812,7 +824,6 @@ impl App {
                     self.start_claude(&home, Some(&id), false, Some(button), seed);
                 }
             }
-            Action::StartIn => self.cycle_start_in(),
             Action::RemoveWorkspace => self.action_delete(),
             Action::RenameSession(index) => self.action_rename_session(index, &path),
             Action::TogglePinSession(index) => self.action_toggle_pin(index, &path),
@@ -1198,8 +1209,11 @@ impl App {
             return;
         };
         let source_path = repo.source_path.clone();
+        // `<forest>/<repo>/<name>`, or `<forest>/<workspace>/<repo>/<name>`
+        // for a repository inside a workspace (issue #74 R8). git refuses a
+        // folder that already exists, so a collision fails with its error.
         let worktree_path = settings_service::get_forest_path()
-            .join(&repo.name)
+            .join(self.state.worktree_parent(repo))
             .join(&name);
         let tx = self.tx.clone();
         // Hold the repository's scans until this create has folded: git

@@ -411,6 +411,19 @@ pub struct Settings {
         deserialize_with = "lenient_tab_separator_colour"
     )]
     pub tab_separator_colour: String,
+    /// The sidebar's width in columns, set by dragging the divider (issue
+    /// #74 R12). Clamped where it is drawn, never here: a narrow terminal
+    /// draws it narrower without forgetting the chosen width.
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: u16,
+}
+
+/// The sidebar's width before anyone drags the divider, and what a
+/// double-click on it goes back to.
+pub const DEFAULT_SIDEBAR_WIDTH: u16 = 35;
+
+fn default_sidebar_width() -> u16 {
+    DEFAULT_SIDEBAR_WIDTH
 }
 
 fn default_tab_icon_position() -> String {
@@ -507,6 +520,7 @@ impl Default for Settings {
             tab_icon_position: default_tab_icon_position(),
             tab_separator: default_tab_separator(),
             tab_separator_colour: default_tab_separator_colour(),
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
         }
     }
 }
@@ -579,6 +593,9 @@ impl Selection {
 pub enum SelectionKind {
     None,
     Repository,
+    /// A repository inside a workspace (issue #74 R5): a full repository
+    /// that cannot be removed on its own.
+    WorkspaceRepository,
     Worktree,
     Workspace,
 }

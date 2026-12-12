@@ -74,6 +74,8 @@ pub enum SidebarRow {
         /// not grow a twisty that would do nothing.
         has_worktrees: bool,
         collapsed: bool,
+        /// 0 at the top level, 1 inside a workspace (issue #74 R1).
+        depth: u8,
     },
     Worktree {
         repo_id: Uuid,
@@ -85,11 +87,16 @@ pub enum SidebarRow {
         /// is what gets truncated, leaving every row ending in `[feat/doc-impro`.
         branch: Option<String>,
         is_last: bool,
+        /// Its repository's depth: 0 at the top level, 1 inside a workspace.
+        depth: u8,
     },
-    /// A tracked plain folder (issue #74). Never expands.
+    /// A tracked plain folder (issue #74). Folds open onto the repositories
+    /// directly inside it (R1).
     Workspace {
         id: Uuid,
         name: String,
+        has_repositories: bool,
+        collapsed: bool,
     },
     ArchivedHeader,
     ArchivedWorktree {
@@ -188,9 +195,6 @@ pub struct App {
     /// changes, never while drawing, which must not touch the disk.
     pub workspace_root: Option<std::path::PathBuf>,
     pub missing_homes: std::collections::HashSet<String>,
-    /// The START IN choice per workspace for this run (issue #74 D13): the
-    /// child folder, or `None` for the root.
-    pub start_in: std::collections::HashMap<Uuid, Option<String>>,
     /// The filesystem watcher and what it watches (`app/watch.rs`).
     pub(crate) watch: watch::WatchState,
     /// Repositories with a `git worktree list` scan already running — the same
@@ -244,6 +248,16 @@ pub struct App {
     /// one the pointer is over rather than to whichever one has focus.
     pub sidebar_rect: ratatui::layout::Rect,
     pub detail_rect: ratatui::layout::Rect,
+    /// Both panes together, for the divider's arithmetic.
+    pub body_rect: ratatui::layout::Rect,
+    /// The sidebar width chosen by dragging the divider (issue #74 R12),
+    /// live while a drag is under way; `settings.sidebar_width` is what was
+    /// last saved.
+    pub sidebar_width: u16,
+    /// A drag of the divider is under way.
+    pub divider_drag: bool,
+    /// When the divider was last pressed, to tell a double-click.
+    pub divider_last_press: Option<Instant>,
 
     /// First visible line of the detail pane.
     pub detail_scroll: u16,
@@ -297,6 +311,7 @@ impl App {
 
     /// Build an app around explicit state instead of reading disk.
     pub fn with_state(tx: EventTx, state: AppState, settings: Settings) -> Self {
+        let sidebar_width = settings.sidebar_width;
         // The renderers read the active theme from the global; activate the
         // saved one before the first frame so launch never flashes the default.
         // `theme_name` carries the chosen slug — not `theme`, the inert
@@ -334,7 +349,6 @@ impl App {
             last_legacy_live_scan: None,
             worktree_rescan: std::collections::HashSet::new(),
             workspace_rescan: std::collections::HashSet::new(),
-            start_in: std::collections::HashMap::new(),
             workspace_root: None,
             missing_homes: std::collections::HashSet::new(),
             watch: watch::WatchState::default(),
@@ -350,6 +364,10 @@ impl App {
             pointer: None,
             redraw: true,
             sidebar_rect: ratatui::layout::Rect::default(),
+            body_rect: ratatui::layout::Rect::default(),
+            sidebar_width,
+            divider_drag: false,
+            divider_last_press: None,
             detail_rect: ratatui::layout::Rect::default(),
             detail_scroll: 0,
             detail_follow_focus: true,
@@ -517,13 +535,23 @@ impl App {
         // Cloned here so the task needs nothing from state: pins are the app's
         // to own, the scan only honours them.
         let pinned = self.state.pinned_for(path);
-        // A workspace lists every session started anywhere inside it.
+        // A workspace lists its whole tree: every session started anywhere
+        // inside it, and every one in its repositories' worktrees (issue #74
+        // R7), which live outside its folder.
         let under = self.is_workspace_path(path);
+        let worktrees = self
+            .state
+            .workspaces()
+            .iter()
+            .find(|w| w.path == path)
+            .map(|w| self.workspace_worktree_paths(w.id))
+            .unwrap_or_default();
         tokio::spawn(async move {
             let sessions = tokio::task::spawn_blocking(move || {
                 if under {
-                    claude_session::get_sessions_under_with_pins(
+                    claude_session::get_sessions_tree_with_pins(
                         &session_path,
+                        &worktrees,
                         SESSION_LIMIT,
                         &pinned,
                     )
@@ -657,15 +685,20 @@ impl App {
         };
         // A workspace's cards are found the way its list was: in any folder
         // below it, so a transcript not filed under its own cwd's folder is
-        // not dropped by the refresh and re-added by the next scan.
-        let under = self.is_workspace_path(&path);
-        let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
-        for id in ids {
+        // not dropped by the refresh and re-added by the next scan — and a
+        // card from a repository's worktree at that worktree.
+        let scopes: Vec<(String, String, bool)> = sessions
+            .iter()
+            .map(|s| {
+                let (scope, under) = self.session_scope(&path, s);
+                (s.id.clone(), scope, under)
+            })
+            .collect();
+        for (id, read_path, under) in scopes {
             if !self.sessions_refreshing.insert(id.clone()) {
                 continue;
             }
             let tx = self.tx.clone();
-            let read_path = path.clone();
             let read_id = id.clone();
             let event_path = path.clone();
             tokio::spawn(async move {
@@ -786,40 +819,30 @@ impl App {
 
     pub fn rebuild_rows(&mut self) {
         let mut rows = Vec::new();
-        for repo in self.state.repositories() {
-            let active = repo.active_worktrees();
-            rows.push(SidebarRow::Repository {
-                id: repo.id,
-                name: repo.name.clone(),
-                has_worktrees: !active.is_empty(),
-                collapsed: self.collapsed.contains(&repo.id),
-            });
-            if self.collapsed.contains(&repo.id) {
-                continue;
-            }
-            let last_index = active.len().saturating_sub(1);
-            for (index, worktree) in active.iter().enumerate() {
-                rows.push(SidebarRow::Worktree {
-                    repo_id: repo.id,
-                    id: worktree.id,
-                    name: worktree.name.clone(),
-                    branch: informative_branch(
-                        &worktree.branch,
-                        &worktree.name,
-                        &self.settings.branch_prefix,
-                    ),
-                    is_last: index == last_index,
-                });
-            }
+        let top: Vec<&crate::models::Repository> = self.state.top_level_repositories().collect();
+        for repo in top {
+            self.push_repository_rows(&mut rows, repo, 0);
         }
 
-        // Workspaces follow every repository and its worktrees, ahead of the
-        // archived section; a workspace whose folder is missing is hidden.
+        // Workspaces follow every top-level repository and its worktrees,
+        // ahead of the archived section, each folding open onto the
+        // repositories inside it (issue #74 R1); a workspace whose folder is
+        // missing is hidden with its whole subtree.
         for workspace in self.state.visible_workspaces() {
+            let repos = self.state.repositories_in(workspace.id);
+            let collapsed = self.collapsed.contains(&workspace.id);
             rows.push(SidebarRow::Workspace {
                 id: workspace.id,
                 name: workspace.name.clone(),
+                has_repositories: !repos.is_empty(),
+                collapsed,
             });
+            if collapsed {
+                continue;
+            }
+            for repo in repos {
+                self.push_repository_rows(&mut rows, repo, 1);
+            }
         }
 
         if self.state.show_archived && self.state.has_archived_worktrees() {
@@ -844,6 +867,41 @@ impl App {
         // live session belongs to.
         if !self.live_sessions.is_empty() {
             self.agents_index_owners();
+        }
+    }
+
+    /// A repository's row and, unless it is folded shut, its worktrees'.
+    fn push_repository_rows(
+        &self,
+        rows: &mut Vec<SidebarRow>,
+        repo: &crate::models::Repository,
+        depth: u8,
+    ) {
+        let active = repo.active_worktrees();
+        rows.push(SidebarRow::Repository {
+            id: repo.id,
+            name: repo.name.clone(),
+            has_worktrees: !active.is_empty(),
+            collapsed: self.collapsed.contains(&repo.id),
+            depth,
+        });
+        if self.collapsed.contains(&repo.id) {
+            return;
+        }
+        let last_index = active.len().saturating_sub(1);
+        for (index, worktree) in active.iter().enumerate() {
+            rows.push(SidebarRow::Worktree {
+                repo_id: repo.id,
+                id: worktree.id,
+                name: worktree.name.clone(),
+                branch: informative_branch(
+                    &worktree.branch,
+                    &worktree.name,
+                    &self.settings.branch_prefix,
+                ),
+                is_last: index == last_index,
+                depth,
+            });
         }
     }
 
@@ -961,7 +1019,7 @@ impl App {
         if is_workspace {
             // No git header for a workspace: asking git about a plain folder
             // would answer for whatever repository happens to contain it.
-            self.sessions = claude_session::peek_sessions_under(&path, SESSION_LIMIT);
+            self.sessions = claude_session::peek_sessions_tree(&path, SESSION_LIMIT);
             self.note_missing_homes();
             self.sort_visible_sessions();
             self.sessions_refreshing.clear();
@@ -1395,10 +1453,18 @@ impl App {
                 let name = worktree.name.clone();
                 self.bump_worktree_epoch(repo_id);
                 self.state.add_worktree(repo_id, *worktree);
-                // Selecting a row a collapsed repository hides would leave the
-                // cursor pointing at nothing, so the fold opens to reveal what
-                // the user just created.
+                // Selecting a row a collapsed repository (or its workspace)
+                // hides would leave the cursor pointing at nothing, so the
+                // folds open to reveal what the user just created.
                 self.collapsed.remove(&repo_id);
+                if let Some(workspace) = self
+                    .state
+                    .find_repository(repo_id)
+                    .and_then(|repo| self.state.workspace_of(repo))
+                {
+                    let workspace = workspace.id;
+                    self.collapsed.remove(&workspace);
+                }
                 self.state.select_worktree(repo_id, worktree_id);
                 self.rebuild_rows();
                 self.sync_sidebar_index();
@@ -1476,6 +1542,22 @@ impl App {
                 // scroll position are not stale, and a full reload on every
                 // external `git checkout` would yank them out from under the
                 // reader twice a minute.
+                // A selected workspace lists the sessions of its repositories'
+                // worktrees too (issue #74 R7): one coming or going changes
+                // which folders its list reads and the watch covers.
+                let in_selected_workspace = selected.workspace_id().is_some_and(|workspace| {
+                    self.state
+                        .find_repository(repo_id)
+                        .and_then(|repo| self.state.workspace_of(repo))
+                        .is_some_and(|w| w.id == workspace)
+                });
+                if in_selected_workspace
+                    && (!outcome.added.is_empty() || !outcome.removed.is_empty())
+                    && let Some(path) = self.state.selected_path()
+                {
+                    self.scan_sessions(&path);
+                    self.watch_sync();
+                }
                 if self.state.selection != selected {
                     self.rename_target = None;
                     self.reload_detail();

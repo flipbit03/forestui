@@ -83,6 +83,9 @@ pub struct Targets {
     /// Folder names a new project folder must match to belong to the
     /// selected pane: its own name, and for a workspace the `<slug>-` prefix.
     pub session_names: Option<(String, Option<String>)>,
+    /// More folder names that belong to the selected pane: a workspace's
+    /// repository worktrees' own (issue #74 R7).
+    pub session_extra_names: Vec<String>,
     /// `(repository, git common dir)`.
     pub repos: Vec<(Uuid, PathBuf)>,
     /// `(workspace, folder)` for every tracked workspace, hidden included.
@@ -126,7 +129,8 @@ pub fn classify(path: &Path, targets: &Targets) -> Vec<Refresh> {
             ) && (name == own
                 || prefix
                     .as_ref()
-                    .is_some_and(|p| name.starts_with(p.as_str())))
+                    .is_some_and(|p| name.starts_with(p.as_str()))
+                || targets.session_extra_names.iter().any(|n| n == name))
             {
                 out.push(Refresh::Sessions);
                 out.push(Refresh::Rewatch);
@@ -209,6 +213,9 @@ fn real_via_parent(path: &Path) -> PathBuf {
 pub struct WatchInputs {
     /// The selected pane's path, and whether it lists everything below it.
     pub selected: Option<(String, bool)>,
+    /// Worktree folders outside the selected workspace whose sessions its
+    /// list also shows (issue #74 R7).
+    pub selected_worktrees: Vec<String>,
     pub repos: Vec<(Uuid, PathBuf)>,
     pub workspaces: Vec<(Uuid, PathBuf)>,
 }
@@ -243,6 +250,16 @@ pub fn plan(inputs: &WatchInputs) -> Plan {
         targets.session_names = Some(crate::services::claude_session::session_folder_names(
             path, *under,
         ));
+    }
+    for worktree in &inputs.selected_worktrees {
+        targets
+            .session_dirs
+            .extend(crate::services::claude_session::session_dirs(
+                worktree, false,
+            ));
+        targets
+            .session_extra_names
+            .push(crate::services::claude_session::session_folder_names(worktree, false).0);
     }
     targets.repos = inputs
         .repos
@@ -460,6 +477,12 @@ impl App {
                 .state
                 .selected_path()
                 .map(|path| (path.clone(), self.is_workspace_path(&path))),
+            selected_worktrees: self
+                .state
+                .selection
+                .workspace_id()
+                .map(|id| self.workspace_worktree_paths(id))
+                .unwrap_or_default(),
             repos: self
                 .state
                 .repositories()
@@ -803,6 +826,7 @@ mod tests {
                 "/h/.claude/projects/-w-acme-api".into(),
             ],
             session_names: Some(("-w-acme".into(), Some("-w-acme-".into()))),
+            session_extra_names: vec!["-f-acme-api-feat".into()],
             repos: vec![(repo, "/r/demo/.git".into())],
             workspaces: vec![(ws, "/w/acme".into())],
         };
@@ -856,6 +880,7 @@ mod tests {
         let (repo, w) = (Uuid::new_v4(), Uuid::new_v4());
         let planned = plan(&WatchInputs {
             selected: None,
+            selected_worktrees: Vec::new(),
             repos: vec![(repo, common.clone())],
             workspaces: vec![(w, ws.clone()), (Uuid::new_v4(), root.join("gone"))],
         });
@@ -914,6 +939,7 @@ mod tests {
         let id = Uuid::new_v4();
         let planned = plan(&WatchInputs {
             selected: None,
+            selected_worktrees: Vec::new(),
             repos: Vec::new(),
             workspaces: vec![(id, root.join("ws/acme"))],
         });
@@ -950,6 +976,12 @@ mod tests {
             vec![Refresh::Sessions, Refresh::Rewatch]
         );
         assert!(c("/h/.claude/projects/-elsewhere").is_empty());
+        // So does the session folder of one of its repositories' worktrees
+        // (issue #74 R7), which lives outside the workspace.
+        assert_eq!(
+            c("/h/.claude/projects/-f-acme-api-feat"),
+            vec![Refresh::Sessions, Refresh::Rewatch]
+        );
     }
 
     #[test]

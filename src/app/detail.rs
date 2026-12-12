@@ -29,18 +29,13 @@ pub enum Action {
     ClaudeCustom(usize),
     ResumeSession(usize),
     ResumeYolo(usize),
-    ResumeCustom {
-        button: usize,
-        session: usize,
-    },
+    ResumeCustom { button: usize, session: usize },
     RenameSession(usize),
     TogglePinSession(usize),
     DeleteSession(usize),
     RefreshIssues,
     CreateFromIssue(usize),
     RemoveRepository,
-    /// Advance a workspace's START IN choice (issue #74 D13).
-    StartIn,
     RemoveWorkspace,
     Archive,
     Unarchive,
@@ -217,9 +212,19 @@ fn repository(nodes: &mut Vec<DetailNode>, app: &App) {
     let path = repository
         .map(|r| r.source_path.as_str())
         .unwrap_or_default();
+    // A repository inside a workspace (issue #74 R5): a full repository that
+    // says where it lives and has no removal of its own.
+    let workspace = repository.and_then(|r| app.state.workspace_of(r));
 
     nodes.push(DetailNode::Section("MAIN REPOSITORY"));
     text(nodes, format!("Repository: {name}"), theme::title());
+    if let Some(workspace) = workspace {
+        text(
+            nodes,
+            format!("Workspace:  {}", workspace.name),
+            theme::secondary(),
+        );
+    }
     if let Some(branch) = &app.meta.branch {
         text(nodes, format!("Branch:     {branch}"), theme::accent());
     }
@@ -250,21 +255,24 @@ fn repository(nodes: &mut Vec<DetailNode>, app: &App) {
     nodes.push(DetailNode::Rule);
     issues(nodes, app);
 
-    nodes.push(DetailNode::Rule);
-    nodes.push(DetailNode::Section("MANAGE"));
-    controls(
-        nodes,
-        vec![ControlSpec::new(
-            Action::RemoveRepository,
-            "Remove Repository",
-            theme::Variant::Destructive,
-        )],
-    );
+    if workspace.is_none() {
+        nodes.push(DetailNode::Rule);
+        nodes.push(DetailNode::Section("MANAGE"));
+        controls(
+            nodes,
+            vec![ControlSpec::new(
+                Action::RemoveRepository,
+                "Remove Repository",
+                theme::Variant::Destructive,
+            )],
+        );
+    }
     bottom_padding(nodes);
 }
 
-/// The Claude half of the repository pane on a plain folder (issue #74 D11):
-/// no branch, Git Pull, worktrees, rename or issues.
+/// The Claude half of the repository pane on a plain folder (issue #74 R6):
+/// no branch, Git Pull, worktrees, rename or issues. New sessions and Open in
+/// run in the workspace's own folder; its sessions are its whole tree's.
 fn workspace(nodes: &mut Vec<DetailNode>, app: &App) {
     let Some(workspace) = app.state.selected_workspace() else {
         return;
@@ -287,21 +295,6 @@ fn workspace(nodes: &mut Vec<DetailNode>, app: &App) {
         path: workspace.path.clone(),
         style: theme::secondary(),
     });
-
-    nodes.push(DetailNode::Rule);
-    nodes.push(DetailNode::Section("START IN"));
-    let choice = match app.start_in_choice(workspace.id) {
-        Some(child) => format!("{child}/"),
-        None => format!("{}/", workspace.name),
-    };
-    controls(
-        nodes,
-        vec![ControlSpec::new(
-            Action::StartIn,
-            format!("{choice} ▸"),
-            theme::Variant::Normal,
-        )],
-    );
 
     nodes.push(DetailNode::Rule);
     open_in(nodes);

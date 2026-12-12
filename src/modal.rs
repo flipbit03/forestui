@@ -429,6 +429,9 @@ pub struct AddRepositoryModal {
     pub tracked: Vec<TrackedEntry>,
     /// Names already used by repositories and workspaces, with their kind.
     pub names: Vec<(String, &'static str)>,
+    /// Every tracked workspace's folder (resolved) and name: a repository
+    /// directly inside one is already part of it (issue #74 R4).
+    pub workspace_folders: Vec<(PathBuf, String)>,
     /// The last verdict, for the (path, name) it was worked out for.
     evaluated: std::cell::RefCell<Option<Evaluated>>,
 }
@@ -458,6 +461,7 @@ impl AddRepositoryModal {
             focus: Self::FOCUS_PATH,
             tracked: Vec::new(),
             names: Vec::new(),
+            workspace_folders: Vec::new(),
             evaluated: std::cell::RefCell::new(None),
         }
     }
@@ -488,6 +492,10 @@ impl AddRepositoryModal {
                 name: workspace.name.clone(),
             });
             modal.names.push((workspace.name.clone(), "workspace"));
+            modal.workspace_folders.push((
+                crate::state::resolve(&workspace.path),
+                workspace.name.clone(),
+            ));
         }
         modal
     }
@@ -581,6 +589,16 @@ impl AddRepositoryModal {
         }
         match kind {
             AddKind::Repository => {
+                // A repository directly inside a tracked workspace is already
+                // in its tree (issue #74 R4); a deeper one is not, and may be
+                // added on its own.
+                if let Some((_, name)) = self
+                    .workspace_folders
+                    .iter()
+                    .find(|(folder, _)| resolved.parent() == Some(folder.as_path()))
+                {
+                    return fail(format!("Part of workspace '{name}'"), Some(kind));
+                }
                 // Allowed (a repository has no name to change), but said: its
                 // windows would share a name with the workspace's.
                 let name = self.folder_name();
@@ -1220,6 +1238,9 @@ pub struct SettingsModal {
     /// checked on load, and the pickers only return valid ones.
     pub tab_separator: String,
     pub tab_separator_colour: String,
+    /// Not shown here — it is set by dragging the divider — but carried
+    /// through, so saving the dialog keeps the width (issue #74 R12).
+    pub sidebar_width: u16,
     /// The short hostname, read once when the dialog opens, for the help
     /// text that previews the title — never from the draw path.
     pub hostname: Option<String>,
@@ -1294,6 +1315,7 @@ impl SettingsModal {
             tab_icon_position: look.position,
             tab_separator: look.separator,
             tab_separator_colour: look.colour,
+            sidebar_width: settings.sidebar_width,
             hostname: crate::util::short_hostname(),
             integration_status: crate::services::claude_plugin::status(),
             tab: SettingsTab::General,
@@ -1368,6 +1390,7 @@ impl SettingsModal {
             tab_icon_position: self.tab_icon_position.slug().to_string(),
             tab_separator: self.tab_separator.clone(),
             tab_separator_colour: self.tab_separator_colour.clone(),
+            sidebar_width: self.sidebar_width,
         }
     }
 
@@ -2440,6 +2463,32 @@ mod tests {
             "{}",
             status.message
         );
+    }
+
+    /// Issue #74 R4: a repository directly inside a tracked workspace is
+    /// already in its tree; one nested deeper is not, and may be added.
+    #[test]
+    fn add_modal_refuses_a_repository_a_workspace_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("acme");
+        for repo in ["api/.git", "services/billing/.git"] {
+            std::fs::create_dir_all(root.join(repo)).unwrap();
+        }
+        let mut modal = AddRepositoryModal::new();
+        modal.workspace_folders.push((root.clone(), "acme".into()));
+        modal
+            .path
+            .set_value(root.join("api").to_string_lossy().to_string());
+        let status = modal.evaluate();
+        assert!(!status.valid);
+        assert_eq!(status.message, "Part of workspace 'acme'");
+
+        modal
+            .path
+            .set_value(root.join("services/billing").to_string_lossy().to_string());
+        let status = modal.evaluate();
+        assert!(status.valid, "{}", status.message);
+        assert_eq!(status.message, "Adds a Repository: billing");
     }
 
     #[test]

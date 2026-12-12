@@ -33,8 +33,19 @@ pub const BINDINGS: [(char, &str); 13] = [
 /// state: a worktree whose folder is gone still shows `e`.
 pub fn binding_applies(key: char, kind: SelectionKind) -> bool {
     match key {
-        'w' => matches!(kind, SelectionKind::Repository | SelectionKind::Worktree),
-        'e' | 't' | 'o' | 'n' | 'y' | 'd' => kind != SelectionKind::None,
+        'w' => matches!(
+            kind,
+            SelectionKind::Repository
+                | SelectionKind::WorkspaceRepository
+                | SelectionKind::Worktree
+        ),
+        // A repository inside a workspace has no removal of its own (issue
+        // #74 R5): removing the workspace is what untracks it.
+        'd' => !matches!(
+            kind,
+            SelectionKind::None | SelectionKind::WorkspaceRepository
+        ),
+        'e' | 't' | 'o' | 'n' | 'y' => kind != SelectionKind::None,
         'h' => kind == SelectionKind::Worktree,
         _ => true,
     }
@@ -179,7 +190,7 @@ impl App {
         use ratatui::crossterm::event::KeyCode;
 
         // A key the footer does not show for this selection does nothing.
-        if !binding_applies(binding, self.state.selection.kind()) {
+        if !binding_applies(binding, self.state.selection_kind()) {
             return;
         }
 
@@ -307,6 +318,9 @@ mod binding_tests {
         assert_eq!(keys(SelectionKind::Repository), "aqwetonydsrA");
         assert_eq!(keys(SelectionKind::Worktree), "aqwetonyhdsrA");
         assert_eq!(keys(SelectionKind::Workspace), "aqetonydsrA");
+        // A repository inside a workspace: a full repository, but with no
+        // removal of its own (issue #74 R13.3).
+        assert_eq!(keys(SelectionKind::WorkspaceRepository), "aqwetonysrA");
         // `d` names what it does: stop tracking, or delete files.
         let d = |kind| {
             bindings_for(kind)

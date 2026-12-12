@@ -9,6 +9,9 @@
 use super::{App, DetailItem, Focus, SCROLL_STEP, SidebarRow};
 use crate::event::AppEvent;
 
+/// Two presses on the divider this close together are a double-click.
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Pointer motion, held button or not. Either may well leave the frame
 /// identical, so both are left to the handler to mark dirty when it acts.
 pub(super) fn is_pointer_motion(event: &AppEvent) -> bool {
@@ -130,6 +133,9 @@ pub enum HitTarget {
         index: usize,
         click: ModalClick,
     },
+    /// The line between the sidebar and the detail pane: drag it to resize
+    /// the sidebar, double-click it to reset the width (issue #74 R12).
+    Divider,
     /// A notification toast. It does nothing when clicked, but it has to claim
     /// its cells: it is drawn *over* the detail pane, and without a region of
     /// its own the click lands on whichever control it covers — which is how a
@@ -246,7 +252,9 @@ impl App {
             // mid-drag, so this is not gated on where it currently is — only on
             // a drag having started there.
             MouseEventKind::Drag(MouseButton::Left) => {
-                if !modal_open {
+                if self.divider_drag {
+                    self.drag_divider(mouse.column);
+                } else if !modal_open {
                     self.drag_scrollbar(mouse.row);
                 }
                 return;
@@ -256,6 +264,13 @@ impl App {
             // rows beyond where the last motion landed. Applying it before
             // letting go means the thumb finishes where the pointer did.
             MouseEventKind::Up(MouseButton::Left) => {
+                // Wherever the button comes up, the drag ends there — and the
+                // width is saved once, now, not on every motion report.
+                if self.divider_drag {
+                    self.drag_divider(mouse.column);
+                    self.release_divider();
+                    return;
+                }
                 if !modal_open {
                     self.drag_scrollbar(mouse.row);
                 }
@@ -263,6 +278,10 @@ impl App {
                 return;
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if !modal_open && self.hit_at(mouse.column, mouse.row) == Some(HitTarget::Divider) {
+                    self.grab_divider();
+                    return;
+                }
                 if !modal_open && self.grab_scrollbar(mouse.column, mouse.row) {
                     return;
                 }
@@ -290,6 +309,8 @@ impl App {
                 self.select_current_row();
             }
             HitTarget::SidebarToggle(index) => self.toggle_collapsed(index),
+            // Handled on the press itself, above.
+            HitTarget::Divider => {}
             // Swallowed on purpose: the toast has no action, and the whole
             // point of recording it is that the control beneath does not run.
             HitTarget::Notification => {}
@@ -324,6 +345,66 @@ impl App {
         }
     }
 
+    /// A press on the divider: start dragging it — or, a second press within
+    /// [`DOUBLE_CLICK`], put the width back to the default and save it.
+    fn grab_divider(&mut self) {
+        let now = std::time::Instant::now();
+        if self
+            .divider_last_press
+            .is_some_and(|at| now.duration_since(at) <= DOUBLE_CLICK)
+        {
+            self.divider_last_press = None;
+            self.divider_drag = false;
+            self.sidebar_width = crate::models::DEFAULT_SIDEBAR_WIDTH;
+            self.save_sidebar_width();
+            self.redraw = true;
+            return;
+        }
+        self.divider_last_press = Some(now);
+        self.divider_drag = true;
+        self.redraw = true;
+    }
+
+    /// The divider follows the pointer: the sidebar ends at its column. The
+    /// width is clamped as it will be drawn, so dragging past a limit holds
+    /// the divider at the limit rather than letting it run ahead of the
+    /// pointer's return.
+    fn drag_divider(&mut self, column: u16) {
+        let wanted = column.saturating_sub(self.body_rect.x).saturating_add(1);
+        let width = crate::ui::sidebar_width_for(wanted, self.body_rect.width);
+        if width != self.sidebar_width {
+            self.sidebar_width = width;
+            self.redraw = true;
+        }
+    }
+
+    /// The button came up: the drag is over, and its width is kept.
+    fn release_divider(&mut self) {
+        self.divider_drag = false;
+        self.save_sidebar_width();
+        self.redraw = true;
+    }
+
+    /// Write the sidebar width to the settings file, if it changed. Once per
+    /// drag or reset, never per motion report.
+    fn save_sidebar_width(&mut self) {
+        if self.settings.sidebar_width == self.sidebar_width {
+            return;
+        }
+        self.settings.sidebar_width = self.sidebar_width;
+        // Unit tests drive drags too, and must never write the real
+        // settings file.
+        if cfg!(test) {
+            return;
+        }
+        if let Err(error) = crate::services::settings::save_settings(&self.settings) {
+            self.notify(
+                format!("Could not save the sidebar width: {error}"),
+                crate::app::Severity::Error,
+            );
+        }
+    }
+
     /// Fold a repository row shut, or open it again.
     ///
     /// Folding is a view operation and leaves the selection alone — unless the
@@ -332,16 +413,36 @@ impl App {
     /// sidebar cursor pointing at whatever slid into its place, so the selection
     /// falls back to the repository that swallowed it.
     pub fn toggle_collapsed(&mut self, index: usize) {
-        let Some(SidebarRow::Repository { id, .. }) = self.rows.get(index) else {
-            return;
+        let (id, workspace) = match self.rows.get(index) {
+            Some(SidebarRow::Repository { id, .. }) => (*id, false),
+            Some(SidebarRow::Workspace { id, .. }) => (*id, true),
+            _ => return,
         };
-        let id = *id;
         let collapsing = self.collapsed.insert(id);
         if !collapsing {
             self.collapsed.remove(&id);
         }
 
+        if collapsing && workspace {
+            // A repository or worktree inside the workspace being folded
+            // away falls back to the workspace itself.
+            let inside = self
+                .state
+                .selection
+                .repository_id()
+                .and_then(|repo| self.state.find_repository(repo))
+                .and_then(|repo| self.state.workspace_of(repo))
+                .is_some_and(|w| w.id == id);
+            if inside {
+                self.state.select_workspace(id);
+                self.rebuild_rows();
+                self.sync_sidebar_index();
+                self.reload_detail();
+                return;
+            }
+        }
         let hides_selection = collapsing
+            && !workspace
             && self.state.selection.repository_id() == Some(id)
             && self.state.selection.worktree_id().is_some();
         if hides_selection {

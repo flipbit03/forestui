@@ -66,6 +66,10 @@ pub struct AppState {
     /// from the sidebar, kept in the config, shown again when the folder
     /// returns. Runtime only — never written to the file.
     pub hidden_workspaces: std::collections::HashSet<Uuid>,
+    /// Repositories inside a workspace whose folder is gone or no longer a
+    /// repository right now (issue #74 R10): hidden, their entry kept so they
+    /// come back as they were. Runtime only, like `hidden_workspaces`.
+    pub hidden_repositories: std::collections::HashSet<Uuid>,
     /// Pinned Claude sessions per path, in pin order — see
     /// [`crate::models::AppStateData::pinned_sessions`].
     pinned_sessions: std::collections::HashMap<String, Vec<String>>,
@@ -102,6 +106,7 @@ impl AppState {
             repositories: data.repositories,
             workspaces: data.workspaces,
             hidden_workspaces: std::collections::HashSet::new(),
+            hidden_repositories: std::collections::HashSet::new(),
             pinned_sessions: data.pinned_sessions,
             selection: Selection::default(),
             show_archived: false,
@@ -152,6 +157,99 @@ impl AppState {
         self.save();
     }
 
+    /// Point a repository at another spelling of its folder, carrying its
+    /// pins along. Used when a workspace adopts a top-level repository that
+    /// was added through a symlink (issue #74 R3): one repository, one place.
+    pub fn rehome_repository(&mut self, repo_id: Uuid, source_path: String) {
+        let Some(repo) = self.repositories.iter_mut().find(|r| r.id == repo_id) else {
+            return;
+        };
+        let old = std::mem::replace(&mut repo.source_path, source_path.clone());
+        if let Some(pins) = self.pinned_sessions.remove(&old) {
+            self.pinned_sessions.insert(source_path, pins);
+        }
+        self.save();
+    }
+
+    /// The workspace a repository belongs to (issue #74 R2): the one whose
+    /// folder is the repository folder's parent. Derived from the paths every
+    /// time, never stored, and lexical — no disk access — so drawing and
+    /// rebuilding the sidebar can ask freely. Hidden workspaces count: a
+    /// workspace whose folder is away still owns its repositories.
+    pub fn workspace_of(&self, repo: &Repository) -> Option<&Workspace> {
+        let source = crate::util::expanduser(&repo.source_path);
+        let parent = source.parent()?;
+        self.workspaces
+            .iter()
+            .find(|w| crate::util::expanduser(&w.path) == parent)
+    }
+
+    /// Repositories that sit at the top level of the sidebar: every one not
+    /// inside a workspace.
+    pub fn top_level_repositories(&self) -> impl Iterator<Item = &Repository> {
+        self.repositories
+            .iter()
+            .filter(|r| self.workspace_of(r).is_none())
+    }
+
+    /// A workspace's repositories the tree shows, by folder name (R13.5):
+    /// those whose folder is there now.
+    pub fn repositories_in(&self, workspace_id: Uuid) -> Vec<&Repository> {
+        let mut repos: Vec<&Repository> = self
+            .repositories
+            .iter()
+            .filter(|r| !self.hidden_repositories.contains(&r.id))
+            .filter(|r| self.workspace_of(r).is_some_and(|w| w.id == workspace_id))
+            .collect();
+        repos.sort_by(|a, b| a.name.cmp(&b.name));
+        repos
+    }
+
+    /// Every repository a workspace owns, hidden ones included.
+    pub fn all_repositories_in(&self, workspace_id: Uuid) -> Vec<Uuid> {
+        self.repositories
+            .iter()
+            .filter(|r| self.workspace_of(r).is_some_and(|w| w.id == workspace_id))
+            .map(|r| r.id)
+            .collect()
+    }
+
+    /// What kind of thing is selected, telling a repository inside a
+    /// workspace apart from a top-level one (the footer differs).
+    pub fn selection_kind(&self) -> crate::models::SelectionKind {
+        use crate::models::SelectionKind;
+        match self.selection {
+            Selection::Repository(id)
+                if self
+                    .find_repository(id)
+                    .is_some_and(|r| self.workspace_of(r).is_some()) =>
+            {
+                SelectionKind::WorkspaceRepository
+            }
+            selection => selection.kind(),
+        }
+    }
+
+    /// Where a repository's new worktrees go, relative to the forest folder
+    /// (issue #74 R8): `<repo>` for a top-level repository and
+    /// `<workspace>/<repo>` for one inside a workspace, so two workspaces'
+    /// `api` never share a folder.
+    pub fn worktree_parent(&self, repo: &Repository) -> std::path::PathBuf {
+        match self.workspace_of(repo) {
+            Some(workspace) => std::path::Path::new(&workspace.name).join(&repo.name),
+            None => std::path::PathBuf::from(&repo.name),
+        }
+    }
+
+    /// The name a repository's windows carry: `api`, or `acme:api` inside
+    /// workspace `acme` (issue #74 R8).
+    pub fn repository_label(&self, repo: &Repository) -> String {
+        match self.workspace_of(repo) {
+            Some(workspace) => format!("{}:{}", workspace.name, repo.name),
+            None => repo.name.clone(),
+        }
+    }
+
     // ---------------------------------------------------------- workspaces
 
     /// Every tracked workspace, hidden ones included, in insertion order.
@@ -171,12 +269,32 @@ impl AppState {
         self.save();
     }
 
-    /// Stop tracking a workspace. The folder is never touched; its pins go
-    /// with it, so re-adding the same folder later starts clean.
+    /// Stop tracking a workspace and every repository inside it (issue #74
+    /// R3), with their pins. Folders, worktrees on disk and tmux windows are
+    /// never touched; re-adding the same folder later starts clean.
     pub fn remove_workspace(&mut self, workspace_id: Uuid) {
         if let Some(workspace) = self.find_workspace(workspace_id) {
             let path = workspace.path.clone();
             self.pinned_sessions.remove(&path);
+        }
+        let children = self.all_repositories_in(workspace_id);
+        for id in &children {
+            if let Some(repo) = self.find_repository(*id) {
+                let mut paths = vec![repo.source_path.clone()];
+                paths.extend(repo.worktrees.iter().map(|w| w.path.clone()));
+                for path in paths {
+                    self.pinned_sessions.remove(&path);
+                }
+            }
+            self.hidden_repositories.remove(id);
+        }
+        self.repositories.retain(|r| !children.contains(&r.id));
+        if self
+            .selection
+            .repository_id()
+            .is_some_and(|id| children.contains(&id))
+        {
+            self.selection = Selection::default();
         }
         self.workspaces.retain(|w| w.id != workspace_id);
         self.hidden_workspaces.remove(&workspace_id);
@@ -530,20 +648,21 @@ impl AppState {
     }
 
     /// tmux window name for a path: `repo:worktree`, `repo`, `workspace`, or
-    /// `workspace:<relative path>` for a folder inside a workspace (issue #74
-    /// D14). An exact repository or worktree wins over a workspace that
-    /// happens to contain it.
+    /// `workspace:<relative path>` for a folder inside a workspace; a
+    /// repository inside a workspace carries the workspace's name too
+    /// (`acme:api`, `acme:api:feat` — issue #74 R8). An exact repository or
+    /// worktree wins over a workspace that happens to contain it.
     pub fn tmux_window_name(&self, path: &str) -> String {
         for repo in &self.repositories {
             for worktree in &repo.worktrees {
                 if worktree.path == path {
-                    return format!("{}:{}", repo.name, worktree.name);
+                    return format!("{}:{}", self.repository_label(repo), worktree.name);
                 }
             }
         }
         for repo in &self.repositories {
             if repo.source_path == path {
-                return repo.name.clone();
+                return self.repository_label(repo);
             }
         }
         if let Some((workspace, rest)) = self.workspace_containing(path) {
@@ -658,14 +777,39 @@ mod tests {
             "session",
             "a sibling sharing the prefix is not inside"
         );
-        // A repository tracked inside the workspace names its own windows.
+        // A repository inside the workspace, and its worktree, carry the
+        // workspace's name too (issue #74 R8); a top-level one does not.
         let repo = Repository::new("api".into(), s(&api));
         let repo_id = repo.id;
         state.add_repository(repo);
-        assert_eq!(state.tmux_window_name(&s(&api)), "api");
-        let wt = Worktree::new("feat".into(), "feat".into(), s(&api.join("src")));
+        assert_eq!(state.tmux_window_name(&s(&api)), "acme:api");
+        let wt = Worktree::new("feat".into(), "feat".into(), s(&real.join("f/feat")));
         state.add_worktree(repo_id, wt);
-        assert_eq!(state.tmux_window_name(&s(&api.join("src"))), "api:feat");
+        assert_eq!(
+            state.tmux_window_name(&s(&real.join("f/feat"))),
+            "acme:api:feat"
+        );
+        let top = Repository::new("solo".into(), s(&real.join("solo")));
+        let top_path = top.source_path.clone();
+        state.add_repository(top);
+        assert_eq!(state.tmux_window_name(&top_path), "solo");
+        // Its worktrees go to `<forest>/acme/api/…`; a top-level one's to
+        // `<forest>/solo/…`.
+        let api_repo = state.find_repository(repo_id).unwrap().clone();
+        assert_eq!(
+            state.worktree_parent(&api_repo),
+            std::path::PathBuf::from("acme/api")
+        );
+        let solo = state
+            .repositories()
+            .iter()
+            .find(|r| r.name == "solo")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            state.worktree_parent(&solo),
+            std::path::PathBuf::from("solo")
+        );
         // A hidden workspace names nothing.
         let id = state.workspaces()[0].id;
         state.hidden_workspaces.insert(id);

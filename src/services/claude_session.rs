@@ -543,11 +543,6 @@ pub fn session_folder_names(path: &str, under: bool) -> (String, Option<String>)
     (own, under.then(|| under_prefix(&resolved)))
 }
 
-/// [`peek_sessions`] for a workspace's listing ([`get_sessions_under`]).
-pub fn peek_sessions_under(path: &str, limit: usize) -> Option<Vec<ClaudeSession>> {
-    peek_sessions(&under_key(path), limit)
-}
-
 /// Whether `cwd` (as Claude records it: resolved) is `root` or inside it. The
 /// `/` boundary keeps `/w/acme` from holding `/w/acme-other`.
 pub fn is_within(cwd: &str, root: &str) -> bool {
@@ -616,10 +611,6 @@ fn under_owns(base: &Path, resolved: &str, file: &Path, cwd: Option<&str>) -> bo
 /// first, capped at `limit` (issue #74 D15). Cached like
 /// [`get_sessions_for_path`]: an unchanged set of folders and transcripts is
 /// never re-parsed.
-pub fn get_sessions_under(path: &str, limit: usize) -> Vec<ClaudeSession> {
-    sessions_under_in(&claude_projects_dir(), path, limit)
-}
-
 fn sessions_under_in(base: &Path, path: &str, limit: usize) -> Vec<ClaudeSession> {
     let resolved = resolved_string(path);
     let dirs = under_dirs(base, &resolved);
@@ -673,7 +664,7 @@ fn refresh_one_under_in(base: &Path, path: &str, session_id: &str) -> Option<Cla
 }
 
 /// The transcript of `session_id` if it is listed under the workspace at
-/// `path` — found in any of its folders, the way [`get_sessions_under`]
+/// `path` — found in any of its folders, the way [`sessions_under_in`]
 /// found it, and checked against the file itself before anything acts on it.
 fn owned_transcript_under_in(base: &Path, path: &str, session_id: &str) -> Result<PathBuf, String> {
     let resolved = resolved_string(path);
@@ -705,23 +696,73 @@ fn delete_session_under_in(base: &Path, path: &str, session_id: &str) -> Result<
     std::fs::remove_file(&file).map_err(|error| error.to_string())
 }
 
-/// [`get_sessions_with_pins`] for a workspace's listing.
-pub fn get_sessions_under_with_pins(
+/// The cache key a workspace's whole-tree listing is kept under.
+fn tree_key(path: &str) -> String {
+    format!("\0tree:{path}")
+}
+
+/// A workspace's whole tree (issue #74 R7): every session below its folder
+/// ([`sessions_under_in`]) and every session in each of `worktrees` — its
+/// repositories' worktrees, which live in the forest folder, outside it —
+/// newest first, capped at `limit`, pinned ones kept. Each part goes through
+/// its own fingerprint cache, so a transcript written in one folder re-reads
+/// that folder alone. The merged list is remembered for
+/// [`peek_sessions_tree`].
+pub fn get_sessions_tree_with_pins(
     path: &str,
+    worktrees: &[String],
     limit: usize,
     pinned: &[String],
 ) -> Vec<ClaudeSession> {
-    let mut sessions = get_sessions_under(path, limit);
+    sessions_tree_in(&claude_projects_dir(), path, worktrees, limit, pinned)
+}
+
+/// [`get_sessions_tree_with_pins`] under a given projects directory.
+fn sessions_tree_in(
+    base: &Path,
+    path: &str,
+    worktrees: &[String],
+    limit: usize,
+    pinned: &[String],
+) -> Vec<ClaudeSession> {
+    let mut sessions = sessions_under_in(base, path, limit);
+    for worktree in worktrees {
+        for session in sessions_in(base, worktree, limit) {
+            if !sessions.iter().any(|s| s.id == session.id) {
+                sessions.push(session);
+            }
+        }
+    }
+    sort_sessions(&mut sessions, &[]);
+    sessions.truncate(limit);
     for id in pinned {
         if sessions.iter().any(|s| &s.id == id) {
             continue;
         }
-        if let Some(session) = refresh_one_under(path, id) {
+        let found = refresh_one_under_in(base, path, id)
+            .or_else(|| worktrees.iter().find_map(|w| refresh_one_in(base, w, id)));
+        if let Some(session) = found {
             sessions.push(session);
         }
     }
     sort_sessions(&mut sessions, pinned);
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert(
+            (tree_key(path), limit),
+            CacheEntry {
+                fingerprint: (0, None),
+                sessions: sessions.clone(),
+                elsewhere: Vec::new(),
+            },
+        );
+    }
     sessions
+}
+
+/// The last whole-tree listing of a workspace, to paint before its scan
+/// lands.
+pub fn peek_sessions_tree(path: &str, limit: usize) -> Option<Vec<ClaudeSession>> {
+    peek_sessions(&tree_key(path), limit)
 }
 
 /// Re-read one transcript. `None` means it is gone or no longer has any
@@ -2047,6 +2088,58 @@ mod tests {
         // A pinned session is found in whichever folder below it sits.
         assert!(refresh_one_under_in(&base, &ws_path, "deep").is_some());
         assert!(refresh_one_under_in(&base, &ws_path, "sibling").is_none());
+    }
+
+    /// A workspace's list is its whole tree (issue #74 R7): sessions at its
+    /// root, in a plain subfolder, in a repository inside it and in that
+    /// repository's worktree — which lives in the forest, outside the
+    /// workspace — and none from a sibling folder; a pin is kept even past
+    /// the limit, wherever in the tree it sits.
+    #[test]
+    fn a_workspace_lists_its_whole_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(root.path()).unwrap();
+        let base = real.join("projects");
+        let ws = real.join("acme");
+        let api = ws.join("api");
+        let notes = ws.join("notes");
+        let feat = real.join("forest/acme/api/feat");
+        let other = real.join("acme-other");
+        for dir in [&ws, &api, &notes, &feat, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let folder = |p: &Path| base.join(claude_folder_name(&p.to_string_lossy()));
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        transcript(&folder(&ws), "root", &s(&ws));
+        transcript(&folder(&notes), "notes", &s(&notes));
+        transcript(&folder(&api), "api", &s(&api));
+        transcript(&folder(&feat), "feat", &s(&feat));
+        transcript(&folder(&other), "sibling", &s(&other));
+
+        let worktrees = vec![s(&feat)];
+        let found = ids(sessions_tree_in(&base, &s(&ws), &worktrees, 10, &[]));
+        assert_eq!(found, ["api", "feat", "notes", "root"]);
+        assert_eq!(
+            peek_sessions(&tree_key(&s(&ws)), 10).map(|v| v.len()),
+            Some(4),
+            "remembered for the next selection"
+        );
+
+        // Capped at the limit, but a pinned worktree session stays.
+        let capped: Vec<String> =
+            sessions_tree_in(&base, &s(&ws), &worktrees, 1, &["feat".to_string()])
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+        assert_eq!(
+            capped.first().map(String::as_str),
+            Some("feat"),
+            "{capped:?}"
+        );
+        assert!(
+            capped.len() <= 2,
+            "the newest one, plus the pin: {capped:?}"
+        );
     }
 
     /// Deleting from a workspace finds the transcript wherever the listing

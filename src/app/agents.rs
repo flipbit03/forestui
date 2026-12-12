@@ -878,14 +878,22 @@ impl App {
     /// "everything inside" view, so it shows a session a repository inside
     /// it shows too.
     pub(super) fn agents_index_owners(&mut self) {
-        let mut rows: Vec<(String, uuid::Uuid)> = Vec::new();
+        // Each row's path and id, and the workspace whose tree it belongs to
+        // (issue #74 R7): a repository inside a workspace, and its worktrees
+        // — which live outside the workspace's folder — count for it too.
+        let mut rows: Vec<(String, uuid::Uuid, Option<uuid::Uuid>)> = Vec::new();
         for repo in self.state.repositories() {
-            rows.push((resolved(&repo.source_path), repo.id));
+            let workspace = self
+                .state
+                .workspace_of(repo)
+                .filter(|w| !self.state.hidden_workspaces.contains(&w.id))
+                .map(|w| w.id);
+            rows.push((resolved(&repo.source_path), repo.id, workspace));
             for worktree in &repo.worktrees {
-                rows.push((resolved(&worktree.path), worktree.id));
+                rows.push((resolved(&worktree.path), worktree.id, workspace));
             }
         }
-        let paths: Vec<String> = rows.iter().map(|(path, _)| path.clone()).collect();
+        let paths: Vec<String> = rows.iter().map(|(path, _, _)| path.clone()).collect();
         let workspaces: Vec<(String, uuid::Uuid)> = self
             .state
             .visible_workspaces()
@@ -896,17 +904,20 @@ impl App {
             .values()
             .filter_map(|live| {
                 let cwd = resolved(&live.cwd);
-                let mut owners: Vec<uuid::Uuid> = deepest_owner(&cwd, &paths)
-                    .and_then(|owner| rows.iter().find(|(path, _)| path == owner))
-                    .map(|(_, id)| *id)
-                    .into_iter()
-                    .collect();
+                let row = deepest_owner(&cwd, &paths)
+                    .and_then(|owner| rows.iter().find(|(path, _, _)| path == owner));
+                let mut owners: Vec<uuid::Uuid> = row.map(|(_, id, _)| *id).into_iter().collect();
                 owners.extend(
                     workspaces
                         .iter()
                         .filter(|(root, _)| crate::services::claude_session::is_within(&cwd, root))
                         .map(|(_, id)| *id),
                 );
+                if let Some((_, _, Some(workspace))) = row
+                    && !owners.contains(workspace)
+                {
+                    owners.push(*workspace);
+                }
                 (!owners.is_empty()).then(|| (live.session_id.clone(), owners))
             })
             .collect();
