@@ -3,12 +3,13 @@
      gh cli: ok (sweep-user)      │
 ──────────────────────────────────│  MAIN REPOSITORY
 ▼ alpha                           │  Repository: api
-└─ wt-a-renamed [feat/wt-a-v2]    │  Branch:     main
-  beta                            │  Commit:     <sha> (<rel>)
-▼ gamma                           │
-└─ gamma-imported [feat/imported] │  ┌────────────────────────┐ ┌──────────────┐
-  ◐ api                           │  │ ↓ Git Pull (No remote) │ │ Add Worktree │
-📁 ◐ acme                          │  └────────────────────────┘ └──────────────┘
+└─ wt-a-renamed [feat/wt-a-v2]    │  Workspace:  acme
+  beta                            │  Branch:     main
+▼ gamma                           │  Commit:     <sha> (<rel>)
+└─ gamma-imported [feat/imported] │
+▼ 📁  acme                         │  ┌────────────────────────┐ ┌──────────────┐
+    api                           │  │ ↓ Git Pull (No remote) │ │ Add Worktree │
+    web                           │  └────────────────────────┘ └──────────────┘
                                   │
                                   │  ──────────────────────────────────────────────────────────────────────────────────────────────────
                                   │
@@ -36,7 +37,7 @@
                                   │  CLAUDE: RECENT SESSIONS
                                   │
                                   │  ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
-                                  │  │ fix the dns check in the api · ● live in acme:api:2                ┌────────┐ ┌──────┐ ┌──────┐│
+                                  │  │ fix the dns check in the api                                       ┌────────┐ ┌──────┐ ┌──────┐│
                                   │  │                                                                    │ Claude │ │ YOLO │ │ Opus ││
                                   │  │ claude: on it                                                      └────────┘ └──────┘ └──────┘│
                                   │  │                                                                      ┌────────┐ ┌─────┐ ┌─────┐│
@@ -65,16 +66,15 @@
                                   │  │                                                                                                │
                                   │  └────────────────────────────────────────────────────────────────────────────────────────────────┘
                                   │
-                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────────
                                   │
-                                  │  MANAGE
                                   │
-                                  │  ┌───────────────────┐
-                                  │  │ Remove Repository │
-                                  │  └───────────────────┘
                                   │
-                                  │                                            Detected worktree 'ext'
-                                  │                                            Worktree 'ext' was removed outside forestui
                                   │
- a Add  q Quit  w Add Worktree  e Editor  t Terminal  o Files  n Claude  y YOLO  d Remove  s Settings  r Refresh  A Archived
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+ a Add  q Quit  w Add Worktree  e Editor  t Terminal  o Files  n Claude  y YOLO  s Settings  r Refresh  A Archived
 [forestui-0:forestui-dev-<hhmm>* 1:edit|alpha:wt-a  2:term|alpha:wt-a  3:files|alpha:wt-a  4:claude|alpha:wt-a >"<host>" <clock>

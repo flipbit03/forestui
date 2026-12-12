@@ -7,9 +7,9 @@
   beta                            │  Branch:     feat/wt-a-v2
 ▼ gamma                           │  Based on:   main (<sha>)
 └─ gamma-imported [feat/imported] │  Commit:     <sha> (<rel>)
-📁 acme                            │
-                                  │  ┌────────────────────────┐
-                                  │  │ ↓ Git Pull (No remote) │
+▼ 📁  acme                         │
+    api                           │  ┌────────────────────────┐
+    web                           │  │ ↓ Git Pull (No remote) │
                                   │  └────────────────────────┘
                                   │
                                   │  ──────────────────────────────────────────────────────────────────────────────────────────────────

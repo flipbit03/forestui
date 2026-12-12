@@ -1,4 +1,4 @@
-$
+claude stub --remote-control -n acme:api:feat --session-id <uuid>
 
 
 
@@ -77,4 +77,4 @@ $
 
 
 
-[forestui-<lpha:wt-a:2  7:opus|alpha:wt-a:3  8:term|beta  9:claude|acme  10:claude|acme:api  11:term|acme:api*"<host>" <clock>
+[forestui-<:wt-a:3  8:term|beta  9:claude|acme  10:claude|acme:api  11:term|acme:api  12:claude|acme:api:feat*"<host>" <clock>
