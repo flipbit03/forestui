@@ -995,6 +995,17 @@ everything; if another terminal is still attached it says so and prints the
 Suggest it whenever a change needs judging by eye or by feel — layout, colours,
 timing, anything involving Claude — and the user wants to try it themselves.
 
+**Every new feature asks whether the sandbox should stage it.** The sandbox
+is how a change gets tried by hand, so a feature it cannot reach — because
+its default scene holds nothing that exercises it — goes untested by the
+person reviewing it. When adding a feature, consider whether
+`scripts/sandbox.sh` should stage something for it: a fixture in the default
+scene (the demo workspace `acme`, with a repository that has a worktree, was
+added this way for issue #74), or a flag to bring in a real one
+(`--repo`, `--workspace`). Keep the default scene the one a plain
+`scripts/sandbox.sh` shows, so a reviewer who never passes flags still sees
+the new feature. If the answer is no, say why in the PR.
+
 **It is also how *you* test against a real Claude.** Every real-Claude
 acceptance run of the agent status (issue #65) was this script driven inside a
 `tu` session — the stubbed fixtures cannot show hook timing, dialogs or the
