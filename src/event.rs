@@ -41,6 +41,23 @@ pub struct DetailMeta {
     pub path_exists: bool,
 }
 
+/// A resume of a session that is live in a window, waiting on the check of
+/// whether its Claude is still there (`live::claude_gone`, run off the loop).
+#[derive(Debug, Clone)]
+pub struct ResumeCheck {
+    /// The check's answer: the session's claude is definitely gone.
+    pub gone: bool,
+    /// Where the session resumes (its own folder), and how.
+    pub home: String,
+    pub session_id: String,
+    pub yolo: bool,
+    pub custom_button: Option<usize>,
+    pub seed: Option<String>,
+    /// The window it was live in, for the Switch offer.
+    pub window_id: String,
+    pub window_name: String,
+}
+
 #[derive(Debug)]
 pub enum AppEvent {
     /// A raw terminal event (key, resize, focus, mouse).
@@ -87,6 +104,33 @@ pub enum AppEvent {
         session: Box<Option<ClaudeSession>>,
         result: Result<(), String>,
     },
+    /// A workspace's folder was checked: whether it exists, and its direct
+    /// children that hold a git repository (issue #74 D12, D18). `None`
+    /// children means the folder is missing.
+    WorkspaceScanned {
+        id: Uuid,
+        children: Option<Vec<String>>,
+    },
+    /// A workspace check could not run (its task failed): release the guard
+    /// and change nothing.
+    WorkspaceScanFailed { id: Uuid },
+    /// The resume guard's liveness check answered.
+    ResumeChecked(Box<ResumeCheck>),
+    /// Something changed on disk under a watched folder (issue #74 D19);
+    /// the fold works out what to refresh.
+    Fs(Vec<std::path::PathBuf>),
+    /// The watcher lost events (an overflowed queue) or reported an error,
+    /// with the error if there was one: what changed is unknown, so the fold
+    /// reconciles everything.
+    FsLost(Option<String>),
+    /// The folders to watch were worked out off the loop; the bool asks for
+    /// every watch to be dropped and re-added (a reconcile).
+    WatchPlan(Box<crate::app::watch::Plan>, bool),
+    /// A repository's git common dir was resolved, for its watches.
+    GitCommonDir {
+        repo_id: Uuid,
+        dir: Option<std::path::PathBuf>,
+    },
     /// GitHub issues for a repository finished loading.
     Issues {
         path: String,
@@ -118,6 +162,10 @@ pub enum AppEvent {
         repo_id: Uuid,
         worktree: Box<Worktree>,
     },
+    /// forestui's own worktree create for this repository ended, either way
+    /// (sent after `WorktreeAdded` when it succeeded). Releases the hold on
+    /// the repository's scans.
+    WorktreeCreateEnded { repo_id: Uuid },
     /// A `git worktree list` scan finished; the fold reconciles the config
     /// against it (git is the source of truth for which worktrees exist).
     /// `None` means git itself failed — the fold releases the in-flight guard

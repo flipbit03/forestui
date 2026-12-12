@@ -75,7 +75,9 @@ forestui/
 │   │   ├── detail.rs         # Detail-pane content walk (single source of truth)
 │   │   ├── keys.rs           # Keyboard input and the rename fields
 │   │   ├── mouse.rs          # Hit testing, hover, wheel routing, scrollbar
-│   │   └── actions.rs        # What activating a control does; spawned flows
+│   │   ├── actions.rs        # What activating a control does; spawned flows
+│   │   ├── workspaces.rs     # Workspaces: add/remove, scans, the repository tree
+│   │   └── watch.rs          # Filesystem events for every folder check
 │   ├── event.rs              # AppEvent + the single event channel
 │   ├── modal.rs              # Modal stack: state, focus model, key handling
 │   ├── models.rs             # Serde models (config file schemas)
@@ -211,7 +213,9 @@ the fold, not the task: a result the fold drops must not be announced.
 
 **The worktree list is reconciled against git, not owned by the config.**
 `git worktree list` is scanned in the background (startup, repo add, selection
-change, focus return, a 30s sweep) and the fold adopts, prunes and
+change, focus return, `r`, and whenever the watcher sees the repository's git
+admin folder change — see "Folder changes are events, not timers") and the
+fold adopts, prunes and
 branch-corrects via `AppState::reconcile_worktrees` — the config only
 annotates worktrees (name, archived flag, sort order). A scan result is a
 *snapshot*, so it must never outrank a fresher mutation: results carry the
@@ -220,6 +224,75 @@ folded in between, and entries in `removals_in_flight` / `renames_in_flight`
 are excluded from reconciliation entirely. Any new worktree-mutating flow must
 bump the epoch in its fold and, if it has a mid-flight window a listing could
 misread, register itself in an in-flight set.
+
+**Folder changes are events, not timers.** Nothing re-checks a folder on a
+clock (issue #74). `app/watch.rs` runs one `notify` watcher (inotify on Linux,
+FSEvents on macOS). Its callback only hands raw events to a batching thread,
+which gathers a burst for 250ms and sends it as one `AppEvent::Fs` — or, for
+an overflowed queue (a `Rescan` event, which carries no path) or a watcher
+error, `AppEvent::FsLost`, which reconciles everything; that is why it does
+not use a debouncer crate, which drops such events. The fold maps each path
+to a refresh with the pure `watch::classify`, which works from paths alone —
+FSEvents coalesces kinds into flags. Events that only say something was
+*opened or read* are dropped in the callback (`is_access_only`): inotify
+reports those too, and forestui's own scans read the folders they watch
+(`git worktree list` opens `.git/HEAD`), so forwarding them made every scan
+trigger the next — an idle loop no frame would ever show. Every watch is non-recursive: the
+heartbeat directory (live scan), Claude's projects directory and the selected
+pane's session folders (session scan), each repository's git common dir, its
+`worktrees/` and every `worktrees/<name>/` (worktree scan — only `HEAD`,
+`gitdir`, `locked` and folders coming and going count; `index`, `logs/` and
+`*.lock` are noise), and
+each workspace's folder, its parent (the folder vanishing or returning) and
+its direct subfolders (a child becoming a repository; a plain file written in
+a workspace's root costs one `stat` and nothing more).
+
+- **Planning is off the loop.** What to watch is listed and resolved on a
+  blocking task (`watch::plan`, from the plain-data `WatchInputs`) and comes
+  back as `AppEvent::WatchPlan`; the fold applies it as one `paths_mut` batch
+  (each separate call restarts the FSEvents stream on macOS) and caches the
+  targets that event batches are classified against. A plan asked for while
+  one runs is queued, not dropped.
+- **Scans queue, they do not drop.** Each scan keeps its in-flight guard, but
+  a request that arrives mid-scan sets a rescan flag (`sessions_rescan`,
+  `worktree_rescan`, `workspace_rescan`) — with no timer to catch up, the last
+  change of a burst would otherwise be lost for good.
+- **Transcripts are throttled.** A working agent appends to its transcript
+  many times a second and each session rescan re-parses it, so
+  transcript-driven rescans run at most every 3s, with a trailing one owed to
+  the burst's end (run from the UI tick — a deferred action, not a check).
+- **Folder events repaint only through what they change**, like the scans.
+- **What a watch can miss** — a parent deleted under a workspace, a mount
+  that changed — `App::reconcile_all` catches: at startup, on terminal focus
+  return, when tmux reports forestui's own window becoming the viewed one (the
+  only signal under `--no-focus-events`), and on `r`; it also drops and
+  re-adds every watch. The two return triggers share one reconcile within
+  2s (`reconcile_on_return`); `r` and lost events always reconcile. An event naming
+  a watched folder that is gone or back as another inode (removed, renamed,
+  recreated — not merely touched) drops that watch and every watch below it
+  at once, so the rewatch adds them afresh — an inotify watch follows the
+  inode. Under tmux older than 3.2, which pushes no window notices, the live
+  map alone keeps a 10s re-check (`LEGACY_LIVE_SCAN`).
+- **Failure** is said **once** per run; a folder that vanished between the
+  plan and the watch is not a failure. Without a heartbeat watch (the watcher
+  would not start, say at the inotify instance limit) the agent engine falls
+  back to its old per-tick `stat` of that one folder: a frozen agent status is
+  the costliest thing a missing watch could cause.
+- **The cost of no timer:** a Claude that dies without its `SessionEnd`
+  hook (a crash, `kill -9`) leaves its heartbeat file — and, in a forestui
+  window, its shell and so its window — behind, and nothing on disk changes.
+  While any session forestui displays is working or waiting, the agent
+  engine re-checks liveness (a live scan) every 5s (`LIVENESS_CHECK`), so a
+  Claude that dies mid-turn — in a forestui window or anywhere else — loses
+  its badge within seconds. While idle, it stays "live" until the
+  next heartbeat event, selection change, focus return or `r`, rather than
+  ageing out within 10s. Resume re-checks the session's heartbeat before
+  offering to switch to its window (`live::claude_gone`, which fails closed:
+  no file or a `ps` that could not run counts as alive): a claude pid that is
+  dead (a crash) lets the resume through, while one that is merely suspended (Ctrl-Z — its pane is
+  at a shell, but `fg` can continue it) keeps the Switch offer, as does a
+  session known only from its window stamp. Delete re-checks both tmux and
+  the heartbeats before removing a transcript.
 
 **The tick must earn its repaints.** Ticks arrive ten times a second; an idle
 frame repaints once a second (matching the second granularity of the relative
@@ -409,8 +482,10 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   `tool_name == AskUserQuestion`. A `SessionStart` with `source: compact` is
   a compaction mid-turn and keeps the current status. The JSON is built by
   `jq -n`, never by `printf`.
-- **Noticing.** One `stat` of the heartbeat directory per tick triggers a live
-  scan; tmux pushes window switches, closes and client changes.
+- **Noticing.** The heartbeat directory is watched (`app/watch.rs`): any
+  change there triggers a live scan, re-run right after if one was already
+  in flight (one `stat` a tick only when the watch is unavailable). tmux
+  pushes window switches, closes and client changes.
 - **What hooks cannot see.** No hook fires on Esc, on an approval or answer
   (until the tool finishes), or on some denials. While a session is taken to be
   working or waiting, its pane is read once a second (`agent_status::classify`):
@@ -708,6 +783,84 @@ offline is silence rather than a doomed download or a nag.
 `install.sh` and the release workflow. Drift there is a silent 404 on every
 update, which is why a test asserts the shape.
 
+### Workspaces
+
+A **workspace** (issue #74) is a plain folder — usually holding several
+repositories — tracked for running agents in, and shown as a **tree**:
+workspace › the git repositories directly inside it › their worktrees. The
+workspace itself is a separate type, `models::Workspace { id, name, path }`,
+in its own `workspaces` list of `.forestui-config.json`, and deliberately
+**not** a flag on `Repository`: every function that takes a `Repository`
+assumes git, and none of them can be handed a workspace. The repositories
+inside it, on the other hand, are ordinary `Repository` entries — worktrees,
+Git Pull, issues, agent status and all — so all the per-repository machinery
+(worktree scans, git-dir watches, epochs, in-flight sets) serves them as is.
+`Selection` is an enum (`None`, `Repository`, `Worktree`, `Workspace`); it is
+not persisted, so its shape is free.
+
+- **Membership is derived, never stored.** A repository belongs to the
+  workspace whose folder is its folder's parent (`AppState::workspace_of`,
+  lexical so drawing can ask freely). The workspace's child scan
+  (`workspaces::child_repositories`, off the loop) lists the direct children
+  holding `.git`, and its fold (`adopt_workspace_children`, on the loop — the
+  config's single writer) tracks a new one, moves a top-level repository
+  that is the same folder under another spelling (a symlink) instead of
+  tracking it twice, and **hides** one that went away
+  (`AppState::hidden_repositories`, runtime only) — never untracks it, so it
+  returns with its worktree names. Plain subfolders and deeper repositories
+  get no node. Removing a workspace untracks every repository inside it
+  (and drops their pins); folders, worktrees and windows are never touched.
+- **Adding.** One modal under `a`, and the path decides the kind: a folder
+  with `.git` can only be a repository, any other directory only a workspace.
+  A workspace gets a Name field that follows the folder name until edited;
+  names may not repeat a tracked repository's or workspace's, and no path —
+  compared resolved — may be tracked twice. A repository directly inside a
+  tracked workspace is refused as `Part of workspace '<name>'` (checked before
+  "Already tracked", since the scan has usually tracked it already); adding a
+  workspace absorbs the top-level repositories inside it.
+- **The workspace pane** is the Claude half of a repository's, built by
+  `workspace()` in the content walk: header with "N repositories inside",
+  LOCATION, OPEN IN, CLAUDE, RECENT SESSIONS, MANAGE. New windows open in the
+  selected node's own folder (`App::launch_dir`) — the workspace's root here;
+  to start inside a repository, select its node. A repository inside a
+  workspace gets today's repository pane plus a `Workspace:` line, and no
+  MANAGE: it is untracked only with its workspace, so `d` is hidden there.
+- **Names and folders.** Windows are `acme`, `acme:api`, `acme:api:<wt>`, and
+  `acme:<relative path>` for any other folder inside (`AppState::
+  repository_label`, `tmux_window_name`). A repository inside a workspace
+  creates its worktrees in `<forest>/<workspace>/<repo>/<name>`
+  (`AppState::worktree_parent`), so two workspaces' `api` never share one.
+- **Sessions are the whole tree.** The workspace lists every transcript
+  recorded at or below its folder (folders whose name extends its slug, kept
+  only when the recorded `cwd` is inside, with a `/` boundary) **plus** every
+  session in its repositories' worktrees, which live outside it
+  (`claude_session::get_sessions_tree_with_pins`; each folder through its
+  own fingerprint cache, and those worktrees' session folders join the watch
+  while it is selected). Cards say where they ran (`in api/`, `in api:feat`,
+  `App::session_subdir`). A resume starts in the folder the session was
+  started in (`App::session_home`); refresh, rename and delete use
+  `App::session_scope` — the `_under` lookups for a folder inside the
+  workspace, the worktree's own for a worktree session.
+- **Live status is multi-owner.** A session counts for the deepest tracked
+  repository or worktree holding it *and* for its workspace — by path for
+  folders inside it, by membership for its repositories' worktrees — so the
+  workspace row summarizes its whole tree, folded or not. The outer summary
+  stays per session.
+- **A missing folder hides the row** (`AppState::hidden_workspaces`, runtime
+  only) with its whole subtree, and keeps the entry; the row returns when the
+  folder does.
+- **The footer** hides keys that do not apply to the selected kind
+  (`keys::binding_applies`, `AppState::selection_kind` — which tells a
+  repository inside a workspace apart), and a hidden key typed does nothing.
+  `d` reads "Remove" on a repository or workspace (it only stops tracking —
+  the folder is never touched) and "Delete" on a worktree (it deletes files).
+- **The divider is draggable.** The sidebar's right border is a hit target
+  (`HitTarget::Divider`): a press starts a drag, motion resizes live, the
+  release saves `sidebar_width` to `settings.json` once, and a second press
+  within 400ms puts the default (35) back. The width is clamped where it is
+  drawn (`ui::sidebar_width_for`: at least 20, at most half the body), so a
+  narrow terminal draws it narrower without forgetting the choice.
+
 ### Multi-Forest Support
 The forest directory is a CLI argument, not a setting:
 
@@ -770,10 +923,12 @@ able to produce a torn file.
 ### Adding a Key Binding
 1. Add it to `BINDINGS` in `src/app/keys.rs` — the footer renders this table
    and is the app's *only* key-discovery surface (there is no help screen; the
-   `?` toast was removed with issue #30). A test asserts the whole footer fits
-   140 columns, so a new entry means shortening a label somewhere; entries
-   that do not fit a narrower terminal clip from the right and lose their
-   click target
+   `?` toast was removed with issue #30). Say in `binding_applies` which kinds
+   of selection it applies to: the footer shows, and `run_binding` honours,
+   only those. A test asserts the footer fits 140 columns for the widest kind
+   (a worktree, which shows every key), so a new entry means shortening a
+   label somewhere; entries that do not fit a narrower terminal clip from the
+   right and lose their click target
 2. Handle the key in the `handle_key` match in the same file
 
 ### Adding a Modal
@@ -800,6 +955,11 @@ able to produce a torn file.
    unrelated settings to save space; every page has `SETTINGS_PAGE_ROWS`, the
    tallest page's height, and raising it is the honest fix.
 3. Settings are persisted to `~/.config/forestui/settings.json`
+4. A setting with no control in the dialog — `sidebar_width`, set by dragging
+   the divider — must still be carried through `SettingsModal` (read in
+   `new`, written back in `to_settings`), or saving the dialog resets it.
+   Code that saves one outside the dialog skips the write under `cfg!(test)`:
+   unit tests must never touch the real settings file.
 
 ## Testing
 
@@ -823,7 +983,9 @@ look — while their real forestui keeps running. Run from a terminal tab
 server (`TMUX_TMPDIR`), a private `HOME` and a private Claude config holding
 only copies of the login and global Claude state, with a throwaway forest
 (a demo repository with two worktrees, or clones of real ones via
-`--repo <path>`, repeatable). Every repository and worktree it starts with is pre-trusted in Claude (a
+`--repo <path>`, repeatable; plus a demo workspace `acme` holding two
+repositories and a plain folder, or a real one staged via `--workspace <path>`,
+repeatable, its repositories cloned). Every repository and worktree it starts with is pre-trusted in Claude (a
 worktree created during testing asks once, as it would anywhere), the
 user's `~/.tmux.conf` and git identity are copied in, their shell dotfiles are
 kept out, and Remote Control is off. Detaching or closing the tab deletes
@@ -832,6 +994,17 @@ everything; if another terminal is still attached it says so and prints the
 
 Suggest it whenever a change needs judging by eye or by feel — layout, colours,
 timing, anything involving Claude — and the user wants to try it themselves.
+
+**Every new feature asks whether the sandbox should stage it.** The sandbox
+is how a change gets tried by hand, so a feature it cannot reach — because
+its default scene holds nothing that exercises it — goes untested by the
+person reviewing it. When adding a feature, consider whether
+`scripts/sandbox.sh` should stage something for it: a fixture in the default
+scene (the demo workspace `acme`, with a repository that has a worktree, was
+added this way for issue #74), or a flag to bring in a real one
+(`--repo`, `--workspace`). Keep the default scene the one a plain
+`scripts/sandbox.sh` shows, so a reviewer who never passes flags still sees
+the new feature. If the answer is no, say why in the PR.
 
 **It is also how *you* test against a real Claude.** Every real-Claude
 acceptance run of the agent status (issue #65) was this script driven inside a
@@ -866,12 +1039,13 @@ interactions, or UI regressions. Use the `test-forestui` skill to drive forestui
 in a headless terminal with `tu` and verify the change works. Do this
 proactively, not only when asked.
 
-`doc/rust-rewrite/TU_USECASES.md` is the acceptance playbook: 96 numbered
+`doc/rust-rewrite/TU_USECASES.md` is the acceptance playbook: 115 numbered
 scenarios with exact keystrokes and expected output. The P0 cases are the
 regression suite — run the relevant ones after any behavioural change.
 
 UC-53–70 (except the retired UC-59), the flow cases UC-78–84/86, the
-guards UC-90/96 and the tab-tag cases UC-99–102 are automated —
+guards UC-90/96, the tab-tag cases UC-99–102 and the workspace cases
+UC-103–115 are automated —
 frames plus on-disk assertions (`ASSERTIONS.txt`). Capture a build and compare
 two builds with:
 

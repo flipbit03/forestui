@@ -24,16 +24,16 @@
 
 
 
-
                               ┌──────────────────────────────────────────────────────────────────────────────┐
                               │                                                                              │
-                              │   Add Repository                                                             │
+                              │   Add                                                                        │
                               │                                                                              │
-                              │  Repository Path                                                             │
+                              │  Path                                                                        │
+                              │  A git folder becomes a repository; any other folder, a workspace.           │
                               │  ┌────────────────────────────────────────────────────────────────────────┐  │
                               │  │<ROOT>/src/gamma                                         │  │
                               │  └────────────────────────────────────────────────────────────────────────┘  │
-                              │  Repository: gamma                                                           │
+                              │  Adds a Repository: gamma                                                    │
                               │                                                                              │
                               │                        ┌────────────────┐ ┌────────┐                         │
                               │                        │ Add Repository │ │ Cancel │                         │

@@ -2,6 +2,7 @@
 
 use super::{Action, App, DetailItem, Field, Focus, PAGE_STEP};
 use crate::modal::{AddRepositoryModal, Modal, SettingsModal};
+use crate::models::SelectionKind;
 use crate::ui::widgets::{TextInput, is_plain_press};
 
 /// Every key binding, in the order the footer renders them: `q` is declared
@@ -11,7 +12,7 @@ use crate::ui::widgets::{TextInput, is_plain_press};
 /// review, not by accident. `handle_key` below must handle every character
 /// listed here.
 pub const BINDINGS: [(char, &str); 13] = [
-    ('a', "Add Repo"),
+    ('a', "Add"),
     ('q', "Quit"),
     ('w', "Add Worktree"),
     ('e', "Editor"),
@@ -25,6 +26,44 @@ pub const BINDINGS: [(char, &str); 13] = [
     ('r', "Refresh"),
     ('A', "Archived"),
 ];
+
+/// Whether a footer key does anything for this kind of selection (issue #74
+/// D10). Keys that do not are hidden from the footer and ignored when typed,
+/// so the footer never shows a key that does nothing. By kind only, never by
+/// state: a worktree whose folder is gone still shows `e`.
+pub fn binding_applies(key: char, kind: SelectionKind) -> bool {
+    match key {
+        'w' => matches!(
+            kind,
+            SelectionKind::Repository
+                | SelectionKind::WorkspaceRepository
+                | SelectionKind::Worktree
+        ),
+        // A repository inside a workspace has no removal of its own (issue
+        // #74 R5): removing the workspace is what untracks it.
+        'd' => !matches!(
+            kind,
+            SelectionKind::None | SelectionKind::WorkspaceRepository
+        ),
+        'e' | 't' | 'o' | 'n' | 'y' => kind != SelectionKind::None,
+        'h' => kind == SelectionKind::Worktree,
+        _ => true,
+    }
+}
+
+/// The footer entries for this kind of selection, in [`BINDINGS`] order.
+/// `d` reads "Remove" where it only stops tracking (a repository or a
+/// workspace — the folder is never touched) and "Delete" where it deletes
+/// files (a worktree); both are six columns, so the footer's width holds.
+pub fn bindings_for(kind: SelectionKind) -> impl Iterator<Item = (char, &'static str)> {
+    BINDINGS
+        .iter()
+        .filter(move |(key, _)| binding_applies(*key, kind))
+        .map(move |&(key, label)| match (key, kind) {
+            ('d', SelectionKind::Repository | SelectionKind::Workspace) => (key, "Remove"),
+            _ => (key, label),
+        })
+}
 
 impl App {
     // --------------------------------------------------------------------- keys
@@ -150,11 +189,19 @@ impl App {
     pub(super) fn run_binding(&mut self, binding: char) {
         use ratatui::crossterm::event::KeyCode;
 
+        // A key the footer does not show for this selection does nothing.
+        if !binding_applies(binding, self.state.selection_kind()) {
+            return;
+        }
+
         match KeyCode::Char(binding) {
             KeyCode::Char('q') => self.request_quit(),
-            KeyCode::Char('a') => self
-                .modals
-                .push(Modal::AddRepository(AddRepositoryModal::new())),
+            KeyCode::Char('a') => {
+                self.modals
+                    .push(Modal::AddRepository(AddRepositoryModal::for_state(
+                        &self.state,
+                    )))
+            }
             KeyCode::Char('w') => self.action_add_worktree(),
             KeyCode::Char('e') => self.run_action(Action::Editor),
             KeyCode::Char('t') => self.run_action(Action::Terminal),
@@ -172,8 +219,9 @@ impl App {
                 self.rebuild_rows();
                 self.reload_detail();
                 // Refresh is the gesture for "I know something changed" — it
-                // must rescan worktrees too, not just repaint what is tracked.
-                self.scan_all_worktrees();
+                // runs the whole reconcile: worktrees, workspaces, sessions,
+                // and every folder watch re-registered.
+                self.reconcile_all();
             }
             KeyCode::Char('A') => {
                 self.state.show_archived = !self.state.show_archived;
@@ -224,22 +272,63 @@ impl App {
 
 #[cfg(test)]
 mod binding_tests {
-    use super::BINDINGS;
+    use super::{BINDINGS, bindings_for};
+    use crate::models::SelectionKind;
+
+    const KINDS: [SelectionKind; 4] = [
+        SelectionKind::None,
+        SelectionKind::Repository,
+        SelectionKind::Worktree,
+        SelectionKind::Workspace,
+    ];
 
     /// The footer is the app's only key-discovery surface, so it has to fit
     /// the widths people actually run. One entry costs `" k "` (3) plus
     /// `"{label} "`; the final trailing space may fall off the edge. The sweep
     /// captures at 140 columns — an entry that does not fit there is invisible
-    /// in every baseline and undiscoverable on most real terminals.
+    /// in every baseline and undiscoverable on most real terminals. Measured
+    /// for the widest selection kind, whichever that is.
     #[test]
     fn the_footer_fits_a_140_column_terminal() {
-        let width: usize = BINDINGS
+        let widest = KINDS
             .iter()
-            .map(|(_, label)| 3 + label.chars().count() + 1)
-            .sum();
+            .map(|&kind| {
+                bindings_for(kind)
+                    .map(|(_, label)| 3 + label.chars().count() + 1)
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
         assert!(
-            width - 1 <= 140,
-            "the footer needs {width} columns; shorten a label"
+            widest - 1 <= 140,
+            "the footer needs {widest} columns; shorten a label"
         );
+        // A worktree shows every key, so it is the widest.
+        assert_eq!(
+            bindings_for(SelectionKind::Worktree).count(),
+            BINDINGS.len()
+        );
+    }
+
+    /// The table in issue #74 D10.
+    #[test]
+    fn footer_keys_follow_the_selection_kind() {
+        let keys = |kind| bindings_for(kind).map(|(k, _)| k).collect::<String>();
+        assert_eq!(keys(SelectionKind::None), "aqsrA");
+        assert_eq!(keys(SelectionKind::Repository), "aqwetonydsrA");
+        assert_eq!(keys(SelectionKind::Worktree), "aqwetonyhdsrA");
+        assert_eq!(keys(SelectionKind::Workspace), "aqetonydsrA");
+        // A repository inside a workspace: a full repository, but with no
+        // removal of its own (issue #74 R13.3).
+        assert_eq!(keys(SelectionKind::WorkspaceRepository), "aqwetonysrA");
+        // `d` names what it does: stop tracking, or delete files.
+        let d = |kind| {
+            bindings_for(kind)
+                .find(|(k, _)| *k == 'd')
+                .map(|(_, label)| label)
+        };
+        assert_eq!(d(SelectionKind::Workspace), Some("Remove"));
+        assert_eq!(d(SelectionKind::Repository), Some("Remove"));
+        assert_eq!(d(SelectionKind::Worktree), Some("Delete"));
     }
 }

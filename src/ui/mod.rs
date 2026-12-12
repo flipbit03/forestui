@@ -15,7 +15,19 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-pub const SIDEBAR_WIDTH: u16 = 35;
+/// The narrowest the divider can be dragged to (issue #74 R12).
+pub const SIDEBAR_MIN_WIDTH: u16 = 20;
+
+/// The sidebar width actually drawn for a chosen `width` in a body `body`
+/// columns wide: at least [`SIDEBAR_MIN_WIDTH`], at most half the body, and
+/// always leaving the detail pane ten columns — a terminal too narrow for the
+/// chosen width draws it narrower, without changing the choice.
+pub fn sidebar_width_for(width: u16, body: u16) -> u16 {
+    let half = (body / 2).max(SIDEBAR_MIN_WIDTH);
+    width
+        .clamp(SIDEBAR_MIN_WIDTH, half)
+        .min(body.saturating_sub(10).max(1))
+}
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -35,7 +47,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     draw_header(frame, app, header_area);
 
-    let sidebar_width = SIDEBAR_WIDTH.min(body_area.width.saturating_sub(10).max(1));
+    let sidebar_width = sidebar_width_for(app.sidebar_width, body_area.width);
     let [sidebar_area, detail_area] =
         Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(0)])
             .areas(body_area);
@@ -43,8 +55,23 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // Remembered so the wheel can be routed to the pane under the pointer.
     app.sidebar_rect = sidebar_area;
     app.detail_rect = detail_area;
+    app.body_rect = body_area;
 
     let hover_reveal = sidebar::draw(frame, app, sidebar_area);
+    // The divider is the sidebar's right border, the whole body tall: a
+    // handle to drag (issue #74 R12). Recorded after the sidebar's rows, which
+    // stop short of it anyway, and before the panes' overlays.
+    if sidebar_area.width > 0 {
+        app.push_hit(
+            Rect {
+                x: sidebar_area.right() - 1,
+                y: sidebar_area.y,
+                width: 1,
+                height: sidebar_area.height,
+            },
+            HitTarget::Divider,
+        );
+    }
     detail::draw(frame, app, detail_area);
     // Painted after the detail pane so a hovered row that is too wide for the
     // sidebar spills its full text over the divider instead of under it.
@@ -135,7 +162,10 @@ fn draw_footer(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut spans = Vec::new();
     // Tracks where each entry lands so it can be registered as a click target.
     let mut x = area.x;
-    for (key, label) in crate::app::BINDINGS {
+    // Only the keys that do something for what is selected (issue #74 D10);
+    // the entries reflow, and the hit regions are recorded from this same
+    // loop, so a click lands on what is drawn.
+    for (key, label) in crate::app::bindings_for(app.state.selection_kind()) {
         let hovered = app.hovered == Some(HitTarget::FooterKey(key));
         let badge = format!(" {key} ");
         // `{label} `, matching Textual exactly: the badge already carries a

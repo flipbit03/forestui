@@ -117,6 +117,63 @@ fn now() -> DateTime<Utc> {
     Utc::now()
 }
 
+/// The longest workspace name the add modal accepts.
+pub const MAX_WORKSPACE_NAME_LENGTH: usize = 40;
+
+/// A plain folder tracked for running agents in — never treated as a git
+/// repository. It has no worktrees, branch or issues; it is the Claude half of
+/// forestui on any directory.
+///
+/// A separate type rather than a flag on [`Repository`] on purpose: every
+/// function that takes a `Repository` assumes git, and none of them can be
+/// handed a workspace by mistake.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Workspace {
+    #[serde(default = "Uuid::new_v4")]
+    pub id: Uuid,
+    pub name: String,
+    pub path: String,
+}
+
+impl Workspace {
+    pub fn new(name: String, path: String) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name,
+            path,
+        }
+    }
+}
+
+/// Why a workspace name is not acceptable, or `None` when it is. Uniqueness
+/// against tracked names is the caller's job; this checks the text alone.
+pub fn validate_workspace_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Some("Name cannot be empty".into());
+    }
+    if trimmed.chars().count() > MAX_WORKSPACE_NAME_LENGTH {
+        return Some(format!(
+            "Name too long (max {MAX_WORKSPACE_NAME_LENGTH} characters)"
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Some("Name cannot contain control characters".into());
+    }
+    // Window names are `<workspace>:<child>` and `<repo>:<worktree>`: a ':'
+    // (or a '/') in the name would let a workspace impersonate one of those.
+    if trimmed.contains([':', '/']) {
+        return Some("Name cannot contain ':' or '/'".into());
+    }
+    // The name is also a folder: its repositories' worktrees go to
+    // `<forest>/<name>/<repo>/` (issue #74 R8), and `.` or `..` would put
+    // them in the forest itself or outside it.
+    if trimmed == "." || trimmed == ".." {
+        return Some("Name cannot be '.' or '..'".into());
+    }
+    None
+}
+
 /// Represents a Git worktree.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Worktree {
@@ -360,6 +417,19 @@ pub struct Settings {
         deserialize_with = "lenient_tab_separator_colour"
     )]
     pub tab_separator_colour: String,
+    /// The sidebar's width in columns, set by dragging the divider (issue
+    /// #74 R12). Clamped where it is drawn, never here: a narrow terminal
+    /// draws it narrower without forgetting the chosen width.
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: u16,
+}
+
+/// The sidebar's width before anyone drags the divider, and what a
+/// double-click on it goes back to.
+pub const DEFAULT_SIDEBAR_WIDTH: u16 = 35;
+
+fn default_sidebar_width() -> u16 {
+    DEFAULT_SIDEBAR_WIDTH
 }
 
 fn default_tab_icon_position() -> String {
@@ -456,25 +526,84 @@ impl Default for Settings {
             tab_icon_position: default_tab_icon_position(),
             tab_separator: default_tab_separator(),
             tab_separator_colour: default_tab_separator_colour(),
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
         }
     }
 }
 
 /// The current sidebar selection.
+///
+/// Not persisted, so its shape is free to change: a launch always starts with
+/// nothing selected.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Selection {
-    pub repository_id: Option<Uuid>,
-    pub worktree_id: Option<Uuid>,
+pub enum Selection {
+    #[default]
+    None,
+    Repository(Uuid),
+    Worktree {
+        repo: Uuid,
+        worktree: Uuid,
+    },
+    Workspace(Uuid),
 }
 
 impl Selection {
     pub fn is_repository(&self) -> bool {
-        self.repository_id.is_some() && self.worktree_id.is_none()
+        matches!(self, Selection::Repository(_))
     }
 
     pub fn is_worktree(&self) -> bool {
-        self.worktree_id.is_some()
+        matches!(self, Selection::Worktree { .. })
     }
+
+    pub fn is_workspace(&self) -> bool {
+        matches!(self, Selection::Workspace(_))
+    }
+
+    /// The repository a repository or worktree selection belongs to.
+    pub fn repository_id(&self) -> Option<Uuid> {
+        match *self {
+            Selection::Repository(repo) | Selection::Worktree { repo, .. } => Some(repo),
+            _ => None,
+        }
+    }
+
+    pub fn worktree_id(&self) -> Option<Uuid> {
+        match *self {
+            Selection::Worktree { worktree, .. } => Some(worktree),
+            _ => None,
+        }
+    }
+
+    pub fn workspace_id(&self) -> Option<Uuid> {
+        match *self {
+            Selection::Workspace(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// What kind of thing is selected — the footer shows the keys that apply
+    /// to it.
+    pub fn kind(&self) -> SelectionKind {
+        match self {
+            Selection::None => SelectionKind::None,
+            Selection::Repository(_) => SelectionKind::Repository,
+            Selection::Worktree { .. } => SelectionKind::Worktree,
+            Selection::Workspace(_) => SelectionKind::Workspace,
+        }
+    }
+}
+
+/// [`Selection`] without its ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionKind {
+    None,
+    Repository,
+    /// A repository inside a workspace (issue #74 R5): a full repository
+    /// that cannot be removed on its own.
+    WorkspaceRepository,
+    Worktree,
+    Workspace,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -538,6 +667,11 @@ pub struct AppStateData {
     /// order, which is the order they are shown in.
     #[serde(default)]
     pub pinned_sessions: std::collections::HashMap<String, Vec<String>>,
+    /// Plain folders tracked as workspaces. The release before this one
+    /// ignores the key and drops it on its next save — accepted (issue #74
+    /// D4): it is a list of paths that takes seconds to re-add.
+    #[serde(default)]
+    pub workspaces: Vec<Workspace>,
 }
 
 #[cfg(test)]

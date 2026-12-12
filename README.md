@@ -12,6 +12,9 @@ forestui brings Git worktree management to the terminal with a TUI built on
 
 - **Repository Management**: Add and track multiple Git repositories
 - **Worktree Operations**: Create, rename, archive, and delete worktrees
+- **Workspaces**: Track a plain folder of repositories and run agents in it —
+  at its root or inside any repository it holds — with every session started
+  anywhere inside listed in one place
 - **TUI Editor Integration**: Opens TUI editors (vim, nvim, helix, etc.) in tmux windows
 - **Claude Code Integration**: Track and resume Claude Code sessions per worktree
 - **Agent Status**: Every Claude tab shows what its agent is doing — a
@@ -228,7 +231,7 @@ pane, `↑`/`↓` move and `Enter` activates.
 | `Tab` | Switch focus between sidebar and detail pane |
 | `↑` / `↓` | Move within the focused pane |
 | `Enter` | Select a row / activate the focused control |
-| `a` | Add repository |
+| `a` | Add a repository or workspace |
 | `w` | Add worktree |
 | `e` | Open in editor |
 | `t` | Open in terminal |
@@ -237,10 +240,13 @@ pane, `↑`/`↓` move and `Enter` activates.
 | `y` | Start Claude session (YOLO mode) |
 | `h` | Toggle archive on the selected worktree |
 | `A` | Show or hide the archived section |
-| `d` | Delete |
+| `d` | Delete a worktree; remove a repository or workspace from forestui |
 | `s` | Settings |
 | `r` | Refresh |
 | `q` | Quit |
+
+The footer lists only the keys that do something for what is selected: a
+repository has no `h`, a workspace has no `w` or `h`.
 
 In modals: `Tab` / `Shift+Tab` move between fields, `Enter` activates, `Esc`
 cancels. Confirmation dialogs also accept `y` and `n`. The custom-buttons
@@ -290,6 +296,53 @@ Claude sessions.
 
 Supported TUI editors: `vim`, `nvim`, `vi`, `emacs`, `nano`, `helix`, `hx`,
 `micro`, `kakoune`, `kak`
+
+### Workspaces
+
+Not everyone works one repository at a time. A **workspace** is a plain folder
+— typically one holding several repositories — that you run Claude in for work
+spanning them, and sometimes inside one of those repositories for a smaller
+task. forestui shows it as a tree: the workspace, the git repositories
+directly inside it, and their worktrees.
+
+```
+▼ 📁 acme          ← sessions here start in ~/work/acme; its list is the whole tree
+  ▼ api            ← a full repository: worktrees, Git Pull, issues, its own sessions
+    └─ feat        ← a worktree, created in <forest>/acme/api/feat
+    web
+```
+
+- **Adding one:** press `a` and give the folder's path. A folder containing
+  `.git` becomes a repository; any other folder becomes a workspace, with a
+  name you can edit (it starts as the folder's name). Its repositories show up
+  by themselves — any repository you had already added from inside it moves
+  under it — and new ones appear as you create them.
+- **Each node starts things in its own folder.** Select the workspace to open
+  Claude, the editor or a terminal at its root (window `acme`); select a
+  repository to start inside it (`acme:api`); select a worktree for that
+  (`acme:api:feat`).
+- **The workspace's recent sessions are its whole tree** — the root, any
+  folder inside, its repositories and their worktrees — each card saying where
+  it ran (`in api/`, `in api:feat`); resuming one runs it there. Its sidebar
+  row shows the agent status of everything in the tree. A repository's own
+  page lists only its own sessions.
+- **Folders that disappear** — deleted, renamed, an unmounted drive — drop out
+  of the sidebar and come back by themselves, as they were, when the folder
+  does. Removing a workspace (`d`) stops tracking it and the repositories
+  inside it; no folder is ever touched. A repository inside a workspace has
+  no remove of its own.
+
+forestui notices folder changes — workspaces, worktrees made outside it,
+Claude's transcripts and heartbeats — through filesystem events rather than
+by re-checking on a timer, and re-checks everything when you switch back to
+it or press `r`. Folders on network mounts or WSL's `/mnt/*` may not report
+changes live; the re-check covers them.
+
+Workspaces are saved per forest.
+
+**Resizing the sidebar:** drag the line between the sidebar and the page with
+the mouse. The width is remembered (in `~/.config/forestui/settings.json`);
+double-click the line to put it back.
 
 ### Multi-Forest Support
 
@@ -374,7 +427,8 @@ make run
 # Private tmux server, HOME and Claude config (your login is copied in), a
 # throwaway forest; your real tmux and forestui are never touched, and closing
 # the tab deletes it all. --repo <path> clones a real repository in instead of
-# the demo one.
+# the demo one; --workspace <path> stages a real workspace (its repositories
+# cloned) instead of the demo `acme`.
 scripts/sandbox.sh
 ```
 

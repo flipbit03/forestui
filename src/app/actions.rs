@@ -117,7 +117,7 @@ impl App {
         match effect {
             ModalEffect::ClaudePlugin(action) => self.run_claude_plugin_action(action),
             ModalEffect::Fetch(repo_path) => {
-                let repo_id = self.state.selection.repository_id.unwrap_or_default();
+                let repo_id = self.state.selection.repository_id().unwrap_or_default();
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     if let Err(error) = git::fetch(&repo_path).await {
@@ -133,6 +133,7 @@ impl App {
     fn apply_modal_result(&mut self, result: ModalResult) {
         match result {
             ModalResult::RepositoryAdded { path } => self.add_repository(path),
+            ModalResult::WorkspaceAdded { path, name } => self.add_workspace(path, name),
             ModalResult::WorktreeCreated {
                 repo_id,
                 name,
@@ -230,20 +231,34 @@ impl App {
             // that announces it.
             None => {
                 let tx = self.tx.clone();
+                // On a workspace pane the transcript is found the way the list
+                // found it: in any folder below the workspace, or at the
+                // repository worktree it ran in.
+                let (scope, under) = self.scope_of(&path, &session_id);
                 tokio::spawn(async move {
                     let (read_path, read_id, rename_name) =
-                        (path.clone(), session_id.clone(), name.clone());
+                        (scope.clone(), session_id.clone(), name.clone());
                     let result = tokio::task::spawn_blocking(move || {
-                        claude_session::rename_session(&read_path, &read_id, &rename_name)
+                        if under {
+                            claude_session::rename_session_under(&read_path, &read_id, &rename_name)
+                        } else {
+                            claude_session::rename_session(&read_path, &read_id, &rename_name)
+                        }
                     })
                     .await
                     .unwrap_or_else(|_| Err("the rename task panicked".to_string()));
                     let session = if result.is_ok() {
-                        let (p, id) = (path.clone(), session_id.clone());
-                        tokio::task::spawn_blocking(move || claude_session::refresh_one(&p, &id))
-                            .await
-                            .ok()
-                            .flatten()
+                        let (p, id) = (scope, session_id.clone());
+                        tokio::task::spawn_blocking(move || {
+                            if under {
+                                claude_session::refresh_one_under(&p, &id)
+                            } else {
+                                claude_session::refresh_one(&p, &id)
+                            }
+                        })
+                        .await
+                        .ok()
+                        .flatten()
                     } else {
                         None
                     };
@@ -260,11 +275,16 @@ impl App {
 
     fn apply_confirmed(&mut self, action: ConfirmAction) {
         match action {
+            ConfirmAction::RemoveWorkspace(id) => self.remove_workspace(id),
             ConfirmAction::RemoveRepository(repo_id) => {
                 self.state.remove_repository(repo_id);
+                self.watch.git_common.remove(&repo_id);
                 self.rebuild_rows();
                 self.sync_sidebar_index();
                 self.reload_detail();
+                // Its admin folders leave the watch (a selection of nothing
+                // skips the detail reload's own re-plan).
+                self.watch_sync();
             }
             ConfirmAction::DeleteWorktree(worktree_id) => {
                 self.spawn_worktree_removal(worktree_id, false);
@@ -278,7 +298,8 @@ impl App {
                 title,
             } => {
                 let tx = self.tx.clone();
-                let (task_path, task_id) = (path.clone(), session_id.clone());
+                let (task_path, under) = self.scope_of(&path, &session_id);
+                let task_id = session_id.clone();
                 tokio::spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         // The guard that disabled Del read a map up to a sweep
@@ -296,7 +317,11 @@ impl App {
                         if crate::services::live::heartbeat_alive(&task_id) {
                             return Err("it is running elsewhere".to_string());
                         }
-                        claude_session::delete_session(&task_path, &task_id)
+                        if under {
+                            claude_session::delete_session_under(&task_path, &task_id)
+                        } else {
+                            claude_session::delete_session(&task_path, &task_id)
+                        }
                     })
                     .await
                     .unwrap_or_else(|_| Err("the delete task panicked".to_string()));
@@ -318,7 +343,7 @@ impl App {
                     // The window closed between the scan and the click; the
                     // next sweep drops its badge.
                     self.notify(format!("Window {window_name} is gone"), Severity::Warning);
-                    self.scan_live_sessions();
+                    self.request_live_scan();
                 }
             }
             ConfirmAction::ForceResume {
@@ -331,6 +356,15 @@ impl App {
                 // Confirmed with the fork warning on screen; the guard is
                 // deliberately not consulted again.
                 let custom = custom_button.and_then(|index| self.custom_button(index));
+                // `path` is the session's own folder, settled when the confirm
+                // opened; it may have gone since.
+                if !crate::util::path_exists(&path) {
+                    self.notify(
+                        format!("Directory no longer exists: {path}"),
+                        Severity::Error,
+                    );
+                    return;
+                }
                 self.start_claude(&path, Some(&session_id), yolo, custom, seed);
             }
         }
@@ -389,12 +423,19 @@ impl App {
                 let Some(repo) = self.state.find_repository(repo_id) else {
                     return;
                 };
+                // The modal previews `<forest_dir>/<repo>/<name>`; a
+                // repository inside a workspace nests one level deeper
+                // (issue #74 R8), so the preview says where it will land.
+                let mut forest_dir = settings_service::get_forest_path();
+                if let Some(workspace) = self.state.workspace_of(repo) {
+                    forest_dir = forest_dir.join(&workspace.name);
+                }
                 self.modals
                     .push(Modal::AddWorktree(Box::new(AddWorktreeModal::new(
                         repo,
                         branches,
                         remotes,
-                        settings_service::get_forest_path(),
+                        forest_dir,
                         self.settings.branch_prefix.clone(),
                     ))));
             }
@@ -405,13 +446,18 @@ impl App {
                 let Some(repo) = self.state.find_repository(repo_id) else {
                     return;
                 };
+                // Previewed where the create will put it (issue #74 R8).
+                let mut forest_dir = settings_service::get_forest_path();
+                if let Some(workspace) = self.state.workspace_of(repo) {
+                    forest_dir = forest_dir.join(&workspace.name);
+                }
                 self.modals
                     .push(Modal::CreateFromIssue(Box::new(CreateFromIssueModal::new(
                         repo,
                         &issue,
                         branches,
                         remotes,
-                        settings_service::get_forest_path(),
+                        forest_dir,
                         &self.settings.branch_prefix,
                         &current_branch,
                     ))));
@@ -431,14 +477,14 @@ impl App {
     }
 
     pub(super) fn action_add_worktree(&mut self) {
-        match self.state.selection.repository_id {
+        match self.state.selection.repository_id() {
             Some(repo_id) => self.load_branches_then(repo_id, BranchTarget::AddWorktree),
             None => self.notify("Select a repository first", Severity::Warning),
         }
     }
 
     pub(super) fn action_toggle_archive(&mut self) {
-        let Some(worktree_id) = self.state.selection.worktree_id else {
+        let Some(worktree_id) = self.state.selection.worktree_id() else {
             return;
         };
         let archived = self
@@ -453,7 +499,15 @@ impl App {
     }
 
     pub(super) fn action_delete(&mut self) {
-        if let Some((_repo, worktree)) = self.state.selected_worktree() {
+        if let Some(workspace) = self.state.selected_workspace() {
+            let name = workspace.name.clone();
+            let id = workspace.id;
+            self.modals.push(Modal::Confirm(ConfirmModal::new(
+                "Remove Workspace",
+                format!("Remove '{name}' from forestui? The folder is not touched."),
+                ConfirmAction::RemoveWorkspace(id),
+            )));
+        } else if let Some((_repo, worktree)) = self.state.selected_worktree() {
             let name = worktree.name.clone();
             let id = worktree.id;
             if self.removals_in_flight.contains(&id) {
@@ -465,6 +519,11 @@ impl App {
                 ConfirmAction::DeleteWorktree(id),
             )));
         } else if let Some(repo) = self.state.selected_repository() {
+            // A repository inside a workspace is untracked only with its
+            // workspace (issue #74 R5).
+            if self.state.workspace_of(repo).is_some() {
+                return;
+            }
             let name = repo.name.clone();
             let id = repo.id;
             self.modals.push(Modal::Confirm(ConfirmModal::new(
@@ -484,6 +543,23 @@ impl App {
             .as_ref()
             .and_then(|s| s.get(index))
             .map(|s| s.id.clone())
+    }
+
+    /// The folder to resume session `index` in: where it was started. `None`
+    /// (with a warning) when that folder is gone.
+    fn resume_dir(&mut self, index: usize, pane_path: &str) -> Option<String> {
+        let home = self
+            .session_at(index)
+            .map(|s| self.session_home(pane_path, s))
+            .unwrap_or_else(|| pane_path.to_string());
+        if home != pane_path && !crate::util::path_exists(&home) {
+            self.notify(
+                format!("Directory no longer exists: {home}"),
+                Severity::Error,
+            );
+            return None;
+        }
+        Some(home)
     }
 
     fn session_at(&self, index: usize) -> Option<&crate::models::ClaudeSession> {
@@ -508,6 +584,21 @@ impl App {
         yolo: bool,
         custom_button: Option<usize>,
     ) -> bool {
+        // A resume of this session was just checked or started: a second
+        // click must not start another Claude — whether or not the live map
+        // has caught up yet (it may already have dropped the crashed one).
+        // Entries past the gap say nothing any more.
+        self.resumes_in_flight
+            .retain(|_, at| at.elapsed() < super::RESUME_GAP);
+        if self.session_id(index).is_some_and(|id| {
+            self.resumes_in_flight.contains_key(&id) || self.resume_checks.contains(&id)
+        }) {
+            self.notify(
+                "This session is already being opened",
+                Severity::Information,
+            );
+            return true;
+        }
         let Some(session) = self.session_at(index) else {
             return false;
         };
@@ -520,17 +611,56 @@ impl App {
                 window_name,
             } => {
                 let (window_id, window_name) = (window_id.clone(), window_name.clone());
-                self.modals.push(Modal::Confirm(ConfirmModal::new(
-                    "Session Already Open",
-                    format!("This session is running in window '{window_name}'.\nSwitch to it?"),
-                    ConfirmAction::SwitchToWindow {
+                // The live map can be older than the window: a Claude that
+                // crashed without its SessionEnd hook leaves its shell, and so
+                // its window and heartbeat, behind. Whether it is gone is the
+                // process's to say, not the pane's — a Claude suspended with
+                // Ctrl-Z leaves the pane at a shell too, and `fg` can still
+                // continue it, so resuming it elsewhere would fork the
+                // conversation. Only a session that *had* a heartbeat (its
+                // `cwd` comes from one) whose claude pid is now dead — a
+                // crash — lets the resume through. One known only from its
+                // window stamp (no plugin) keeps the Switch offer. The check
+                // runs `ps`, so it runs off the loop and answers as
+                // `ResumeChecked`.
+                let had_heartbeat = !live.cwd.is_empty();
+                let id = session.id.clone();
+
+                if had_heartbeat && !cfg!(test) {
+                    let check = crate::event::ResumeCheck {
+                        gone: false,
+                        home: self.session_home(path, session),
+                        session_id: session.id.clone(),
+                        yolo,
+                        custom_button,
+                        seed: self.session_window_name(index),
                         window_id,
                         window_name,
-                    },
-                )));
+                    };
+                    self.resume_checks.insert(id);
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        let id = check.session_id.clone();
+                        let gone = tokio::task::spawn_blocking(move || {
+                            crate::services::live::claude_gone(&id)
+                        })
+                        .await
+                        // A check that could not run says nothing: not gone.
+                        .unwrap_or(false);
+                        tx.send(AppEvent::ResumeChecked(Box::new(
+                            crate::event::ResumeCheck { gone, ..check },
+                        )));
+                    });
+                    return true;
+                }
+                self.offer_switch(window_id, window_name);
             }
             crate::services::live::LivePlace::Elsewhere { pid } => {
                 let seed = self.session_window_name(index);
+                // Where it resumes is settled now, from the list the user
+                // acted on — a rescan landing before the confirm must not move
+                // a workspace session to the workspace root.
+                let home = self.session_home(path, session);
                 self.modals.push(Modal::Confirm(ConfirmModal::new(
                     "Session Running Elsewhere",
                     format!(
@@ -538,7 +668,7 @@ impl App {
                          Resuming here would run two Claudes on one conversation."
                     ),
                     ConfirmAction::ForceResume {
-                        path: path.to_string(),
+                        path: home,
                         session_id: session.id.clone(),
                         yolo,
                         custom_button,
@@ -548,6 +678,64 @@ impl App {
             }
         }
         true
+    }
+
+    /// Offer to switch to the window a session is open in, instead of
+    /// starting a second Claude on it.
+    fn offer_switch(&mut self, window_id: String, window_name: String) {
+        self.modals.push(Modal::Confirm(ConfirmModal::new(
+            "Session Already Open",
+            format!("This session is running in window '{window_name}'.\nSwitch to it?"),
+            ConfirmAction::SwitchToWindow {
+                window_id,
+                window_name,
+            },
+        )));
+    }
+
+    /// Fold the resume guard's liveness check: a Claude that is definitely
+    /// gone is resumed where it was started; anything else is offered as the
+    /// window to switch to.
+    pub(super) fn fold_resume_checked(&mut self, check: crate::event::ResumeCheck) {
+        self.resume_checks.remove(&check.session_id);
+        if !check.gone {
+            // Nothing was started; the next click may check again.
+            self.offer_switch(check.window_id, check.window_name);
+            return;
+        }
+        // Another resume of this session started while this check ran: one
+        // Claude per conversation.
+        if self.resumes_in_flight.contains_key(&check.session_id) {
+            self.notify(
+                "This session is already being opened",
+                Severity::Information,
+            );
+            return;
+        }
+        // Resuming: the id stays in flight for `RESUME_GAP`, so a second click
+        // cannot start another Claude before the new one's heartbeat lands.
+        // Its badge is stale: the live map catches up behind the resume.
+        self.request_live_scan();
+        if !crate::util::path_exists(&check.home) {
+            // Nothing was started; the next click may try again at once.
+            self.notify(
+                format!("Directory no longer exists: {}", check.home),
+                Severity::Error,
+            );
+            return;
+        }
+        let custom = check.custom_button.and_then(|i| self.custom_button(i));
+        // The live map shows the session in its crashed Claude's window
+        // until the new one reports; that sighting must not end the hold.
+        self.resume_stale_windows
+            .insert(check.session_id.clone(), check.window_id.clone());
+        self.start_claude(
+            &check.home,
+            Some(&check.session_id),
+            check.yolo,
+            custom,
+            check.seed,
+        );
     }
 
     /// The name the user gave this session, if any. Resuming a named session
@@ -588,44 +776,70 @@ impl App {
             return;
         }
 
+        // New windows open in the selected node's own folder (issue #74 R6).
+        let opens_window = matches!(
+            action,
+            Action::Editor
+                | Action::Terminal
+                | Action::Files
+                | Action::ClaudeNew
+                | Action::ClaudeYolo
+                | Action::ClaudeCustom(_)
+        );
+        let launch = if opens_window {
+            match self.launch_dir() {
+                Some(dir) => dir,
+                None => {
+                    self.notify("The workspace folder no longer exists", Severity::Warning);
+                    return;
+                }
+            }
+        } else {
+            path.clone()
+        };
+
         match action {
             Action::Sync => self.sync(path),
             Action::AddWorktree => self.action_add_worktree(),
-            Action::Editor => self.open_in_editor(&path),
-            Action::Terminal => self.open_in_terminal(&path),
-            Action::Files => self.open_in_file_manager(&path),
-            Action::ClaudeNew => self.start_claude(&path, None, false, None, None),
-            Action::ClaudeYolo => self.start_claude(&path, None, true, None, None),
+            Action::Editor => self.open_in_editor(&launch),
+            Action::Terminal => self.open_in_terminal(&launch),
+            Action::Files => self.open_in_file_manager(&launch),
+            Action::ClaudeNew => self.start_claude(&launch, None, false, None, None),
+            Action::ClaudeYolo => self.start_claude(&launch, None, true, None, None),
             Action::ClaudeCustom(index) => {
                 if let Some(button) = self.custom_button(index) {
-                    self.start_claude(&path, None, false, Some(button), None);
+                    self.start_claude(&launch, None, false, Some(button), None);
                 }
             }
             Action::ResumeSession(index) => {
                 if !self.guard_open_session(index, &path, false, None)
                     && let Some(id) = self.session_id(index)
+                    && let Some(home) = self.resume_dir(index, &path)
                 {
                     let seed = self.session_window_name(index);
-                    self.start_claude(&path, Some(&id), false, None, seed);
+                    self.start_claude(&home, Some(&id), false, None, seed);
                 }
             }
             Action::ResumeYolo(index) => {
                 if !self.guard_open_session(index, &path, true, None)
                     && let Some(id) = self.session_id(index)
+                    && let Some(home) = self.resume_dir(index, &path)
                 {
                     let seed = self.session_window_name(index);
-                    self.start_claude(&path, Some(&id), true, None, seed);
+                    self.start_claude(&home, Some(&id), true, None, seed);
                 }
             }
             Action::ResumeCustom { button, session } => {
                 if !self.guard_open_session(session, &path, false, Some(button))
                     && let (Some(id), Some(button)) =
                         (self.session_id(session), self.custom_button(button))
+                    && let Some(home) = self.resume_dir(session, &path)
                 {
                     let seed = self.session_window_name(session);
-                    self.start_claude(&path, Some(&id), false, Some(button), seed);
+                    self.start_claude(&home, Some(&id), false, Some(button), seed);
                 }
             }
+            Action::RemoveWorkspace => self.action_delete(),
             Action::RenameSession(index) => self.action_rename_session(index, &path),
             Action::TogglePinSession(index) => self.action_toggle_pin(index, &path),
             Action::DeleteSession(index) => self.action_delete_session(index, &path),
@@ -649,7 +863,7 @@ impl App {
                 // across the branch load could resolve to a different issue —
                 // or to another repository's issue entirely, which then built a
                 // worktree in the wrong repository.
-                if let Some(repo_id) = self.state.selection.repository_id
+                if let Some(repo_id) = self.state.selection.repository_id()
                     && let Some(issue) = self.issues.as_ref().and_then(|i| i.get(index)).cloned()
                 {
                     self.pending_issue = Some(issue);
@@ -835,6 +1049,13 @@ impl App {
         custom: Option<CustomClaudeButton>,
         seed_name: Option<String>,
     ) {
+        // Every resume, however it got here (a plain one of a session the
+        // live map had already dropped, too), holds off a second one of the
+        // same session until the new Claude has had time to report.
+        if let Some(id) = resume_session_id {
+            self.resumes_in_flight
+                .insert(id.to_string(), std::time::Instant::now());
+        }
         let opening_name =
             tmux::opening_window_name(seed_name.as_deref(), &self.state.tmux_window_name(path));
         let launch = tmux::ClaudeLaunch {
@@ -868,7 +1089,13 @@ impl App {
                     Severity::Information,
                 );
             }
-            None => self.notify("Failed to create Claude window", Severity::Error),
+            None => {
+                // Nothing started: a retry must not be told "already resuming".
+                if let Some(id) = resume_session_id {
+                    self.resumes_in_flight.remove(id);
+                }
+                self.notify("Failed to create Claude window", Severity::Error);
+            }
         }
     }
 
@@ -980,6 +1207,8 @@ impl App {
         // Existing worktrees appear via the same reconcile scan that keeps
         // them fresh afterwards — there is no one-shot import to opt into.
         self.scan_worktrees(repo_id);
+        // Its git admin folder joins the watch once git names it.
+        self.resolve_git_common_dirs();
     }
 
     fn create_worktree(
@@ -995,12 +1224,27 @@ impl App {
             return;
         };
         let source_path = repo.source_path.clone();
+        // `<forest>/<repo>/<name>`, or `<forest>/<workspace>/<repo>/<name>`
+        // for a repository inside a workspace (issue #74 R8). git refuses a
+        // folder that already exists, so a collision fails with its error.
         let worktree_path = settings_service::get_forest_path()
-            .join(&repo.name)
+            .join(self.state.worktree_parent(repo))
             .join(&name);
         let tx = self.tx.clone();
+        // Hold the repository's scans until this create has folded: git
+        // writes `.git/worktrees/<name>` before the checkout finishes, and the
+        // watch on it would otherwise let a scan adopt the half-made tree
+        // under a name of its own, a moment before this flow's entry lands.
+        *self.creates_in_flight.entry(repo_id).or_insert(0) += 1;
 
         tokio::spawn(async move {
+            // Released on every way out of this task — success, failure, or
+            // a panic unwinding it — so a create can never hold the
+            // repository's scans for the rest of the run.
+            let _release = CreateEnded {
+                tx: tx.clone(),
+                repo_id,
+            };
             if pull_first {
                 tx.info("Pulling repo...");
                 let _ = git::pull(&source_path).await;
@@ -1020,6 +1264,21 @@ impl App {
                 )
             };
 
+            // A worktree folder must never land inside another checkout:
+            // a top-level repository named like a workspace can own a
+            // worktree at `<forest>/acme/api`, exactly where workspace
+            // `acme`'s repository `api` keeps its worktrees (issue #74 R8).
+            // git refuses a folder that exists; a folder *inside* one it
+            // would happily create, so that is refused here.
+            let forest = settings_service::get_forest_path();
+            if let Some(checkout) = checkout_holding(&worktree_path, &forest, &source_path) {
+                tx.error(format!(
+                    "Failed to create worktree: {} is inside the checkout at {}",
+                    worktree_path.display(),
+                    checkout.display()
+                ));
+                return;
+            }
             if let Err(error) = git::create_worktree(
                 &source_path,
                 &worktree_path,
@@ -1045,6 +1304,43 @@ impl App {
                 repo_id,
                 worktree: Box::new(worktree),
             });
+        });
+    }
+}
+
+/// Sends [`AppEvent::WorktreeCreateEnded`] when dropped: the create task's
+/// release of its hold on the repository's scans, on every exit. Dropped at
+/// the end of the task, so after `WorktreeAdded` was sent on the same channel.
+/// The *other* checkout a new worktree folder would land inside, if any: a
+/// folder between the forest and the worktree path holding a `.git` (issue
+/// #74 R8's collision — a top-level repository's worktree where a workspace
+/// repository keeps its own). The repository's own main checkout does not
+/// count: a repository cloned inside the forest folder puts its worktrees
+/// beside it, as it always has. Blocking: run off the loop.
+pub(super) fn checkout_holding(
+    worktree_path: &std::path::Path,
+    forest: &std::path::Path,
+    own_checkout: &str,
+) -> Option<std::path::PathBuf> {
+    let own = std::fs::canonicalize(crate::util::expanduser(own_checkout)).ok();
+    worktree_path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(forest) && *dir != forest)
+        .filter(|dir| dir.join(".git").exists())
+        .find(|dir| own.is_none() || std::fs::canonicalize(dir).ok() != own)
+        .map(|dir| dir.to_path_buf())
+}
+
+pub(super) struct CreateEnded {
+    pub(super) tx: crate::event::EventTx,
+    pub(super) repo_id: Uuid,
+}
+
+impl Drop for CreateEnded {
+    fn drop(&mut self) {
+        self.tx.send(AppEvent::WorktreeCreateEnded {
+            repo_id: self.repo_id,
         });
     }
 }

@@ -20,7 +20,7 @@
 //! ([`Applied`]), so a frame that changes nothing sends nothing.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use super::App;
 use crate::agent_status::{
@@ -94,6 +94,12 @@ struct Applied {
 
 /// How often a working or waiting session's screen is read.
 const SCREEN_CHECK: Duration = Duration::from_secs(1);
+/// How often liveness is re-checked (a live scan: heartbeats against `ps`)
+/// while a session forestui displays is working or waiting. With no timer
+/// otherwise, this is what notices a Claude that died mid-turn without its
+/// `SessionEnd` hook — in a forestui window or anywhere else — whose files
+/// stay behind and change nothing.
+const LIVENESS_CHECK: Duration = Duration::from_secs(5);
 /// How often the view is re-read while anything could need a "seen"
 /// decision — focus changes are the one thing tmux does not push.
 const VIEW_POLL: Duration = Duration::from_secs(1);
@@ -170,17 +176,25 @@ pub struct Agents {
     /// Bytes for forestui's own terminal (the OSC 9;4 passthrough), written
     /// by the main loop after the next frame.
     terminal_out: String,
-    live_dir_mtime: Option<SystemTime>,
     /// A report landed while a scan was already running; scan again after.
-    rescan: bool,
+    pub(super) rescan: bool,
+    /// The heartbeat directory's mtime, for the fallback that only runs while
+    /// the folder watch is unavailable.
+    live_dir_mtime: Option<std::time::SystemTime>,
+    /// Whether forestui's own window was being looked at in the last view,
+    /// so a switch back to it can be told from staying on it.
+    own_viewed: bool,
     last_screen_check: Option<Instant>,
+    /// When liveness was last re-checked; see [`LIVENESS_CHECK`].
+    last_liveness_check: Option<Instant>,
     screen_in_flight: bool,
     last_view_poll: Option<Instant>,
     view_in_flight: bool,
-    /// Which sidebar row each live session belongs to (a repository or
-    /// worktree id), by its working directory. Worked out when the live
+    /// Which sidebar rows each live session belongs to, by its working
+    /// directory: the deepest repository or worktree holding it, plus every
+    /// workspace that contains it (issue #74 D17). Worked out when the live
     /// picture changes, never while drawing — it resolves paths on disk.
-    owners: HashMap<String, uuid::Uuid>,
+    owners: HashMap<String, Vec<uuid::Uuid>>,
     /// The last screen check's digest per session.
     screen_digests: HashMap<String, u64>,
     /// The tag of every window forestui opened on this tmux, by window id:
@@ -307,7 +321,7 @@ impl App {
         ]);
         self.agents_seed(&pane, generation);
         self.agents_refresh_view();
-        self.scan_live_sessions();
+        self.request_live_scan();
     }
 
     /// A window forestui just opened, with the tag it was stamped with:
@@ -320,7 +334,7 @@ impl App {
             .tagged_at
             .insert(window_id.to_string(), Instant::now());
         self.agents_sync();
-        self.scan_live_sessions();
+        self.request_live_scan();
     }
 
     /// Read what a previous run left on this session's windows.
@@ -471,6 +485,19 @@ impl App {
                 self.agents.view = Some(*view);
                 self.agents_mark_seen();
                 self.agents_sync();
+                // Someone switched back to forestui's own window: the focus
+                // return that terminal focus events report, seen from tmux —
+                // the only signal under `--no-focus-events` (issue #74 D19).
+                let own_viewed = self
+                    .agents
+                    .own_window
+                    .as_deref()
+                    .is_some_and(|own| self.agents.viewed(own));
+                if std::mem::replace(&mut self.agents.own_viewed, own_viewed) != own_viewed
+                    && own_viewed
+                {
+                    self.reconcile_on_return();
+                }
             }
             AgentEvent::Seed {
                 managed,
@@ -544,9 +571,12 @@ impl App {
                 // tag is forestui's only record of what the window is, so it
                 // goes only once a read shows the window really closed.
                 self.agents_check_windows();
-                self.scan_live_sessions();
+                // Queued, not dropped, behind a scan already running: that
+                // one may have listed the windows before this close, and no
+                // timer would ever correct it.
+                self.request_live_scan();
             }
-            Notice::WindowsChanged => self.scan_live_sessions(),
+            Notice::WindowsChanged => self.request_live_scan(),
             Notice::ClientsChanged => self.agents_refresh_view(),
             Notice::Subscription { name, value } => {
                 // An icon reference already in the value is forestui's own
@@ -666,17 +696,16 @@ impl App {
             self.agents_connect();
         }
 
-        // A hook just wrote a heartbeat: the directory's mtime moves on every
-        // rename into it. One `stat` a tick is the whole cost of noticing.
-        let mtime = std::fs::metadata(crate::services::live::live_dir())
-            .and_then(|m| m.modified())
-            .ok();
-        if mtime.is_some() && mtime != self.agents.live_dir_mtime {
-            self.agents.live_dir_mtime = mtime;
-            if self.live_scan_in_flight {
-                self.agents.rescan = true;
-            } else {
-                self.scan_live_sessions();
+        // Heartbeats are noticed by the folder watch (`app/watch.rs`). Only
+        // when that watch is unavailable does the engine fall back to one
+        // `stat` a tick: the directory's mtime moves on every rename into it.
+        if !self.live_dir_watched() {
+            let mtime = std::fs::metadata(crate::services::live::live_dir())
+                .and_then(|m| m.modified())
+                .ok();
+            if mtime.is_some() && mtime != self.agents.live_dir_mtime {
+                self.agents.live_dir_mtime = mtime;
+                self.request_live_scan();
             }
         }
 
@@ -709,6 +738,12 @@ impl App {
             && tmux_control::connected()
         {
             self.agents_check_screens();
+        }
+        // While something displayed is working or waiting, a crash would go
+        // unnoticed: nothing on disk changes. Re-check liveness, slowly.
+        if due(self.agents.last_liveness_check, LIVENESS_CHECK) && self.agents_any_active() {
+            self.agents.last_liveness_check = Some(Instant::now());
+            self.request_live_scan();
         }
         if self.agents.tracker.watching() && due(self.agents.last_view_poll, VIEW_POLL) {
             self.agents_refresh_view();
@@ -751,6 +786,15 @@ impl App {
     pub(super) fn agents_spinner_visible(&self) -> bool {
         self.agents_displayed()
             .any(|indicator| indicator == Indicator::Working)
+    }
+
+    /// Whether any live session forestui displays is working or waiting.
+    fn agents_any_active(&self) -> bool {
+        self.live_sessions.values().any(|live| {
+            self.agents.tracker.active(&live.session_id)
+                && (matches!(live.place, LivePlace::Window { .. })
+                    || self.agents.owners.contains_key(&live.session_id))
+        })
     }
 
     fn agents_check_screens(&mut self) {
@@ -819,36 +863,74 @@ impl App {
             .agents
             .owners
             .iter()
-            .filter(|(_, owner)| rows.contains(owner))
+            .filter(|(_, owners)| owners.iter().any(|owner| rows.contains(owner)))
             .filter_map(|(session, _)| self.agents.tracker.indicator(session));
         let indicator = shown(&Indicator::rotation(indicators), self.agents.slot)?;
         let spinner = spinner(&self.settings.agent_spinner);
         Some((indicator, indicator.glyph(spinner, self.agents.frame)))
     }
 
-    /// Map every live session onto the repository or worktree it runs in.
-    /// A session is counted for the deepest tracked path containing its
+    /// Map every live session onto the rows it belongs to. A session is
+    /// counted for the deepest tracked repository or worktree containing its
     /// working directory, so a repository does not repeat the states of
-    /// worktrees that live inside it.
+    /// worktrees that live inside it — and, apart from that, for every
+    /// visible workspace that contains it (issue #74 D17): a workspace is the
+    /// "everything inside" view, so it shows a session a repository inside
+    /// it shows too.
     pub(super) fn agents_index_owners(&mut self) {
-        let mut rows: Vec<(String, uuid::Uuid)> = Vec::new();
+        // Each row's path and id, and the workspace whose tree it belongs to
+        // (issue #74 R7): a repository inside a workspace, and its worktrees
+        // — which live outside the workspace's folder — count for it too.
+        let mut rows: Vec<(String, uuid::Uuid, Option<uuid::Uuid>)> = Vec::new();
         for repo in self.state.repositories() {
-            rows.push((resolved(&repo.source_path), repo.id));
+            let workspace = self
+                .state
+                .workspace_of(repo)
+                .filter(|w| !self.state.hidden_workspaces.contains(&w.id))
+                .map(|w| w.id);
+            rows.push((resolved(&repo.source_path), repo.id, workspace));
             for worktree in &repo.worktrees {
-                rows.push((resolved(&worktree.path), worktree.id));
+                rows.push((resolved(&worktree.path), worktree.id, workspace));
             }
         }
-        let paths: Vec<String> = rows.iter().map(|(path, _)| path.clone()).collect();
+        let paths: Vec<String> = rows.iter().map(|(path, _, _)| path.clone()).collect();
+        let workspaces: Vec<(String, uuid::Uuid)> = self
+            .state
+            .visible_workspaces()
+            .map(|w| (resolved(&w.path), w.id))
+            .collect();
         self.agents.owners = self
             .live_sessions
             .values()
             .filter_map(|live| {
                 let cwd = resolved(&live.cwd);
-                let owner = deepest_owner(&cwd, &paths)?;
-                let id = rows.iter().find(|(path, _)| path == owner)?.1;
-                Some((live.session_id.clone(), id))
+                let row = deepest_owner(&cwd, &paths)
+                    .and_then(|owner| rows.iter().find(|(path, _, _)| path == owner));
+                let mut owners: Vec<uuid::Uuid> = row.map(|(_, id, _)| *id).into_iter().collect();
+                owners.extend(
+                    workspaces
+                        .iter()
+                        .filter(|(root, _)| crate::services::claude_session::is_within(&cwd, root))
+                        .map(|(_, id)| *id),
+                );
+                if let Some((_, _, Some(workspace))) = row
+                    && !owners.contains(workspace)
+                {
+                    owners.push(*workspace);
+                }
+                (!owners.is_empty()).then(|| (live.session_id.clone(), owners))
             })
             .collect();
+    }
+
+    /// The rows a live session belongs to, for tests.
+    #[cfg(test)]
+    pub(super) fn agents_owners_of(&self, session_id: &str) -> Vec<uuid::Uuid> {
+        self.agents
+            .owners
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// What each managed window on forestui's tmux should show — the
@@ -1356,7 +1438,7 @@ mod tests {
 
         // Owned by a row, it shows there.
         let row = app.state.repositories()[0].id;
-        app.agents.owners.insert("far".into(), row);
+        app.agents.owners.insert("far".into(), vec![row]);
         assert!(app.agents_spinner_visible());
     }
 

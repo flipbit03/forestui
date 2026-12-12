@@ -3,7 +3,7 @@
 //! Stored as `.forestui-config.json` inside the forest directory itself, which
 //! is what makes multiple independent forests possible.
 
-use crate::models::{AppStateData, Repository, Selection, Worktree};
+use crate::models::{AppStateData, Repository, Selection, Workspace, Worktree};
 use crate::services::git::WorktreeInfo;
 use crate::services::settings::get_forest_path;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,15 @@ pub(crate) fn resolve(path: &str) -> PathBuf {
 
 pub struct AppState {
     repositories: Vec<Repository>,
+    workspaces: Vec<Workspace>,
+    /// Workspaces whose folder is missing right now (issue #74 D18): hidden
+    /// from the sidebar, kept in the config, shown again when the folder
+    /// returns. Runtime only — never written to the file.
+    pub hidden_workspaces: std::collections::HashSet<Uuid>,
+    /// Repositories inside a workspace whose folder is gone or no longer a
+    /// repository right now (issue #74 R10): hidden, their entry kept so they
+    /// come back as they were. Runtime only, like `hidden_workspaces`.
+    pub hidden_repositories: std::collections::HashSet<Uuid>,
     /// Pinned Claude sessions per path, in pin order — see
     /// [`crate::models::AppStateData::pinned_sessions`].
     pinned_sessions: std::collections::HashMap<String, Vec<String>>,
@@ -95,6 +104,9 @@ impl AppState {
 
         Self {
             repositories: data.repositories,
+            workspaces: data.workspaces,
+            hidden_workspaces: std::collections::HashSet::new(),
+            hidden_repositories: std::collections::HashSet::new(),
             pinned_sessions: data.pinned_sessions,
             selection: Selection::default(),
             show_archived: false,
@@ -110,6 +122,7 @@ impl AppState {
         let data = AppStateData {
             repositories: self.repositories.clone(),
             pinned_sessions: self.pinned_sessions.clone(),
+            workspaces: self.workspaces.clone(),
         };
         self.save_error = match serde_json::to_string_pretty(&data) {
             Ok(json) => crate::util::write_atomically(&self.config_path, &json)
@@ -136,12 +149,202 @@ impl AppState {
         self.save();
     }
 
+    /// Track several repositories with one write — a workspace's scan can
+    /// find dozens at once.
+    pub fn add_repositories(&mut self, repositories: Vec<Repository>) {
+        if repositories.is_empty() {
+            return;
+        }
+        self.repositories.extend(repositories);
+        self.save();
+    }
+
     pub fn remove_repository(&mut self, repo_id: Uuid) {
         self.repositories.retain(|r| r.id != repo_id);
-        if self.selection.repository_id == Some(repo_id) {
+        if self.selection.repository_id() == Some(repo_id) {
             self.selection = Selection::default();
         }
         self.save();
+    }
+
+    /// Point a repository at another spelling of its folder, carrying its
+    /// pins along. Used when a workspace adopts a top-level repository that
+    /// was added through a symlink (issue #74 R3): one repository, one place.
+    pub fn rehome_repository(&mut self, repo_id: Uuid, source_path: String) {
+        let Some(repo) = self.repositories.iter_mut().find(|r| r.id == repo_id) else {
+            return;
+        };
+        let old = std::mem::replace(&mut repo.source_path, source_path.clone());
+        if let Some(pins) = self.pinned_sessions.remove(&old) {
+            self.pinned_sessions.insert(source_path, pins);
+        }
+        self.save();
+    }
+
+    /// The workspace a repository belongs to (issue #74 R2): the one whose
+    /// folder is the repository folder's parent. Derived from the paths every
+    /// time, never stored, and lexical — no disk access — so drawing and
+    /// rebuilding the sidebar can ask freely. Hidden workspaces count: a
+    /// workspace whose folder is away still owns its repositories.
+    pub fn workspace_of(&self, repo: &Repository) -> Option<&Workspace> {
+        let source = crate::util::expanduser(&repo.source_path);
+        let parent = source.parent()?;
+        self.workspaces
+            .iter()
+            .find(|w| crate::util::expanduser(&w.path) == parent)
+    }
+
+    /// Repositories that sit at the top level of the sidebar: every one not
+    /// inside a workspace.
+    pub fn top_level_repositories(&self) -> impl Iterator<Item = &Repository> {
+        self.repositories
+            .iter()
+            .filter(|r| self.workspace_of(r).is_none())
+    }
+
+    /// A workspace's repositories the tree shows, by folder name (R13.5):
+    /// those whose folder is there now.
+    pub fn repositories_in(&self, workspace_id: Uuid) -> Vec<&Repository> {
+        let mut repos: Vec<&Repository> = self
+            .repositories
+            .iter()
+            .filter(|r| !self.hidden_repositories.contains(&r.id))
+            .filter(|r| self.workspace_of(r).is_some_and(|w| w.id == workspace_id))
+            .collect();
+        repos.sort_by(|a, b| a.name.cmp(&b.name));
+        repos
+    }
+
+    /// Every repository a workspace owns, hidden ones included.
+    pub fn all_repositories_in(&self, workspace_id: Uuid) -> Vec<Uuid> {
+        self.repositories
+            .iter()
+            .filter(|r| self.workspace_of(r).is_some_and(|w| w.id == workspace_id))
+            .map(|r| r.id)
+            .collect()
+    }
+
+    /// What kind of thing is selected, telling a repository inside a
+    /// workspace apart from a top-level one (the footer differs).
+    pub fn selection_kind(&self) -> crate::models::SelectionKind {
+        use crate::models::SelectionKind;
+        match self.selection {
+            Selection::Repository(id)
+                if self
+                    .find_repository(id)
+                    .is_some_and(|r| self.workspace_of(r).is_some()) =>
+            {
+                SelectionKind::WorkspaceRepository
+            }
+            selection => selection.kind(),
+        }
+    }
+
+    /// Where a repository's new worktrees go, relative to the forest folder
+    /// (issue #74 R8): `<repo>` for a top-level repository and
+    /// `<workspace>/<repo>` for one inside a workspace, so two workspaces'
+    /// `api` never share a folder.
+    pub fn worktree_parent(&self, repo: &Repository) -> std::path::PathBuf {
+        match self.workspace_of(repo) {
+            Some(workspace) => std::path::Path::new(&workspace.name).join(&repo.name),
+            None => std::path::PathBuf::from(&repo.name),
+        }
+    }
+
+    /// The name a repository's windows carry: `api`, or `acme:api` inside
+    /// workspace `acme` (issue #74 R8).
+    pub fn repository_label(&self, repo: &Repository) -> String {
+        match self.workspace_of(repo) {
+            Some(workspace) => format!("{}:{}", workspace.name, repo.name),
+            None => repo.name.clone(),
+        }
+    }
+
+    // ---------------------------------------------------------- workspaces
+
+    /// Every tracked workspace, hidden ones included, in insertion order.
+    pub fn workspaces(&self) -> &[Workspace] {
+        &self.workspaces
+    }
+
+    /// The workspaces the sidebar shows: those whose folder exists.
+    pub fn visible_workspaces(&self) -> impl Iterator<Item = &Workspace> {
+        self.workspaces
+            .iter()
+            .filter(|w| !self.hidden_workspaces.contains(&w.id))
+    }
+
+    pub fn add_workspace(&mut self, workspace: Workspace) {
+        self.workspaces.push(workspace);
+        self.save();
+    }
+
+    /// Stop tracking a workspace and every repository inside it (issue #74
+    /// R3), with their pins. Folders, worktrees on disk and tmux windows are
+    /// never touched; re-adding the same folder later starts clean.
+    pub fn remove_workspace(&mut self, workspace_id: Uuid) {
+        if let Some(workspace) = self.find_workspace(workspace_id) {
+            let path = workspace.path.clone();
+            self.pinned_sessions.remove(&path);
+        }
+        let children = self.all_repositories_in(workspace_id);
+        for id in &children {
+            if let Some(repo) = self.find_repository(*id) {
+                let mut paths = vec![repo.source_path.clone()];
+                paths.extend(repo.worktrees.iter().map(|w| w.path.clone()));
+                for path in paths {
+                    self.pinned_sessions.remove(&path);
+                }
+            }
+            self.hidden_repositories.remove(id);
+        }
+        self.repositories.retain(|r| !children.contains(&r.id));
+        if self
+            .selection
+            .repository_id()
+            .is_some_and(|id| children.contains(&id))
+        {
+            self.selection = Selection::default();
+        }
+        self.workspaces.retain(|w| w.id != workspace_id);
+        self.hidden_workspaces.remove(&workspace_id);
+        if self.selection.workspace_id() == Some(workspace_id) {
+            self.selection = Selection::default();
+        }
+        self.save();
+    }
+
+    pub fn find_workspace(&self, workspace_id: Uuid) -> Option<&Workspace> {
+        self.workspaces.iter().find(|w| w.id == workspace_id)
+    }
+
+    pub fn select_workspace(&mut self, workspace_id: Uuid) {
+        self.selection = Selection::Workspace(workspace_id);
+    }
+
+    pub fn selected_workspace(&self) -> Option<&Workspace> {
+        self.selection
+            .workspace_id()
+            .and_then(|id| self.find_workspace(id))
+    }
+
+    /// The visible workspace whose folder holds `path` most closely, and the
+    /// path relative to it (`""` at the root). Containment is checked on
+    /// resolved paths with a `/` boundary, so `acme` never holds `acme-other`.
+    pub fn workspace_containing(&self, path: &str) -> Option<(&Workspace, String)> {
+        let target = resolve(path);
+        self.visible_workspaces()
+            .filter_map(|w| {
+                let root = resolve(&w.path);
+                let rest = target.strip_prefix(&root).ok()?;
+                Some((
+                    w,
+                    root.components().count(),
+                    rest.to_string_lossy().into_owned(),
+                ))
+            })
+            .max_by_key(|(_, depth, _)| *depth)
+            .map(|(w, _, rest)| (w, rest))
     }
 
     pub fn find_repository(&self, repo_id: Uuid) -> Option<&Repository> {
@@ -312,10 +515,10 @@ impl AppState {
             return None;
         }
         // The pruned worktree can be the one on screen.
-        if let Some(selected) = self.selection.worktree_id
-            && removed_ids.contains(&selected)
+        if let Selection::Worktree { repo, worktree } = self.selection
+            && removed_ids.contains(&worktree)
         {
-            self.selection.worktree_id = None;
+            self.selection = Selection::Repository(repo);
         }
         self.save();
         Some(outcome)
@@ -325,11 +528,10 @@ impl AppState {
         for repo in &mut self.repositories {
             repo.worktrees.retain(|w| w.id != worktree_id);
         }
-        if self.selection.worktree_id == Some(worktree_id) {
-            self.selection = Selection {
-                repository_id: self.selection.repository_id,
-                worktree_id: None,
-            };
+        if let Selection::Worktree { repo, worktree } = self.selection
+            && worktree == worktree_id
+        {
+            self.selection = Selection::Repository(repo);
         }
         self.save();
     }
@@ -350,28 +552,25 @@ impl AppState {
     }
 
     pub fn select_repository(&mut self, repo_id: Uuid) {
-        self.selection = Selection {
-            repository_id: Some(repo_id),
-            worktree_id: None,
-        };
+        self.selection = Selection::Repository(repo_id);
     }
 
     pub fn select_worktree(&mut self, repo_id: Uuid, worktree_id: Uuid) {
-        self.selection = Selection {
-            repository_id: Some(repo_id),
-            worktree_id: Some(worktree_id),
+        self.selection = Selection::Worktree {
+            repo: repo_id,
+            worktree: worktree_id,
         };
     }
 
     pub fn selected_repository(&self) -> Option<&Repository> {
         self.selection
-            .repository_id
+            .repository_id()
             .and_then(|id| self.find_repository(id))
     }
 
     pub fn selected_worktree(&self) -> Option<(&Repository, &Worktree)> {
         self.selection
-            .worktree_id
+            .worktree_id()
             .and_then(|id| self.find_worktree(id))
     }
 
@@ -447,25 +646,42 @@ impl AppState {
             .any(|r| r.worktrees.iter().any(|w| w.is_archived))
     }
 
-    /// Path of the currently selected repository or worktree.
+    /// Path of the currently selected repository, worktree or workspace.
     pub fn selected_path(&self) -> Option<String> {
+        if let Some(workspace) = self.selected_workspace() {
+            return Some(workspace.path.clone());
+        }
         if let Some((_repo, worktree)) = self.selected_worktree() {
             return Some(worktree.path.clone());
         }
         self.selected_repository().map(|r| r.source_path.clone())
     }
 
-    /// tmux window name for a path: `repo:worktree`, or just `repo`.
+    /// tmux window name for a path: `repo:worktree`, `repo`, `workspace`, or
+    /// `workspace:<relative path>` for a folder inside a workspace; a
+    /// repository inside a workspace carries the workspace's name too
+    /// (`acme:api`, `acme:api:feat` — issue #74 R8). An exact repository or
+    /// worktree wins over a workspace that happens to contain it.
     pub fn tmux_window_name(&self, path: &str) -> String {
         for repo in &self.repositories {
             for worktree in &repo.worktrees {
                 if worktree.path == path {
-                    return format!("{}:{}", repo.name, worktree.name);
+                    return format!("{}:{}", self.repository_label(repo), worktree.name);
                 }
             }
+        }
+        for repo in &self.repositories {
             if repo.source_path == path {
-                return repo.name.clone();
+                return self.repository_label(repo);
             }
+        }
+        if let Some((workspace, rest)) = self.workspace_containing(path) {
+            let rest = rest.trim_matches('/');
+            return if rest.is_empty() {
+                workspace.name.clone()
+            } else {
+                format!("{}:{rest}", workspace.name)
+            };
         }
         "session".to_string()
     }
@@ -473,6 +689,143 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    use crate::models::Workspace;
+
+    fn with_workspace(state: &mut AppState, name: &str, path: &str) -> Uuid {
+        let workspace = Workspace::new(name.into(), path.into());
+        let id = workspace.id;
+        state.add_workspace(workspace);
+        id
+    }
+
+    #[test]
+    fn workspaces_round_trip_and_older_files_still_load() {
+        let (dir, mut state) = temp_state();
+        let id = with_workspace(&mut state, "acme", "/w/acme");
+        let reloaded = AppState::load_from(dir.path().join(".forestui-config.json"));
+        assert_eq!(reloaded.workspaces().len(), 1);
+        assert_eq!(reloaded.workspaces()[0].id, id);
+        assert_eq!(reloaded.workspaces()[0].name, "acme");
+
+        // A file from before workspaces existed loads with none.
+        let old = dir.path().join("old.json");
+        std::fs::write(&old, r#"{"repositories":[]}"#).unwrap();
+        assert!(AppState::load_from(old).workspaces().is_empty());
+        // A key this build does not know is ignored, not fatal.
+        let newer = dir.path().join("newer.json");
+        std::fs::write(
+            &newer,
+            r#"{"repositories":[],"workspaces":[{"name":"a","path":"/a","colour":"red"}],"later":1}"#,
+        )
+        .unwrap();
+        assert_eq!(AppState::load_from(newer).workspaces()[0].name, "a");
+    }
+
+    #[test]
+    fn the_hidden_set_is_never_written() {
+        let (dir, mut state) = temp_state();
+        let id = with_workspace(&mut state, "acme", "/w/acme");
+        state.hidden_workspaces.insert(id);
+        state.add_workspace(Workspace::new("other".into(), "/w/other".into()));
+        let raw = std::fs::read_to_string(dir.path().join(".forestui-config.json")).unwrap();
+        assert!(!raw.contains("hidden"), "{raw}");
+        assert_eq!(state.visible_workspaces().count(), 1);
+        assert_eq!(state.workspaces().len(), 2);
+    }
+
+    #[test]
+    fn selected_path_for_every_selection() {
+        let (_dir, mut state) = temp_state();
+        let repo = Repository::new("demo".into(), "/r/demo".into());
+        let repo_id = repo.id;
+        state.add_repository(repo);
+        let worktree = Worktree::new("wt".into(), "feat/wt".into(), "/f/demo/wt".into());
+        let worktree_id = worktree.id;
+        state.add_worktree(repo_id, worktree);
+        let ws = with_workspace(&mut state, "acme", "/w/acme");
+
+        assert_eq!(state.selected_path(), None);
+        state.select_repository(repo_id);
+        assert_eq!(state.selected_path().as_deref(), Some("/r/demo"));
+        state.select_worktree(repo_id, worktree_id);
+        assert_eq!(state.selected_path().as_deref(), Some("/f/demo/wt"));
+        state.select_workspace(ws);
+        assert_eq!(state.selected_path().as_deref(), Some("/w/acme"));
+        assert!(state.selected_repository().is_none());
+    }
+
+    #[test]
+    fn removing_a_workspace_drops_its_pins_and_selection() {
+        let (_dir, mut state) = temp_state();
+        let ws = with_workspace(&mut state, "acme", "/w/acme");
+        state.toggle_pin("/w/acme", "s1");
+        state.select_workspace(ws);
+        state.remove_workspace(ws);
+        assert!(state.workspaces().is_empty());
+        assert!(state.pinned_for("/w/acme").is_empty());
+        assert_eq!(state.selection, Selection::None);
+    }
+
+    /// Issue #74 D14: worktree, then repository, then workspace root, then a
+    /// folder inside a workspace — and never the `session` fallback there.
+    #[test]
+    fn window_names_for_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let ws_dir = real.join("acme");
+        let api = ws_dir.join("api");
+        std::fs::create_dir_all(api.join("src")).unwrap();
+        std::fs::create_dir_all(real.join("acme-other")).unwrap();
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        let mut state = AppState::load_from(real.join("cfg.json"));
+        with_workspace(&mut state, "acme", &s(&ws_dir));
+        assert_eq!(state.tmux_window_name(&s(&ws_dir)), "acme");
+        assert_eq!(state.tmux_window_name(&s(&api)), "acme:api");
+        assert_eq!(state.tmux_window_name(&s(&api.join("src"))), "acme:api/src");
+        assert_eq!(
+            state.tmux_window_name(&s(&real.join("acme-other"))),
+            "session",
+            "a sibling sharing the prefix is not inside"
+        );
+        // A repository inside the workspace, and its worktree, carry the
+        // workspace's name too (issue #74 R8); a top-level one does not.
+        let repo = Repository::new("api".into(), s(&api));
+        let repo_id = repo.id;
+        state.add_repository(repo);
+        assert_eq!(state.tmux_window_name(&s(&api)), "acme:api");
+        let wt = Worktree::new("feat".into(), "feat".into(), s(&real.join("f/feat")));
+        state.add_worktree(repo_id, wt);
+        assert_eq!(
+            state.tmux_window_name(&s(&real.join("f/feat"))),
+            "acme:api:feat"
+        );
+        let top = Repository::new("solo".into(), s(&real.join("solo")));
+        let top_path = top.source_path.clone();
+        state.add_repository(top);
+        assert_eq!(state.tmux_window_name(&top_path), "solo");
+        // Its worktrees go to `<forest>/acme/api/…`; a top-level one's to
+        // `<forest>/solo/…`.
+        let api_repo = state.find_repository(repo_id).unwrap().clone();
+        assert_eq!(
+            state.worktree_parent(&api_repo),
+            std::path::PathBuf::from("acme/api")
+        );
+        let solo = state
+            .repositories()
+            .iter()
+            .find(|r| r.name == "solo")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            state.worktree_parent(&solo),
+            std::path::PathBuf::from("solo")
+        );
+        // A hidden workspace names nothing.
+        let id = state.workspaces()[0].id;
+        state.hidden_workspaces.insert(id);
+        assert_eq!(state.tmux_window_name(&s(&ws_dir)), "session");
+    }
+
     use super::*;
 
     fn temp_state() -> (tempfile::TempDir, AppState) {
@@ -518,8 +871,8 @@ mod tests {
 
         state.select_worktree(repo_id, wt_id);
         state.remove_worktree(wt_id);
-        assert_eq!(state.selection.worktree_id, None);
-        assert_eq!(state.selection.repository_id, Some(repo_id));
+        assert_eq!(state.selection.worktree_id(), None);
+        assert_eq!(state.selection.repository_id(), Some(repo_id));
 
         state.remove_repository(repo_id);
         assert_eq!(state.selection, Selection::default());

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # sandbox.sh — run this checkout's forestui hands-on, fully sandboxed.
 #
-#   usage: scripts/sandbox.sh [--repo <path>]... [--keep]
+#   usage: scripts/sandbox.sh [--repo <path>]... [--workspace <path>]... [--keep]
 #          scripts/sandbox.sh --cleanup <sandbox-dir>
 #
 # For trying a branch by hand: real tmux, real Claude sessions, your own tmux
@@ -22,10 +22,17 @@
 #     every shell `[sandbox]`);
 #   - a throwaway forest. By default it holds a demo repository with two
 #     worktrees. `--repo <path>` (repeatable) clones a real repository in
-#     instead — a clone, so the original is never touched.
+#     instead — a clone, so the original is never touched;
+#   - a workspace (a plain folder of repositories, issue #74), shown as a
+#     tree of the repositories inside it. By default a demo one, `acme`,
+#     holding the repositories `api` (with one worktree, so all three levels
+#     show) and `web` and a plain folder `notes`. `--workspace <path>` (repeatable) stages a real one
+#     instead: every direct child that is a git repository is cloned in, every
+#     other direct child folder is created empty — again, the original is
+#     never touched.
 #
-# Every repository and worktree the sandbox starts with is pre-trusted in
-# Claude, so no folder-trust dialog stops a session there. Claude trusts
+# Every repository, worktree and workspace folder (with its children) the
+# sandbox starts with is pre-trusted in Claude, so no folder-trust dialog stops a session there. Claude trusts
 # folder by folder, so a worktree you create while testing asks once, exactly
 # as it would outside the sandbox. Run Claude as you normally would; Remote
 # Control is off so sandbox sessions do not show up on your phone.
@@ -51,15 +58,18 @@ trap 'echo "sandbox: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 KEEP=0
 CLEANUP=""
 REPOS=()
-# Counted apart from the array: under bash 3.2 (macOS's /bin/bash) with
+WORKSPACES=()
+# Counted apart from the arrays: under bash 3.2 (macOS's /bin/bash) with
 # `set -u`, even asking an empty array its length is an error.
 NREPOS=0
+NWORKSPACES=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --keep) KEEP=1 ;;
     --cleanup) CLEANUP="${2:?--cleanup needs the sandbox directory}"; shift ;;
     --repo) REPOS+=("${2:?--repo needs a path}"); NREPOS=$((NREPOS + 1)); shift ;;
-    -h | --help) sed -n '2,40p' "$0"; exit 0 ;;
+    --workspace) WORKSPACES+=("${2:?--workspace needs a path}"); NWORKSPACES=$((NWORKSPACES + 1)); shift ;;
+    -h | --help) sed -n '2,48p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -87,7 +97,14 @@ if [ -n "$CLEANUP" ]; then
   fi
   sock="$(sandbox_socket "$resolved")"
   [ -S "$sock" ] && tmux -S "$sock" kill-server >/dev/null 2>&1 || true
-  rm -rf "$resolved"
+  # A Claude still exiting from the killed server can write into the tree
+  # while it is being removed, and the marker is gone after a first partial
+  # pass — so retry here rather than leave a directory `--cleanup` refuses.
+  for _ in 1 2 3 4 5; do
+    rm -rf "$resolved" 2>/dev/null && break
+    sleep 1
+  done
+  [ -e "$resolved" ] && { echo "could not remove $resolved" >&2; exit 1; }
   echo "Removed $resolved"
   exit 0
 fi
@@ -111,6 +128,11 @@ fi
 for repo in ${REPOS[@]+"${REPOS[@]}"}; do
   git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "not a git repository: $repo" >&2; exit 1; }
 done
+for ws in ${WORKSPACES[@]+"${WORKSPACES[@]}"}; do
+  [ -d "$ws" ] || { echo "not a directory: $ws" >&2; exit 1; }
+  # forestui itself refuses a git folder as a workspace (issue #74 D8).
+  [ -e "$ws/.git" ] && { echo "a git repository, not a workspace (use --repo): $ws" >&2; exit 1; }
+done
 
 echo "Building forestui from $CHECKOUT ($(git -C "$CHECKOUT" rev-parse --abbrev-ref HEAD)) ..."
 (cd "$CHECKOUT" && cargo build --release --quiet)
@@ -125,7 +147,8 @@ SBHOME="$ROOT/home"
 CLAUDE_DIR="$SBHOME/.claude"
 FOREST="$ROOT/forest"
 SRC="$ROOT/src"
-mkdir -p "$SOCKDIR" "$CLAUDE_DIR" "$FOREST" "$SRC" "$SBHOME/.config/forestui"
+WORK="$ROOT/work"
+mkdir -p "$SOCKDIR" "$CLAUDE_DIR" "$FOREST" "$SRC" "$WORK" "$SBHOME/.config/forestui"
 
 cleanup() {
   local sock
@@ -197,7 +220,54 @@ else
     add_repo "$name" "$SRC/$name"
   done
 fi
-printf '%s' "$repos_json" | jq '{repositories: .}' > "$FOREST/.forestui-config.json"
+
+workspaces_json="[]"
+add_workspace() { # name path
+  workspaces_json="$(printf '%s' "$workspaces_json" | jq --arg name "$1" --arg path "$2" \
+    '. + [{name: $name, path: $path}]')"
+}
+# A tiny repository with one commit, for the demo workspace.
+demo_repo() { # path readme-line
+  git init -q -b main "$1"
+  printf '%s\n' "$2" > "$1/README.md"
+  git -C "$1" add -A
+  git -C "$1" -c user.name=sandbox -c user.email=sandbox@example.invalid commit -q -m "initial"
+}
+if [ "$NWORKSPACES" -eq 0 ]; then
+  acme="$WORK/acme"
+  mkdir -p "$acme/notes"
+  demo_repo "$acme/api" "# api — a demo service inside the acme workspace"
+  demo_repo "$acme/web" "# web — a demo frontend inside the acme workspace"
+  printf 'Plain notes, not a repository.\n' > "$acme/notes/todo.md"
+  # Where forestui puts a workspace repository's worktrees:
+  # <forest>/<workspace>/<repo>/<name>. forestui finds it on its first scan.
+  mkdir -p "$FOREST/acme/api"
+  git -C "$acme/api" worktree add -q "$FOREST/acme/api/feature-c" -b feat/feature-c
+  add_workspace acme "$acme"
+else
+  for ws in ${WORKSPACES[@]+"${WORKSPACES[@]}"}; do
+    name="$(basename "$(cd "$ws" && pwd)")"
+    # Two folders of the same name stage side by side, not into each other.
+    target="$WORK/$name"
+    n=2
+    while [ -e "$target" ]; do target="$WORK/$name-$n"; n=$((n + 1)); done
+    name="$(basename "$target")"
+    echo "Staging workspace $ws into the sandbox ..."
+    mkdir -p "$target"
+    for child in "$ws"/*/; do
+      [ -d "$child" ] || continue
+      child_name="$(basename "$child")"
+      if git -C "$child" rev-parse --show-toplevel 2>/dev/null | grep -qxF "$(cd "$child" && pwd -P)"; then
+        git clone -q --no-hardlinks "$child" "$target/$child_name"
+      else
+        mkdir -p "$target/$child_name"
+      fi
+    done
+    add_workspace "$name" "$target"
+  done
+fi
+jq -n --argjson repos "$repos_json" --argjson workspaces "$workspaces_json" \
+  '{repositories: $repos, workspaces: $workspaces}' > "$FOREST/.forestui-config.json"
 
 # --- Claude: your login, a clean config ------------------------------------
 if [ -f "$REAL_HOME/.claude/.credentials.json" ]; then
@@ -207,7 +277,25 @@ GLOBAL="{}"
 [ -f "$REAL_HOME/.claude.json" ] && GLOBAL="$(cat "$REAL_HOME/.claude.json")"
 # Trust every repository and worktree the sandbox starts with (Claude trusts
 # folder by folder); drop your project list and MCP servers.
-trusted="$(for repo in "$SRC"/*; do git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p'; done | jq -R . | jq -s .)"
+trusted="$(
+  for repo in "$SRC"/*; do git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p'; done
+  # Each workspace, its direct children and their worktrees: a session can
+  # start at any node of the tree, and Claude trusts folder by folder.
+  for ws in "$WORK"/*/; do
+    [ -d "$ws" ] || continue
+    (cd "$ws" && pwd -P)
+    # `|| continue`, not `&&`: with no subfolder the glob stays literal, and
+    # a failing last test would fail this whole substitution under `set -e`.
+    for child in "$ws"*/; do
+      [ -d "$child" ] || continue
+      (cd "$child" && pwd -P)
+      if [ -e "$child/.git" ]; then
+        git -C "$child" worktree list --porcelain | sed -n 's/^worktree //p'
+      fi
+    done
+  done
+)"
+trusted="$(printf '%s\n' "$trusted" | sed '/^$/d' | jq -R . | jq -s .)"
 printf '%s' "$GLOBAL" | jq --argjson paths "$trusted" '
   del(.mcpServers)
   | .projects = ($paths | map({key: ., value: {hasTrustDialogAccepted: true}}) | from_entries)' \
@@ -248,6 +336,8 @@ cat <<EOF
   forestui from $CHECKOUT, on a private tmux server — your own tmux is untouched.
 
   Open a Claude window with n (or y for YOLO) and use it as you normally would.
+  The workspace (📁, below the repositories) folds open onto its repositories;
+  each node starts Claude in its own folder.
   The first prompt in the sandbox's fresh Claude config can be swallowed by
   Claude's first-run notices; just send it again.
   Quit forestui with q, then detach (or close the tab) to clean everything up.
