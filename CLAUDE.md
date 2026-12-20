@@ -442,9 +442,12 @@ cleanup hook, and on one machine 33 of 34 files in Claude's own
    `<claude config>/sessions/<pid>.json` (`sessionId`, `procStart`,
    `startedAt`, `updatedAt`, a busy/idle `status`; Claude's undocumented
    format, read field by field and never written or swept);
-2. takes the **process table** (`ps -A`: pid, ppid, state, age, comm, args)
-   — after the records, so a record read first names a process that existed
-   when the table was taken;
+2. takes the **process table** — pid, ppid, state, age, comm, args, start
+   time — straight from `/proc` on Linux (no process spawned, no `procps`
+   needed), from `ps -A` elsewhere; after the records, so a record read
+   first names a process that existed when the table was taken. Zombies are
+   no process. A table that could not be read makes the whole scan "could
+   not tell", which keeps the current map;
 3. believes a record only while its pid runs, is Claude, and **started when
    the record says**: an exact start-time match where the record carries one
    (Claude's `procStart` compares on Linux only), else the process must not
