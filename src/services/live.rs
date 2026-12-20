@@ -712,6 +712,7 @@ fn proc_table() -> Option<HashMap<u32, Proc>> {
 /// parentheses, so fields are counted from its *last* `)`: after it, the
 /// state, the parent, and — twentieth — the start time in clock ticks since
 /// boot. A zombie (`Z`) or a dead task (`X`) is no process at all.
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_proc_stat(stat: &str, ticks: u64, boot: u64, now: u64) -> Option<Proc> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
