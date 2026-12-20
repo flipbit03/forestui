@@ -128,24 +128,14 @@ fn run_claude_plugin_action(action: cli::ClaudePluginAction) -> anyhow::Result<(
     };
     if result.is_ok()
         && let Some(opted_out) = opted_out
+        && let Err(error) = claude_plugin::set_opted_out(opted_out)
     {
-        if let Err(error) = services::settings::set_claude_plugin_opted_out(opted_out) {
-            let _ = writeln!(out, "warning: {error}");
-        } else if opted_out {
-            let _ = writeln!(
-                out,
-                "forestui will not install it again by itself; `--claude-plugin install` undoes that."
-            );
-        }
+        let _ = writeln!(out, "warning: {error}");
     }
     let _ = writeln!(
         out,
         "{}",
-        if services::settings::load_settings().claude_plugin_opted_out {
-            "auto-install: off (uninstalled by you)"
-        } else {
-            "auto-install: on"
-        }
+        claude_plugin::auto_install_summary(claude_plugin::opted_out())
     );
 
     // Written once, and a write error is dropped: piping this into `head`

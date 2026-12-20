@@ -1171,6 +1171,18 @@ mod tests {
             screen.contains("Go to tab │"),
             "a single tab is not numbered: {screen}"
         );
+
+        // Twice in split panes of one window: one place to go.
+        let mut split = LiveSession::new("abc", window("@3"));
+        split.others.push(LiveCopy {
+            pid: 9,
+            place: window("@3"),
+            window_index: String::new(),
+            pane: "%9".into(),
+            suspended: false,
+        });
+        app.live_sessions.insert("abc".into(), split);
+        assert_eq!(actions(&mut app), vec![(go("@3"), true)]);
     }
 
     /// Turns routinely carry emoji, which occupy two columns each. Clipped by

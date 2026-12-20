@@ -162,6 +162,10 @@ pub struct Agents {
     /// The user's global `window-status-format` and
     /// `window-status-current-format`, as the subscriptions last read them.
     base_formats: (Option<String>, Option<String>),
+    /// Each pane's foreground command, as the `fui-fg` subscription last
+    /// reported it — to tell a change that involves Claude from a build or
+    /// a `git` in a terminal tab, which needs no live scan.
+    foreground: HashMap<String, String>,
     applied: HashMap<String, Applied>,
     /// Sessions told to put `@forestui_outer` into the outer terminal title.
     outer_sessions: HashSet<String>,
@@ -302,6 +306,8 @@ impl App {
         agents.windows_in_flight = false;
         agents.windows_recheck = false;
         agents.outer_sessions.clear();
+        // The subscription resends every pane's value on a new connection.
+        agents.foreground.clear();
         agents.outer_prefix = None;
         agents.outer_format = None;
         agents.view = None;
@@ -588,9 +594,17 @@ impl App {
             }
             Notice::WindowsChanged => self.request_live_scan(),
             Notice::ClientsChanged => self.agents_refresh_view(),
-            Notice::Subscription { name, value } => {
+            Notice::Subscription { name, pane, value } => {
                 if name == FOREGROUND_SUBSCRIPTION {
-                    self.request_live_scan();
+                    // Only a change to or from Claude moves anything: an exit
+                    // to the shell, a Ctrl-Z, a `fg`, an up-arrow restart.
+                    let previous = self.agents.foreground.insert(pane, value.clone());
+                    let claude = |command: &str| {
+                        crate::services::live::looks_like_claude(command.trim(), "")
+                    };
+                    if claude(&value) || previous.as_deref().is_some_and(claude) {
+                        self.request_live_scan();
+                    }
                     return;
                 }
                 // An icon reference already in the value is forestui's own
@@ -671,7 +685,16 @@ impl App {
                     LivePlace::Window { window_id, .. } => self.agents.viewed(window_id),
                     LivePlace::Elsewhere { .. } => true,
                 };
-                (live.session_id.clone(), live.state, live.seq, viewed)
+                // A stopped process does nothing, whatever it last reported:
+                // no spinner on its tab, and no screen check reading the
+                // shell prompt in its pane as a finished turn. `fg` reports
+                // its state again.
+                let state = if live.suspended {
+                    crate::agent_status::AgentState::Idle
+                } else {
+                    live.state
+                };
+                (live.session_id.clone(), state, live.seq, viewed)
             })
             .collect();
         for (session, state, seq, viewed) in reports {
@@ -1628,6 +1651,36 @@ mod tests {
                 generation,
             });
             assert_eq!(app.agents.tags.len(), 2);
+        }
+    }
+
+    /// The foreground-command subscription asks for a live scan only when
+    /// a pane's command moves to or from Claude — a Ctrl-Z, a `fg`, an exit,
+    /// a restart — never for a build or a `git` in a terminal tab.
+    #[tokio::test]
+    async fn only_a_change_involving_claude_rescans() {
+        let (_dir, mut app) = engine();
+        let fg = |pane: &str, value: &str| Notice::Subscription {
+            name: FOREGROUND_SUBSCRIPTION.into(),
+            pane: pane.into(),
+            value: value.into(),
+        };
+        for (pane, value, scans) in [
+            ("%1", "zsh", false),
+            ("%1", "cargo", false),
+            ("%1", "zsh", false),
+            ("%2", "2.1.353", true), // a Claude appears
+            ("%2", "zsh", true),     // and exits, or is suspended
+            ("%2", "zsh", false),
+            ("%2", "claude", true), // restarted
+        ] {
+            app.live_scan_in_flight_for_test(false);
+            app.agents_notice(fg(pane, value));
+            assert_eq!(
+                app.live_scan_in_flight_for_test(false),
+                scans,
+                "{pane} {value}"
+            );
         }
     }
 

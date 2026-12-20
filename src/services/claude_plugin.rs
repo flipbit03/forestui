@@ -126,6 +126,68 @@ pub fn auto_action(
     }
 }
 
+/// Where the opt-out is kept: a file of its own, present when the user
+/// uninstalled the integration. Not a `settings.json` key — a forestui that
+/// is already running holds its settings in memory and saves them whole, so
+/// a `--claude-plugin uninstall` in another terminal would be written back
+/// over and the next launch would reinstall.
+pub fn opt_out_path() -> PathBuf {
+    util::home_dir()
+        .join(".config")
+        .join("forestui")
+        .join("claude-plugin-opted-out")
+}
+
+/// Whether the user uninstalled the integration, so forestui must not install
+/// it again by itself.
+pub fn opted_out() -> bool {
+    opt_out_path().exists()
+}
+
+/// Record (or clear) the opt-out: uninstalling sets it, installing by hand
+/// clears it.
+pub fn set_opted_out(opted_out: bool) -> Result<(), String> {
+    set_opted_out_at(&opt_out_path(), opted_out)
+}
+
+/// Path-scoped form of [`set_opted_out`], for testing.
+pub fn set_opted_out_at(path: &Path, opted_out: bool) -> Result<(), String> {
+    if opted_out {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        }
+        util::write_atomically(
+            path,
+            "The forestui Claude integration was uninstalled; forestui will not install it again by itself.\n",
+        )
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+    } else {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("could not remove {}: {e}", path.display())),
+        }
+    }
+}
+
+/// Whether this build installs the integration by itself.
+fn auto_install_enabled() -> bool {
+    crate::cli::VERSION != "0.0.0" || std::env::var(AUTO_INSTALL_ENV).is_ok_and(|v| v == "1")
+}
+
+/// One line saying whether the integration installs itself here, for the
+/// Settings page and `--claude-plugin status` alike.
+pub fn auto_install_summary(opted_out: bool) -> &'static str {
+    if opted_out {
+        "Automatic install: off — you uninstalled it."
+    } else if !auto_install_enabled() {
+        "Automatic install: off in source builds."
+    } else {
+        "Automatic install: on — forestui installs and updates it."
+    }
+}
+
 /// Whether Claude Code is on this machine: a `claude` on `PATH`, or its
 /// config folder (a Claude run at least once).
 pub fn claude_detected() -> bool {
@@ -138,8 +200,9 @@ pub fn claude_detected() -> bool {
 /// Run [`auto_action`] for real and report what was done, for one startup
 /// notification: `Ok(None)` when nothing was. Blocking — it hashes the
 /// installed files and may write them — so it runs off the UI loop.
-pub fn auto_install(opted_out: bool) -> Result<Option<String>, String> {
+pub fn auto_install() -> Result<Option<String>, String> {
     let status = status();
+    let opted_out = opted_out();
     let env_opt_in = std::env::var(AUTO_INSTALL_ENV).is_ok_and(|v| v == "1");
     let source_build = crate::cli::VERSION == "0.0.0";
     let message = match auto_action(
@@ -159,8 +222,8 @@ pub fn auto_install(opted_out: bool) -> Result<Option<String>, String> {
             install(true)?;
             match status {
                 Status::Drifted(files) => format!(
-                    "Claude integration repaired ({} replaced) — restart running Claude \
-                     sessions to pick it up",
+                    "Claude integration: your edits to {} were replaced with this \
+                     build's files — restart running Claude sessions to pick them up",
                     files.join(", ")
                 ),
                 _ => format!(
@@ -524,6 +587,21 @@ mod tests {
             auto_action(&status, false, true, false, false),
             AutoAction::Update
         );
+    }
+
+    /// The opt-out is a file of its own: set by an uninstall, cleared by an
+    /// install by hand, and a missing file is "not opted out".
+    #[test]
+    fn the_opt_out_is_a_file_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("forestui").join("claude-plugin-opted-out");
+        set_opted_out_at(&path, false).expect("clearing nothing is fine");
+        assert!(!path.exists());
+        set_opted_out_at(&path, true).unwrap();
+        assert!(path.exists());
+        set_opted_out_at(&path, true).expect("setting twice is fine");
+        set_opted_out_at(&path, false).unwrap();
+        assert!(!path.exists());
     }
 
     /// A recursive delete guarded by a substring match would take

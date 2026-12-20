@@ -229,18 +229,14 @@ pub struct Record {
     pub file: Option<PathBuf>,
 }
 
-/// The full liveness picture. Empty when the process table could not be read.
-pub fn snapshot() -> Vec<LiveSession> {
-    snapshot_checked().unwrap_or_default()
-}
-
 /// The full liveness picture, or `None` when it could not be taken — `ps`
 /// would not run. One `list-panes`, two folder reads and a handful of `ps`
 /// runs: run off the UI loop like every other scan.
 pub fn snapshot_checked() -> Option<Vec<LiveSession>> {
     // Records before processes: a record read first names a process that
-    // existed when the table was taken, so a session starting mid-scan can
-    // never have its fresh heartbeat swept as dead.
+    // existed when the table was taken, so a session starting mid-scan is
+    // not judged dead from a table taken before it. (A heartbeat rewritten
+    // while the scan runs is protected by the sweep's own re-check.)
     let mut records = read_heartbeat_records(&live_dir());
     records.extend(read_claude_records(&claude_sessions_dir()));
     let mut procs = process_table()?;
@@ -250,7 +246,7 @@ pub fn snapshot_checked() -> Option<Vec<LiveSession>> {
             proc.start_key = Some(key);
         }
     }
-    let panes = our_panes();
+    let panes = our_panes()?;
     let now = u64::try_from(crate::util::epoch_ms()).unwrap_or(u64::MAX);
     let resolved = resolve(&procs, &records, &panes, now);
     sweep(&records, &resolved.stale);
@@ -261,14 +257,6 @@ pub fn snapshot_checked() -> Option<Vec<LiveSession>> {
 /// and delete guards' moment of truth. `None` when it could not be told.
 pub fn session_place(session_id: &str) -> Option<Option<LiveSession>> {
     snapshot_checked().map(|sessions| sessions.into_iter().find(|s| s.session_id == session_id))
-}
-
-/// Whether the session is *definitely* not running: the scan ran and found no
-/// process on it. A scan that could not run is `false` — the resume guard
-/// would otherwise start a second Claude on a conversation that may still be
-/// running.
-pub fn claude_gone(session_id: &str) -> bool {
-    matches!(session_place(session_id), Some(None))
 }
 
 /// What [`resolve`] decided.
@@ -429,7 +417,7 @@ pub fn resolve(
 
     let mut sessions: Vec<LiveSession> = grouped
         .into_iter()
-        .map(|(session_id, mut copies)| {
+        .filter_map(|(session_id, mut copies)| {
             // The primary copy: one in a forestui window, running, recently
             // reported — the one the card and the tab speak for.
             copies.sort_by_key(|(copy, claim)| {
@@ -441,8 +429,8 @@ pub fn resolve(
                 )
             });
             let mut copies = copies.into_iter();
-            let (first, claim) = copies.next().expect("a group is never empty");
-            LiveSession {
+            let (first, claim) = copies.next()?;
+            Some(LiveSession {
                 session_id,
                 place: first.place,
                 state: claim.state,
@@ -453,7 +441,7 @@ pub fn resolve(
                 window_index: first.window_index,
                 suspended: first.suspended,
                 others: copies.map(|(copy, _)| copy).collect(),
-            }
+            })
         })
         .collect();
     sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
@@ -476,10 +464,21 @@ fn started_ok(record: &Record, proc: &Proc, now_ms: u64) -> bool {
 }
 
 /// Delete the heartbeats that named a dead or different process. The
-/// directory is ours; Claude's own registry is never touched.
+/// directory is ours; Claude's own registry is never touched. A file is
+/// removed only if it is still the one that was judged: a Claude restarted
+/// on the same session (the up arrow) rewrites it while the scan runs, and
+/// that fresh report must not go with the stale one.
 fn sweep(records: &[Record], stale: &[usize]) {
-    for index in stale {
-        if let Some(file) = records.get(*index).and_then(|r| r.file.as_ref()) {
+    for record in stale.iter().filter_map(|index| records.get(*index)) {
+        let Some(file) = &record.file else {
+            continue;
+        };
+        let unchanged = mtime_ms(file) == record.written_ms
+            && std::fs::read_to_string(file)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Heartbeat>(&raw).ok())
+                .is_some_and(|beat| beat.pid == record.pid);
+        if unchanged {
             let _ = std::fs::remove_file(file);
         }
     }
@@ -655,12 +654,14 @@ pub fn process_table() -> Option<HashMap<u32, Proc>> {
     if procs.is_empty() {
         return None;
     }
-    for (pid, comm) in parse_column(&run("pid=,comm=").unwrap_or_default()) {
+    // All three or nothing: a table without commands would read every
+    // record as naming something other than Claude, and sweep them all.
+    for (pid, comm) in parse_column(&run("pid=,comm=")?) {
         if let Some(proc) = procs.get_mut(&pid) {
             proc.comm = comm;
         }
     }
-    for (pid, args) in parse_column(&run("pid=,args=").unwrap_or_default()) {
+    for (pid, args) in parse_column(&run("pid=,args=")?) {
         if let Some(proc) = procs.get_mut(&pid) {
             proc.args = args;
         }
@@ -676,6 +677,12 @@ fn parse_base(out: &str) -> HashMap<u32, Proc> {
             let pid = words.next()?.parse().ok()?;
             let ppid = words.next()?.parse().ok()?;
             let stat = words.next()?;
+            // A zombie has exited — its parent just has not reaped it yet —
+            // so it is no process at all here. Kept, it would read as live
+            // and its (already readable) exit watch would fire forever.
+            if stat.starts_with('Z') {
+                return None;
+            }
             let age_secs = words.next().and_then(parse_etime);
             Some((
                 pid,
@@ -772,13 +779,17 @@ pub fn proc_stat_start(stat: &str) -> Option<String> {
 }
 
 /// The panes of forestui's own tmux session, one `list-panes`. Empty outside
-/// tmux: then nothing is in a window of ours.
-fn our_panes() -> Vec<Pane> {
+/// tmux: then nothing is in a window of ours. `None` when tmux should have
+/// answered and did not (a reconnect in progress): a scan without the panes
+/// would read every session as elsewhere.
+fn our_panes() -> Option<Vec<Pane>> {
+    if !tmux::is_inside_tmux() {
+        return Some(Vec::new());
+    }
     tmux::list_session_panes(
         "#{pane_id}\t#{pane_pid}\t#{window_id}\t#{window_index}\t#{@claude_session_id}\t#{window_name}",
     )
     .map(|out| parse_panes(&out))
-    .unwrap_or_default()
 }
 
 /// Pure form of [`our_panes`]' parse. The window name goes last: it is the
@@ -1553,8 +1564,10 @@ mod tests {
         assert_eq!(parse_etime("02:01:05"), Some(7_265));
         assert_eq!(parse_etime("3-02:01:05"), Some(3 * 86_400 + 7_265));
         assert_eq!(parse_etime("x"), None);
-        let procs = parse_base("  1     0 Ss   10-00:00:01\n 42     1 T+   00:07\njunk\n");
-        assert_eq!(procs.len(), 2);
+        let procs = parse_base(
+            "  1     0 Ss   10-00:00:01\n 42     1 T+   00:07\n 43     1 Z    00:09\njunk\n",
+        );
+        assert_eq!(procs.len(), 2, "a zombie is no process");
         assert!(procs[&42].stopped);
         assert!(!procs[&1].stopped);
         assert_eq!(procs[&42].ppid, 1);

@@ -223,7 +223,10 @@ pub struct App {
     live_scan_in_flight: bool,
     /// One exit watch per live claude process (`services/pid_watch.rs`):
     /// its exit — a crash and `kill -9` included — is a live scan at once.
-    exit_watches: std::collections::HashMap<u32, tokio::task::AbortHandle>,
+    /// Each carries the watch's own number, so a late exit of a watch that
+    /// was replaced (a reused pid) cannot drop its successor.
+    exit_watches: std::collections::HashMap<u32, (u64, tokio::task::AbortHandle)>,
+    exit_watch_seq: u64,
     /// Exits cannot be watched here: the agent engine re-checks liveness on
     /// a clock instead (`LIVENESS_CHECK`).
     pub(super) exits_unwatched: bool,
@@ -385,6 +388,7 @@ impl App {
             live_sessions: std::collections::HashMap::new(),
             live_scan_in_flight: false,
             exit_watches: std::collections::HashMap::new(),
+            exit_watch_seq: 0,
             exits_unwatched: false,
             worktree_epochs: std::collections::HashMap::new(),
             renames_in_flight: std::collections::HashSet::new(),
@@ -538,10 +542,9 @@ impl App {
     /// must not stall the first frame.
     fn auto_install_plugin(&self) {
         let tx = self.tx.clone();
-        let opted_out = self.settings.claude_plugin_opted_out;
         tokio::spawn(async move {
             let outcome = tokio::task::spawn_blocking(move || {
-                let outcome = crate::services::claude_plugin::auto_install(opted_out);
+                let outcome = crate::services::claude_plugin::auto_install();
                 let jq = crate::services::claude_plugin::jq_available();
                 (outcome, jq)
             })
@@ -622,11 +625,17 @@ impl App {
             return;
         }
         self.live_scan_in_flight = true;
+        // A real scan reads the machine's processes and sweeps stale
+        // heartbeats in the real home: unit tests fold scans by hand.
+        if cfg!(test) {
+            return;
+        }
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let sessions = tokio::task::spawn_blocking(crate::services::live::snapshot)
+            let sessions = tokio::task::spawn_blocking(crate::services::live::snapshot_checked)
                 .await
-                .unwrap_or_default();
+                .ok()
+                .flatten();
             tx.send(AppEvent::LiveSessions { sessions });
         });
     }
@@ -642,7 +651,7 @@ impl App {
             .flat_map(|live| live.copies().map(|copy| copy.pid))
             .filter(|pid| *pid > 1)
             .collect();
-        self.exit_watches.retain(|pid, handle| {
+        self.exit_watches.retain(|pid, (_, handle)| {
             let keep = pids.contains(pid);
             if !keep {
                 handle.abort();
@@ -661,16 +670,18 @@ impl App {
             match crate::services::pid_watch::watch(pid) {
                 Ok(crate::services::pid_watch::Watch::Pending(fd)) => {
                     let tx = self.tx.clone();
+                    self.exit_watch_seq += 1;
+                    let watch = self.exit_watch_seq;
                     let task = tokio::spawn(async move {
                         crate::services::pid_watch::exited(fd).await;
-                        tx.send(AppEvent::ClaudeExited { pid });
+                        tx.send(AppEvent::ClaudeExited { pid, watch });
                     });
-                    self.exit_watches.insert(pid, task.abort_handle());
+                    self.exit_watches.insert(pid, (watch, task.abort_handle()));
                 }
                 Ok(crate::services::pid_watch::Watch::Exited) => gone = true,
                 Err(crate::services::pid_watch::Unavailable(reason)) => {
                     self.exits_unwatched = true;
-                    for handle in self.exit_watches.values() {
+                    for (_, handle) in self.exit_watches.values() {
                         handle.abort();
                     }
                     self.exit_watches.clear();
@@ -688,6 +699,13 @@ impl App {
         if gone {
             self.request_live_scan();
         }
+    }
+
+    /// Whether a live scan is in flight, resetting it to `reset` — for tests
+    /// that ask whether something started one.
+    #[cfg(test)]
+    pub(super) fn live_scan_in_flight_for_test(&mut self, reset: bool) -> bool {
+        std::mem::replace(&mut self.live_scan_in_flight, reset)
     }
 
     /// A live scan now, or right after the one already running — a heartbeat
@@ -1458,6 +1476,13 @@ impl App {
             }
             AppEvent::LiveSessions { sessions } => {
                 self.live_scan_in_flight = false;
+                let Some(sessions) = sessions else {
+                    // Nothing was learned; a rescan owed meanwhile still runs.
+                    if std::mem::take(&mut self.agents.rescan) {
+                        self.scan_live_sessions();
+                    }
+                    return;
+                };
                 // The snapshot already decided what counts as live: a window
                 // whose Claude exited stays out (that session is free again —
                 // holding it hostage to a shell prompt helped nobody), and a
@@ -1493,8 +1518,14 @@ impl App {
                 self.agents_fold_live();
                 self.sync_exit_watches();
             }
-            AppEvent::ClaudeExited { pid } => {
-                self.exit_watches.remove(&pid);
+            AppEvent::ClaudeExited { pid, watch } => {
+                if self
+                    .exit_watches
+                    .get(&pid)
+                    .is_some_and(|(seq, _)| *seq == watch)
+                {
+                    self.exit_watches.remove(&pid);
+                }
                 self.request_live_scan();
             }
             AppEvent::SessionDeleted {
@@ -2789,10 +2820,27 @@ mod tests {
         )
     }
 
+    /// A scan that could not be taken says nothing: the map stays as it
+    /// was, rather than reading every live session as stopped — which would
+    /// put Claude back on their cards and Del back in reach.
+    #[tokio::test]
+    async fn a_failed_live_scan_keeps_the_map() {
+        let (_dir, mut app) = app_with_fixture();
+        app.handle_event(AppEvent::LiveSessions {
+            sessions: Some(vec![a_live_window("one")]),
+        });
+        app.handle_event(AppEvent::LiveSessions { sessions: None });
+        assert!(app.live_sessions.contains_key("one"));
+        app.handle_event(AppEvent::LiveSessions {
+            sessions: Some(Vec::new()),
+        });
+        assert!(app.live_sessions.is_empty(), "a scan that ran still counts");
+    }
+
     /// Resuming a session that is *running* must guard: an offer to switch
-    /// when it sits in one of our windows, an eyes-open "resume anyway" when
-    /// its heartbeat says it runs somewhere unreachable. A session with no
-    /// live entry resumes freely.
+    /// when it sits in one of our windows, a refusal when it runs somewhere
+    /// forestui will not take the user. A session with no live entry resumes
+    /// freely here (outside tests it is checked first-hand on the way).
     ///
     /// Exercised through `guard_open_session` directly, never through
     /// `run_action(Resume…)`: the resume path really launches windows, and a
@@ -2806,7 +2854,7 @@ mod tests {
         let path = app.state.selected_path().expect("a selection");
         app.sessions = Some(vec![a_session("one")]);
         app.handle_event(AppEvent::LiveSessions {
-            sessions: vec![a_live_window("one")],
+            sessions: Some(vec![a_live_window("one")]),
         });
 
         assert!(app.guard_open_session(0, &path, false, None));
@@ -2824,7 +2872,7 @@ mod tests {
         // guard refuses, and no second Claude starts on the conversation.
         app.modals.clear();
         app.handle_event(AppEvent::LiveSessions {
-            sessions: vec![a_live_elsewhere("one", 4242)],
+            sessions: Some(vec![a_live_elsewhere("one", 4242)]),
         });
         assert!(app.guard_open_session(0, &path, true, None));
         assert!(app.modals.is_empty(), "no dialog: {:?}", app.modals.last());
@@ -2838,7 +2886,7 @@ mod tests {
         // No live entry at all: the guard declines and the resume may run.
         app.modals.clear();
         app.handle_event(AppEvent::LiveSessions {
-            sessions: Vec::new(),
+            sessions: Some(Vec::new()),
         });
         assert!(!app.guard_open_session(0, &path, false, None));
         assert!(app.modals.is_empty(), "a free session must not guard");
@@ -3017,18 +3065,20 @@ mod tests {
 
         app.redraw = false;
         app.handle_event(AppEvent::LiveSessions {
-            sessions: sessions.clone(),
+            sessions: Some(sessions.clone()),
         });
         assert!(app.redraw, "the first result changes the frame");
         assert_eq!(app.live_sessions.len(), 2);
 
         app.redraw = false;
-        app.handle_event(AppEvent::LiveSessions { sessions });
+        app.handle_event(AppEvent::LiveSessions {
+            sessions: Some(sessions),
+        });
         assert!(!app.redraw, "an identical sweep must not repaint");
 
         // A session that ended disappears from the map wholesale.
         app.handle_event(AppEvent::LiveSessions {
-            sessions: Vec::new(),
+            sessions: Some(Vec::new()),
         });
         assert!(app.live_sessions.is_empty());
     }

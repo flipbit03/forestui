@@ -44,8 +44,8 @@
 # the directory behind for inspection.
 #
 # Your Claude login. Best: a long-lived token in
-# `~/.config/forestui-dev/sandbox-oauth-token` (mode 600) — the output of
-# `claude setup-token`, kept outside `~/.config/forestui` so removing
+# `~/.config/forestui-dev/sandbox-oauth-token` (mode 600) — the token alone,
+# as `claude setup-token` prints it (not the text around it), kept outside `~/.config/forestui` so removing
 # forestui's config keeps it. The sandbox hands it to Claude as
 # CLAUDE_CODE_OAUTH_TOKEN and copies no credentials at all: such a token has
 # no refresh token, so nothing in here can rotate your real login. Without
@@ -138,16 +138,21 @@ TOKEN_FILE="$REAL_HOME/.config/forestui-dev/sandbox-oauth-token"
 TOKEN=""
 if [ -f "$TOKEN_FILE" ]; then
   # Readable by anyone else is a leaked token; refuse rather than use it.
-  if [ "$(ls -ln "$TOKEN_FILE" | cut -c5-10)" != "------" ]; then
+  # `-L`: a link is judged by the file it points to.
+  if [ "$(ls -lnL "$TOKEN_FILE" | cut -c5-10)" != "------" ]; then
     echo "$TOKEN_FILE is readable by others; run: chmod 600 $TOKEN_FILE" >&2
     exit 1
   fi
   TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
+  case "$TOKEN" in
+    sk-ant-*) ;;
+    *) echo "$TOKEN_FILE should hold only the token (sk-ant-…), nothing else" >&2; exit 1 ;;
+  esac
 fi
 if [ -z "$TOKEN" ]; then
   echo "note: no sandbox token — copying your login, which a sandbox Claude may refresh." >&2
-  echo "      For a token that cannot touch your real login: claude setup-token, then save it" >&2
-  echo "      (mode 600) to $TOKEN_FILE" >&2
+  echo "      For a token that cannot touch your real login: run claude setup-token, then save" >&2
+  echo "      the token it prints (only the token, mode 600) to $TOKEN_FILE" >&2
   if [ ! -f "$REAL_HOME/.claude/.credentials.json" ]; then
     echo "note: no ~/.claude/.credentials.json — Claude in the sandbox will ask you to log in." >&2
   fi

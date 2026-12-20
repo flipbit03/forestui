@@ -113,7 +113,7 @@ duplicate, with a Go to tab for each copy in forestui's tabs. Cards also carry `
 window, a stopped one through its transcript), `Pin` (pinned sessions stay at
 the top of the list however old they get; reorder them with `K`/`J` while the
 cursor is on a pinned card), and `Del` (permanent, confirmed, and refused
-while a window holds the transcript open).
+while the session is running anywhere).
 
 forestui **installs the plugin by itself** when it finds Claude on the
 machine, and keeps it updated from then on. If you uninstall it — from

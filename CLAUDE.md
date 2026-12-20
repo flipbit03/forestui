@@ -239,7 +239,7 @@ FSEvents coalesces kinds into flags. Events that only say something was
 reports those too, and forestui's own scans read the folders they watch
 (`git worktree list` opens `.git/HEAD`), so forwarding them made every scan
 trigger the next — an idle loop no frame would ever show. Every watch is non-recursive: the
-heartbeat directory (live scan), Claude's projects directory and the selected
+heartbeat directory and Claude's `sessions/` registry (live scan), Claude's projects directory and the selected
 pane's session folders (session scan), each repository's git common dir, its
 `worktrees/` and every `worktrees/<name>/` (worktree scan — only `HEAD`,
 `gitdir`, `locked` and folders coming and going count; `index`, `logs/` and
@@ -291,11 +291,15 @@ a workspace's root costs one `stat` and nothing more).
   displayed session is working or waiting. A *stop* is not an exit: Ctrl-Z,
   `fg`, an exit to the shell and an up-arrow restart are seen through a
   `refresh-client -B` subscription to every pane's foreground command
-  (`fui-fg`), which tmux pushes when it changes. Resume asks the process
-  table again before offering to switch (`live::claude_gone`, which fails
-  closed: a scan that could not run counts as alive), and so does Delete
-  before removing a transcript (`live::session_place`, refusing when it
-  cannot tell).
+  (`fui-fg`), which tmux pushes when it changes — a scan only when a pane's
+  command moves to or from Claude, never for a build in a terminal tab.
+  Every resume asks the process table first-hand before starting anything
+  (`live::session_place`, off the loop, folded in `fold_resume_checked`):
+  running in a forestui window is offered as a switch, running elsewhere is
+  refused, and a check that could not run starts nothing. Delete asks the
+  same before removing a transcript, refusing when it cannot tell. A scan
+  that could not be taken (`ps` or tmux not answering) keeps the map it has
+  rather than read every session as stopped.
 
 **The tick must earn its repaints.** Ticks arrive ten times a second; an idle
 frame repaints once a second (matching the second granularity of the relative
@@ -344,9 +348,12 @@ Claude on the machine, a missing plugin is installed unless the user opted
 out, an outdated one or one whose files differ from this build's is
 overwritten, and a current one — or one a *newer* forestui installed, so two
 builds side by side never take turns — is left alone. Uninstalling (Settings
-or `forestui --claude-plugin uninstall`) sets `claude_plugin_opted_out` in
-`settings.json`, so it is never put back unasked; installing by hand clears
-it. A source build (`0.0.0`) never installs by itself unless
+or `forestui --claude-plugin uninstall`) writes the opt-out file
+`~/.config/forestui/claude-plugin-opted-out`, so it is never put back
+unasked; installing by hand removes it. It is a file of its own, not a
+`settings.json` key, because a forestui already running holds its settings
+in memory and saves them whole — a CLI uninstall in another terminal would be
+written back over. A source build (`0.0.0`) never installs by itself unless
 `FORESTUI_PLUGIN_AUTO_INSTALL=1` — a `cargo run` must not rewrite the
 user's real install; `scripts/sandbox.sh` sets it against its private Claude
 config. One notification says what was done. `--claude-plugin status`
@@ -1042,8 +1049,8 @@ repeatable, its repositories cloned). Every repository and worktree it starts wi
 worktree created during testing asks once, as it would anywhere), the
 user's `~/.tmux.conf` and git identity are copied in, their shell dotfiles are
 kept out, and Remote Control is off. The login is a long-lived token when
-`~/.config/forestui-dev/sandbox-oauth-token` exists (`claude setup-token`'s
-output, mode 600 — kept outside `~/.config/forestui` so removing forestui's
+`~/.config/forestui-dev/sandbox-oauth-token` exists (only the token
+`claude setup-token` prints, mode 600 — kept outside `~/.config/forestui` so removing forestui's
 config keeps it): handed to Claude as `CLAUDE_CODE_OAUTH_TOKEN`, it has no
 refresh token, so nothing in the sandbox can rotate the real login. Without
 it, `~/.claude/.credentials.json` is copied, with that risk. The checkout's

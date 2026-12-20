@@ -187,8 +187,8 @@ hands-on sandbox instead. It is the same script the user runs by hand, and it
 isolates everything: its own tmux server, `HOME` and Claude config (only the
 user's login comes in), a throwaway forest, the user's `~/.tmux.conf`.
 
-**The login.** When `~/.config/forestui-dev/sandbox-oauth-token` exists (the
-output of `claude setup-token`, mode 600), the sandbox gives Claude that
+**The login.** When `~/.config/forestui-dev/sandbox-oauth-token` exists (only
+the token `claude setup-token` prints, mode 600), the sandbox gives Claude that
 token as `CLAUDE_CODE_OAUTH_TOKEN` and copies no credentials: it runs on the
 user's subscription and cannot refresh, so it can never rotate the user's
 real login. Without it, `~/.claude/.credentials.json` is copied, and a

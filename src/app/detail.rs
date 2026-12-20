@@ -593,20 +593,7 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
         left.push(title_line);
         // The name is what you scan the list for, so it gets the whitespace —
         // everything below it reads as one block of detail about that name.
-        // Unless two Claudes are running this one conversation: its histories
-        // are about to diverge, which earns that line and the loudest colour
-        // on the card — on a line of its own, where the buttons beside the
-        // title cannot clip it.
-        match live {
-            Some(live) if live.duplicated() => left.push(vec![(
-                format!(
-                    "● duplicate: {} Claudes are running this session",
-                    live.others.len() + 1
-                ),
-                theme::destructive(),
-            )]),
-            _ => left.push(Vec::new()),
-        }
+        left.push(Vec::new());
         // The exchange the conversation stopped on. A turn identical to the
         // name is not worth a line of its own — that happens on an unnamed
         // session, whose name *is* its first message.
@@ -636,6 +623,21 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
         // the two stacked button rows at three rows each.
         while left.len() < 6 {
             left.push(Vec::new());
+        }
+        // Two Claudes running this one conversation: its histories are about
+        // to diverge, which earns the loudest colour on the card — on a line
+        // below the button block, the first one the full card width is free
+        // for, so no number of buttons beside it can clip it.
+        if let Some(live) = live
+            && live.duplicated()
+        {
+            left.push(vec![(
+                format!(
+                    "● duplicate: {} Claudes are running this session",
+                    live.others.len() + 1
+                ),
+                theme::destructive(),
+            )]);
         }
         if let Some(branch) = &session.git_branch {
             left.push(vec![
@@ -748,15 +750,16 @@ fn launch_controls(app: &App, index: usize, home_missing: bool) -> Vec<ControlSp
 fn live_controls(live: &crate::services::live::LiveSession, index: usize) -> Vec<ControlSpec> {
     use crate::services::live::LivePlace;
     let copies: Vec<_> = live.copies().collect();
-    let windows: Vec<_> = copies
-        .iter()
-        .filter_map(|copy| match &copy.place {
-            LivePlace::Window { window_id, .. } => {
-                Some((window_id.clone(), copy.window_index.clone()))
-            }
-            LivePlace::Elsewhere { .. } => None,
-        })
-        .collect();
+    // One per window: two copies in split panes of one window are one
+    // place to go.
+    let mut windows: Vec<(String, String)> = Vec::new();
+    for copy in &copies {
+        if let LivePlace::Window { window_id, .. } = &copy.place
+            && !windows.iter().any(|(id, _)| id == window_id)
+        {
+            windows.push((window_id.clone(), copy.window_index.clone()));
+        }
+    }
     let several = windows.len() > 1;
     let mut row: Vec<ControlSpec> = windows
         .into_iter()

@@ -51,8 +51,13 @@ pub enum Notice {
     WindowsChanged,
     /// Sessions or clients came or went — who is looking at what is stale.
     ClientsChanged,
-    /// A format subscribed with `refresh-client -B` changed value.
-    Subscription { name: String, value: String },
+    /// A format subscribed with `refresh-client -B` changed value. `pane`
+    /// is the pane it was evaluated on (`-` for a session-wide one).
+    Subscription {
+        name: String,
+        pane: String,
+        value: String,
+    },
     /// The connection with this generation ended.
     Exited { generation: u64 },
 }
@@ -537,9 +542,16 @@ fn notice(line: &str) -> Option<Notice> {
         // value is everything after the first ` : `, spaces and all.
         "%subscription-changed" => {
             let name = words.next()?.to_string();
-            let (_, value) = line.split_once(" : ")?;
+            let (head, value) = line.split_once(" : ")?;
+            let pane = head
+                .split_whitespace()
+                .skip(2)
+                .find(|word| word.starts_with('%'))
+                .unwrap_or("-")
+                .to_string();
             Some(Notice::Subscription {
                 name,
+                pane,
                 value: value.to_string(),
             })
         }
@@ -603,6 +615,7 @@ mod tests {
                 }),
                 Parsed::Notice(Notice::Subscription {
                     name: "wsf".into(),
+                    pane: "%0".into(),
                     value: " #I:#W changed ".into()
                 }),
                 Parsed::Exit,

@@ -1231,9 +1231,9 @@ pub struct SettingsModal {
     /// Not shown here — it is set by dragging the divider — but carried
     /// through, so saving the dialog keeps the width (issue #74 R12).
     pub sidebar_width: u16,
-    /// Carried through like `sidebar_width`: no control here, but saving
-    /// the dialog must not undo an uninstall's opt-out (or an install's
-    /// clearing of it).
+    /// Whether the user uninstalled the integration, for the Claude page's
+    /// "automatic install" line. Display only: the opt-out lives in its own
+    /// file (`claude_plugin::opted_out`), never in what Save writes.
     pub claude_plugin_opted_out: bool,
     /// The short hostname, read once when the dialog opens, for the help
     /// text that previews the title — never from the draw path.
@@ -1310,7 +1310,9 @@ impl SettingsModal {
             tab_separator: look.separator,
             tab_separator_colour: look.colour,
             sidebar_width: settings.sidebar_width,
-            claude_plugin_opted_out: settings.claude_plugin_opted_out,
+            // Unit tests render this page; they must not depend on the
+            // developer's own opt-out.
+            claude_plugin_opted_out: !cfg!(test) && crate::services::claude_plugin::opted_out(),
             hostname: crate::util::short_hostname(),
             integration_status: crate::services::claude_plugin::status(),
             tab: SettingsTab::General,
@@ -1386,7 +1388,6 @@ impl SettingsModal {
             tab_separator: self.tab_separator.clone(),
             tab_separator_colour: self.tab_separator_colour.clone(),
             sidebar_width: self.sidebar_width,
-            claude_plugin_opted_out: self.claude_plugin_opted_out,
         }
     }
 
@@ -2803,18 +2804,15 @@ mod tests {
     }
 
     /// Settings with no control in the dialog ride through it: saving the
-    /// dialog must not reset the sidebar width or undo an uninstall's
-    /// opt-out (issue #76).
+    /// dialog must not reset the sidebar width.
     #[test]
     fn saving_the_dialog_keeps_settings_it_has_no_control_for() {
         let settings = Settings {
             sidebar_width: 50,
-            claude_plugin_opted_out: true,
             ..Settings::default()
         };
         let back = SettingsModal::new(&settings).to_settings();
         assert_eq!(back.sidebar_width, 50);
-        assert!(back.claude_plugin_opted_out);
     }
 
     #[test]

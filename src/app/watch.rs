@@ -438,13 +438,16 @@ impl App {
             Ok(watcher) => self.watch.watcher = Some(watcher),
             Err(error) => self.watch_failed(error),
         }
-        // Neither the heartbeat directory nor Claude's projects directory
-        // need exist yet — before the first Claude session they usually do
+        // Neither the heartbeat directory nor Claude's projects (or sessions)
+        // directory need exist yet — before the first Claude session they usually do
         // not — and a folder that does not exist cannot be watched, so the
         // first session would go unnoticed until a reconcile. Both are
         // created empty, which is what the plugin and Claude would do anyway.
         let _ = std::fs::create_dir_all(crate::services::live::live_dir());
         let _ = std::fs::create_dir_all(crate::services::claude_session::claude_projects_dir());
+        // Claude's own registry of running sessions too: a Claude started
+        // before it existed would otherwise go unnoticed until a reconcile.
+        let _ = std::fs::create_dir_all(crate::services::live::claude_sessions_dir());
         self.resolve_git_common_dirs();
         self.watch_sync();
     }

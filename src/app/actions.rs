@@ -118,26 +118,21 @@ impl App {
         }
     }
 
-    /// Record the integration opt-out in the settings file and in any open
-    /// Settings dialog — whose Save would otherwise write back the value it
-    /// was opened with.
+    /// Record the integration opt-out on disk and in any open Settings
+    /// dialog's "automatic install" line.
     fn set_plugin_opted_out(&mut self, opted_out: bool) {
         for modal in &mut self.modals {
             if let Modal::Settings(settings) = modal {
                 settings.claude_plugin_opted_out = opted_out;
             }
         }
-        if self.settings.claude_plugin_opted_out == opted_out {
-            return;
-        }
-        self.settings.claude_plugin_opted_out = opted_out;
-        // Unit tests must never write the real settings file.
+        // Unit tests must never touch the real config folder.
         if cfg!(test) {
             return;
         }
-        if let Err(error) = crate::services::settings::save_settings(&self.settings) {
+        if let Err(error) = crate::services::claude_plugin::set_opted_out(opted_out) {
             self.notify(
-                format!("Could not save the settings: {error}"),
+                format!("Could not record the integration choice: {error}"),
                 Severity::Error,
             );
         }
@@ -241,7 +236,7 @@ impl App {
                         // The badge on screen names the window; refresh it in
                         // the same breath so it does not spend the next sweep
                         // interval telling the user the name they just changed.
-                        (renamed, crate::services::live::snapshot())
+                        (renamed, crate::services::live::snapshot_checked())
                     })
                     .await
                     .ok();
@@ -620,69 +615,62 @@ impl App {
         let Some(session) = self.session_at(index) else {
             return false;
         };
-        let Some(live) = self.live_sessions.get(&session.id) else {
-            return false;
+        // Unit tests have no runtime for the check: they decide from the map.
+        if cfg!(test) {
+            let Some(place) = self.live_sessions.get(&session.id).map(|l| l.place.clone()) else {
+                return false;
+            };
+            self.refuse_or_offer(place);
+            return true;
+        }
+        // The map can be a moment older than the process table — a Claude
+        // started on this session elsewhere since the last scan, or one that
+        // just exited — so every resume asks the process table first-hand,
+        // off the loop, and goes on in `fold_resume_checked`. A suspended
+        // Claude (Ctrl-Z) is still a process: `fg` continues it, so it is
+        // offered rather than resumed a second time.
+        let check = crate::event::ResumeCheck {
+            found: None,
+            home: self.session_home(path, session),
+            session_id: session.id.clone(),
+            yolo,
+            custom_button,
+            seed: self.session_window_name(index),
         };
-        match &live.place {
+        self.resume_checks.insert(session.id.clone());
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let id = check.session_id.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                crate::services::live::session_place(&id).map(|found| found.map(|live| live.place))
+            })
+            .await
+            .ok()
+            .flatten();
+            tx.send(AppEvent::ResumeChecked(Box::new(
+                crate::event::ResumeCheck { found, ..check },
+            )));
+        });
+        true
+    }
+
+    /// A session already running: an offer to switch to its window, or —
+    /// somewhere forestui will not take the user — a refusal. Resuming there
+    /// anyway would run two Claudes on one conversation.
+    fn refuse_or_offer(&mut self, place: crate::services::live::LivePlace) {
+        match place {
             crate::services::live::LivePlace::Window {
                 window_id,
                 window_name,
-            } => {
-                let (window_id, window_name) = (window_id.clone(), window_name.clone());
-                // The map can be a moment older than the process table: ask
-                // it again before offering the switch. Only a scan that ran
-                // and found no process on the session lets the resume
-                // through; one that could not run keeps the offer. A
-                // suspended Claude (Ctrl-Z) is still a process — `fg`
-                // continues it, so it keeps the offer too. The check runs
-                // `ps`, so it runs off the loop and answers as
-                // `ResumeChecked`.
-                let id = session.id.clone();
-
-                if !cfg!(test) {
-                    let check = crate::event::ResumeCheck {
-                        gone: false,
-                        home: self.session_home(path, session),
-                        session_id: session.id.clone(),
-                        yolo,
-                        custom_button,
-                        seed: self.session_window_name(index),
-                        window_id,
-                        window_name,
-                    };
-                    self.resume_checks.insert(id);
-                    let tx = self.tx.clone();
-                    tokio::spawn(async move {
-                        let id = check.session_id.clone();
-                        let gone = tokio::task::spawn_blocking(move || {
-                            crate::services::live::claude_gone(&id)
-                        })
-                        .await
-                        // A check that could not run says nothing: not gone.
-                        .unwrap_or(false);
-                        tx.send(AppEvent::ResumeChecked(Box::new(
-                            crate::event::ResumeCheck { gone, ..check },
-                        )));
-                    });
-                    return true;
-                }
-                self.offer_switch(window_id, window_name);
-            }
-            // Somewhere forestui will not take the user: there is nothing to
-            // offer. Resuming here anyway would run two Claudes on one
-            // conversation, so it is not on the table either.
-            crate::services::live::LivePlace::Elsewhere { pid } => {
-                let pid = *pid;
-                self.notify(
-                    format!(
-                        "This session is live elsewhere (pid {pid}) — a second Claude \
-                         would fork the conversation"
-                    ),
-                    Severity::Warning,
-                );
-            }
+            } => self.offer_switch(window_id, window_name),
+            crate::services::live::LivePlace::Elsewhere { pid } => self.notify(
+                format!(
+                    "This session is live elsewhere (pid {pid}) — a second Claude \
+                     would fork the conversation"
+                ),
+                Severity::Warning,
+            ),
         }
-        true
     }
 
     /// Offer to switch to the window a session is open in, instead of
@@ -698,15 +686,26 @@ impl App {
         )));
     }
 
-    /// Fold the resume guard's liveness check: a Claude that is definitely
-    /// gone is resumed where it was started; anything else is offered as the
-    /// window to switch to.
+    /// Fold the resume guard's check: a session no process runs is resumed
+    /// where it was started; one that runs is offered (its window) or
+    /// refused (elsewhere), wherever the check found it — not where the map
+    /// last put it. A check that could not run starts nothing.
     pub(super) fn fold_resume_checked(&mut self, check: crate::event::ResumeCheck) {
         self.resume_checks.remove(&check.session_id);
-        if !check.gone {
-            // Nothing was started; the next click may check again.
-            self.offer_switch(check.window_id, check.window_name);
-            return;
+        // Nothing is started on these paths; the next click may check again.
+        match check.found {
+            None => {
+                self.notify(
+                    "Could not check whether this session is already running — try again",
+                    Severity::Error,
+                );
+                return;
+            }
+            Some(Some(place)) => {
+                self.refuse_or_offer(place);
+                return;
+            }
+            Some(None) => {}
         }
         // Another resume of this session started while this check ran: one
         // Claude per conversation.
@@ -730,10 +729,17 @@ impl App {
             return;
         }
         let custom = check.custom_button.and_then(|i| self.custom_button(i));
-        // The live map shows the session in its crashed Claude's window
-        // until the new one reports; that sighting must not end the hold.
-        self.resume_stale_windows
-            .insert(check.session_id.clone(), check.window_id.clone());
+        // The live map may still show the session in the window of a Claude
+        // that just exited, until the new one reports; that sighting must
+        // not end the hold.
+        if let Some(crate::services::live::LivePlace::Window { window_id, .. }) = self
+            .live_sessions
+            .get(&check.session_id)
+            .map(|live| &live.place)
+        {
+            self.resume_stale_windows
+                .insert(check.session_id.clone(), window_id.clone());
+        }
         self.start_claude(
             &check.home,
             Some(&check.session_id),
@@ -848,7 +854,19 @@ impl App {
                 if !tmux::select_window(&window_id) {
                     // The window closed between the scan and the click; the
                     // next scan redraws the card.
-                    self.notify("That tab is gone", Severity::Warning);
+                    let name = self
+                        .live_sessions
+                        .values()
+                        .flat_map(|live| live.copies())
+                        .find_map(|copy| match copy.place {
+                            crate::services::live::LivePlace::Window {
+                                window_id: id,
+                                window_name,
+                            } if id == window_id => Some(window_name),
+                            _ => None,
+                        })
+                        .unwrap_or(window_id);
+                    self.notify(format!("Window {name} is gone"), Severity::Warning);
                     self.request_live_scan();
                 }
             }
