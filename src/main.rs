@@ -119,6 +119,25 @@ fn run_claude_plugin_action(action: cli::ClaudePluginAction) -> anyhow::Result<(
         }),
     };
 
+    // An uninstall is remembered, so forestui never reinstalls by itself;
+    // installing by hand clears that.
+    let opted_out = match action {
+        cli::ClaudePluginAction::Install => Some(false),
+        cli::ClaudePluginAction::Uninstall => Some(true),
+        cli::ClaudePluginAction::Status => None,
+    };
+    if result.is_ok()
+        && let Some(opted_out) = opted_out
+        && let Err(error) = claude_plugin::set_opted_out(opted_out)
+    {
+        let _ = writeln!(out, "warning: {error}");
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        claude_plugin::auto_install_summary(claude_plugin::opted_out())
+    );
+
     // Written once, and a write error is dropped: piping this into `head`
     // closes the pipe, and `println!` turns that into a panic.
     let _ = std::io::stdout().write_all(out.as_bytes());

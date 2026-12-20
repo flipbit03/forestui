@@ -41,21 +41,19 @@ pub struct DetailMeta {
     pub path_exists: bool,
 }
 
-/// A resume of a session that is live in a window, waiting on the check of
-/// whether its Claude is still there (`live::claude_gone`, run off the loop).
+/// A resume waiting on the first-hand check of whether its session is
+/// already running (`live::session_place`, run off the loop).
 #[derive(Debug, Clone)]
 pub struct ResumeCheck {
-    /// The check's answer: the session's claude is definitely gone.
-    pub gone: bool,
+    /// What the check found: `None` — it could not run; `Some(None)` — no
+    /// process runs the session; `Some(Some(place))` — one does, there.
+    pub found: Option<Option<crate::services::live::LivePlace>>,
     /// Where the session resumes (its own folder), and how.
     pub home: String,
     pub session_id: String,
     pub yolo: bool,
     pub custom_button: Option<usize>,
     pub seed: Option<String>,
-    /// The window it was live in, for the Switch offer.
-    pub window_id: String,
-    pub window_name: String,
 }
 
 #[derive(Debug)]
@@ -82,11 +80,22 @@ pub enum AppEvent {
         sessions: Option<Vec<ClaudeSession>>,
     },
     /// The live scan finished: where every Claude session on the machine is
-    /// running right now — stamped tmux windows plus plugin heartbeats. A
+    /// running right now — every claude process and the session it runs. A
     /// snapshot of the whole view, so the fold replaces rather than merges —
     /// a session that ended simply stops being listed.
+    ///
+    /// `None` is a scan that could not be taken (`ps` or tmux would not
+    /// answer): the fold keeps the map it has rather than read every session
+    /// as stopped — which would offer to start a second Claude on each.
     LiveSessions {
-        sessions: Vec<crate::services::live::LiveSession>,
+        sessions: Option<Vec<crate::services::live::LiveSession>>,
+    },
+    /// A live claude process exited (`services/pid_watch.rs`): the live map
+    /// is stale until the next scan.
+    ClaudeExited {
+        pid: u32,
+        /// Which watch fired (see `App::exit_watches`).
+        watch: u64,
     },
     /// A transcript deletion finished. Folded on the main loop so the list,
     /// the pin state and the toast all change together.

@@ -6,7 +6,9 @@
 //! loop's fold works out what to refresh. Every
 //! watch is non-recursive. What is watched:
 //!
-//! - the heartbeat directory (agent status, live sessions);
+//! - the heartbeat directory and Claude's own `sessions/` registry (agent
+//!   status, live sessions — a Claude's *exit* is watched per process, in
+//!   `services/pid_watch.rs`);
 //! - Claude's projects directory, and the selected pane's own session
 //!   folders (a workspace's include every folder below it);
 //! - each repository's git common dir, its `worktrees/` and each
@@ -77,6 +79,8 @@ const RECONCILE_GAP: Duration = Duration::from_secs(2);
 #[derive(Debug, Default, Clone)]
 pub struct Targets {
     pub live_dir: Option<PathBuf>,
+    /// Claude Code's own registry of running sessions (`<config>/sessions`).
+    pub claude_sessions_dir: Option<PathBuf>,
     pub projects_dir: Option<PathBuf>,
     /// The selected pane's session folders (inside the projects dir).
     pub session_dirs: Vec<PathBuf>,
@@ -116,6 +120,16 @@ pub fn classify(path: &Path, targets: &Targets) -> Vec<Refresh> {
 
     if let Some(live) = &targets.live_dir
         && (path == live || parent == Some(live.as_path()))
+    {
+        out.push(Refresh::LiveSessions);
+    }
+
+    // Claude rewrites its registry entry when a session starts, changes or
+    // switches (`/clear`, `/resume`): a birth the plugin may not report.
+    if let Some(sessions) = &targets.claude_sessions_dir
+        && parent == Some(sessions.as_path())
+        && path.extension().and_then(|e| e.to_str()) == Some("json")
+        && !out.contains(&Refresh::LiveSessions)
     {
         out.push(Refresh::LiveSessions);
     }
@@ -242,6 +256,7 @@ fn inode(path: &Path) -> Option<u64> {
 pub fn plan(inputs: &WatchInputs) -> Plan {
     let mut targets = Targets {
         live_dir: Some(real(&crate::services::live::live_dir())),
+        claude_sessions_dir: Some(real(&crate::services::live::claude_sessions_dir())),
         projects_dir: Some(real(&crate::services::claude_session::claude_projects_dir())),
         ..Targets::default()
     };
@@ -294,6 +309,7 @@ pub fn plan(inputs: &WatchInputs) -> Plan {
     };
     let mut wanted: HashSet<PathBuf> = HashSet::new();
     wanted.extend(targets.live_dir.clone());
+    wanted.extend(targets.claude_sessions_dir.clone());
     wanted.extend(targets.projects_dir.clone());
     wanted.extend(targets.session_dirs.iter().cloned());
     for (_, common) in &targets.repos {
@@ -422,13 +438,16 @@ impl App {
             Ok(watcher) => self.watch.watcher = Some(watcher),
             Err(error) => self.watch_failed(error),
         }
-        // Neither the heartbeat directory nor Claude's projects directory
-        // need exist yet — before the first Claude session they usually do
+        // Neither the heartbeat directory nor Claude's projects (or sessions)
+        // directory need exist yet — before the first Claude session they usually do
         // not — and a folder that does not exist cannot be watched, so the
         // first session would go unnoticed until a reconcile. Both are
         // created empty, which is what the plugin and Claude would do anyway.
         let _ = std::fs::create_dir_all(crate::services::live::live_dir());
         let _ = std::fs::create_dir_all(crate::services::claude_session::claude_projects_dir());
+        // Claude's own registry of running sessions too: a Claude started
+        // before it existed would otherwise go unnoticed until a reconcile.
+        let _ = std::fs::create_dir_all(crate::services::live::claude_sessions_dir());
         self.resolve_git_common_dirs();
         self.watch_sync();
     }
@@ -820,6 +839,7 @@ mod tests {
         let ws = Uuid::new_v4();
         let t = Targets {
             live_dir: Some("/h/.config/forestui/live".into()),
+            claude_sessions_dir: Some("/h/.claude/sessions".into()),
             projects_dir: Some("/h/.claude/projects".into()),
             session_dirs: vec![
                 "/h/.claude/projects/-w-acme".into(),
@@ -959,6 +979,18 @@ mod tests {
             c("/h/.config/forestui/live/abc.json"),
             vec![Refresh::LiveSessions]
         );
+    }
+
+    /// Claude's own registry is a second source of births and session
+    /// switches; its key files and anything deeper are not.
+    #[test]
+    fn claudes_registry_drives_the_live_scan() {
+        assert_eq!(
+            c("/h/.claude/sessions/58944.json"),
+            vec![Refresh::LiveSessions]
+        );
+        assert!(c("/h/.claude/sessions/58944.abc.key").is_empty());
+        assert!(c("/h/.claude/sessions/x/1.json").is_empty());
     }
 
     #[test]

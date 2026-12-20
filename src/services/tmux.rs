@@ -180,37 +180,6 @@ pub fn select_window(window_id: &str) -> bool {
     tmux(&["select-window", "-t", &target]).is_some()
 }
 
-/// The window holding a pane, and the tmux session that owns it.
-///
-/// This is how a heartbeat's recorded `TMUX_PANE` resolves back to something
-/// forestui can offer to switch to — but only when the pane's session is
-/// forestui's own, which is why the session rides along for the caller to
-/// compare.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PaneWindow {
-    pub tmux_session: String,
-    pub window_id: String,
-    pub window_name: String,
-}
-
-pub fn pane_window(pane: &str) -> Option<PaneWindow> {
-    let out = tmux(&[
-        "display-message",
-        "-p",
-        "-t",
-        pane,
-        "#{session_id}\t#{window_id}\t#{window_name}",
-    ])?;
-    let line = out.trim_end_matches('\n');
-    let mut parts = line.splitn(3, '\t');
-    Some(PaneWindow {
-        tmux_session: parts.next()?.to_string(),
-        window_id: parts.next()?.to_string(),
-        // tmux prints a `$` in a name back as `\$`.
-        window_name: crate::services::tmux_control::unescape_option(parts.next()?),
-    })
-}
-
 /// What `ensure_focus_events` found, and therefore what exit has to undo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusEvents {
@@ -434,72 +403,11 @@ pub fn stamp_session_id(window_id: &str, session_id: &str) -> bool {
     .is_some()
 }
 
-/// A window forestui opened for Claude, as the live scan sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaudeWindow {
-    pub window_id: String,
-    pub window_name: String,
-    /// Whether the pane's foreground process is still Claude (or anything that
-    /// is not a shell). `false` means the window is open but Claude exited or
-    /// was suspended — the shell prompt is what is running.
-    pub running: bool,
-    pub session_id: String,
-}
-
-/// Shells a Claude window can drop back to. A pane whose foreground command is
-/// one of these holds no running Claude — see [`ClaudeWindow::running`].
-const SHELLS: [&str; 13] = [
-    "zsh", "bash", "sh", "dash", "ash", "ksh", "ksh93", "mksh", "loksh", "yash", "fish", "nu",
-    "nushell",
-];
-
-/// Every window on our session that carries a `@claude_session_id` stamp.
-///
-/// One tmux round trip for the whole session, not one per window: this runs on
-/// the same cadence as the session refresh and has to stay that cheap.
-pub fn list_claude_windows() -> Vec<ClaudeWindow> {
-    let Some(session) = current_session() else {
-        return Vec::new();
-    };
-    let Some(out) = tmux(&[
-        "list-windows",
-        "-t",
-        &session,
-        "-F",
-        "#{window_id}\t#{pane_current_command}\t#{@claude_session_id}\t#{window_name}",
-    ]) else {
-        return Vec::new();
-    };
-    parse_claude_windows(&out)
-}
-
-/// Pure form of [`list_claude_windows`], for testing.
-fn parse_claude_windows(out: &str) -> Vec<ClaudeWindow> {
-    let mut windows = Vec::new();
-    for line in out.lines() {
-        let mut parts = line.splitn(4, '\t');
-        let (Some(id), Some(command), Some(session_id), Some(name)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        // Windows without the stamp are not Claude windows forestui opened.
-        if session_id.is_empty() {
-            continue;
-        }
-        windows.push(ClaudeWindow {
-            window_id: id.to_string(),
-            // tmux prints a `$` in a name back as `\$`; the name is compared
-            // with session titles and handed to the rename dialog.
-            window_name: crate::services::tmux_control::unescape_option(name),
-            // forestui itself is not Claude either: a stamp left on the
-            // window it now runs in (Claude ran there first) must not make
-            // forestui's own tab an agent's.
-            running: !SHELLS.contains(&command) && command != "forestui",
-            session_id: session_id.to_string(),
-        });
-    }
-    windows
+/// Every pane of forestui's own tmux session, one line per pane in
+/// `format`. `None` outside tmux or when tmux does not answer.
+pub fn list_session_panes(format: &str) -> Option<String> {
+    let session = current_session()?;
+    tmux(&["list-panes", "-s", "-t", &session, "-F", format])
 }
 
 /// Append `:2`, `:3`, … until the name is unused among windows of `kind`.
@@ -1162,7 +1070,7 @@ mod tests {
         assert!(current_session().is_none(), "the cfg!(test) gate is gone");
         assert!(!rename_window_by_id("@0", "forestui-test-probe"));
         assert!(!select_window("@0"));
-        assert!(list_claude_windows().is_empty());
+        assert!(list_session_panes("#{pane_id}").is_none());
         assert!(
             create_claude_window("forestui-test-probe", "/tmp", ClaudeLaunch::default()).is_none()
         );
@@ -1484,44 +1392,6 @@ mod tests {
             ),
             "claude --model opus --remote-control -n 'opus:wt'"
         );
-    }
-
-    /// The live scan trusts only stamped windows, and decides "running" from
-    /// the pane's foreground command: a shell at the prompt is an open window
-    /// whose Claude has exited, not a live session.
-    #[test]
-    fn claude_window_names_are_unescaped() {
-        let windows = parse_claude_windows("@1\tnode\tsess-a\tcost \\$5\n");
-        assert_eq!(windows[0].window_name, "cost $5");
-    }
-
-    #[test]
-    fn claude_windows_parse_from_stamps_and_foreground_command() {
-        let out = "@1\tnode\tsess-a\trepo:wt\n\
-                   @2\tzsh\tsess-b\tyolo:other\n\
-                   @3\tvim\t\tedit:wt\n\
-                   @4\tforestui\tsess-c\tforestui\n\
-                   garbage-line\n";
-        let windows = parse_claude_windows(out);
-        assert_eq!(windows.len(), 3, "unstamped windows are not Claude's");
-        assert!(
-            !windows[2].running,
-            "forestui in a stamped window is not Claude"
-        );
-        assert_eq!(windows[0].session_id, "sess-a");
-        assert!(windows[0].running);
-        assert_eq!(windows[0].window_name, "repo:wt");
-        assert_eq!(windows[1].session_id, "sess-b");
-        assert!(!windows[1].running, "a shell at the prompt is not running");
-    }
-
-    /// Window names may contain tabs? They cannot — but the name field is last
-    /// in the format string on purpose, so a name containing the separator
-    /// still parses: `splitn(4)` leaves everything after the third tab intact.
-    #[test]
-    fn a_tab_in_a_window_name_does_not_shift_fields() {
-        let windows = parse_claude_windows("@1\tnode\tsess-a\tweird\tname\n");
-        assert_eq!(windows[0].window_name, "weird\tname");
     }
 
     /// Window names come from session titles, and a session title can be set by

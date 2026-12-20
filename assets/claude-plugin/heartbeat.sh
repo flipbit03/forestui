@@ -17,7 +17,7 @@
 # repeated word ("working" again, after an Esc it noticed on screen) from no
 # news at all. The plugin only reports; forestui decides what anything looks
 # like. The file records the *claude* process
-# id — found by walking up from this hook, which runs under a shell claude
+# id and its start time — the id found by walking up from this hook, which runs under a shell claude
 # spawned and threw away — so forestui can tell a live session from a
 # heartbeat a crash left behind: a dead pid, or a reused one that is not
 # claude, reads as stale and is swept.
@@ -158,6 +158,7 @@ seq=$((seq + 1))
 pane="${TMUX_PANE:-}"
 found=""
 cwd=""
+started=""
 # A report between prompts reuses what the last full write found: walking the
 # process tree on every tool call would cost a handful of `ps` runs each.
 if [ -f "$dir/$sid.json" ]; then
@@ -167,6 +168,7 @@ if [ -f "$dir/$sid.json" ]; then
       found=$(jq -r '.pid // empty' "$dir/$sid.json" 2>/dev/null)
       pane=$(jq -r '.tmux_pane // empty' "$dir/$sid.json" 2>/dev/null)
       cwd=$(jq -r '.cwd // empty' "$dir/$sid.json" 2>/dev/null)
+      started=$(jq -r '.proc_start // empty' "$dir/$sid.json" 2>/dev/null)
       ;;
   esac
 fi
@@ -204,6 +206,16 @@ if [ -z "$found" ]; then
   # validated later is a lie waiting to be believed.
   [ -n "$found" ] || exit 0
   cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)
+  # When the claude process started, so forestui can tell it from a later
+  # process that reuses its pid. Spelled exactly as forestui reads it back:
+  # the start field of /proc/<pid>/stat (counted from the command name's last
+  # `)`, which may itself hold spaces), else `ps -o lstart=` in UTC and the C
+  # locale with its padding squeezed out.
+  if [ -r "/proc/$found/stat" ]; then
+    started=$(sed 's/.*) //' "/proc/$found/stat" 2>/dev/null | awk '{print $20}')
+  else
+    started=$(TZ=UTC LC_ALL=C ps -o lstart= -p "$found" 2>/dev/null | awk '{$1=$1; print}')
+  fi
 fi
 
 # Written whole then renamed, so forestui never reads half a file. jq builds
@@ -211,8 +223,9 @@ fi
 tmp="$dir/.$sid.$$.tmp"
 jq -n -c --arg sid "$sid" --argjson pid "$found" --arg pane "$pane" --arg cwd "$cwd" \
   --arg status "$status" --argjson seq "$seq" --arg waiting "$waiting" \
+  --arg started "$started" \
   '{session_id: $sid, pid: $pid, tmux_pane: $pane, cwd: $cwd, status: $status,
-    seq: $seq, waiting_tool: $waiting}' \
+    seq: $seq, waiting_tool: $waiting, proc_start: $started}' \
   > "$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; exit 0; }
 mv -f "$tmp" "$dir/$sid.json" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 

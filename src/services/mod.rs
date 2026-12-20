@@ -6,6 +6,7 @@ pub mod claude_session;
 pub mod git;
 pub mod github;
 pub mod live;
+pub mod pid_watch;
 pub mod settings;
 pub mod tmux;
 pub mod tmux_control;

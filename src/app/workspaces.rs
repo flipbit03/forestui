@@ -1322,8 +1322,9 @@ mod tests {
         );
     }
 
-    /// While a displayed session works, the tick re-checks liveness: a Claude
-    /// that died mid-turn changes nothing on disk.
+    /// Where exits cannot be watched, the tick re-checks liveness while a
+    /// displayed session works: a Claude that died mid-turn changes nothing
+    /// on disk. Where they can, its exit is the event and nothing polls.
     #[tokio::test]
     async fn liveness_is_rechecked_while_an_agent_works() {
         use crate::services::live::{LivePlace, LiveSession};
@@ -1335,11 +1336,20 @@ mod tests {
             .tracker
             .observe("w1", crate::agent_status::AgentState::Working, 1, false);
         app.agents_index_owners();
+        // The first tick also notes the heartbeat folder's mtime; only the
+        // ticks after it can show what the liveness re-check does.
+        app.agents_tick();
         app.live_scan_in_flight = false;
         app.agents_tick();
         assert!(
+            !app.live_scan_in_flight,
+            "where exits are watched, nothing re-checks on a clock"
+        );
+        app.exits_unwatched = true;
+        app.agents_tick();
+        assert!(
             app.live_scan_in_flight,
-            "a working agent elsewhere is re-checked"
+            "where they are not, a working agent elsewhere is re-checked"
         );
     }
 
@@ -1349,14 +1359,15 @@ mod tests {
     async fn the_resume_check_switches_or_resumes() {
         let (_dir, mut app, _, root) = with_workspace();
         let check = crate::event::ResumeCheck {
-            gone: false,
+            found: Some(Some(crate::services::live::LivePlace::Window {
+                window_id: "@7".into(),
+                window_name: "acme:api".into(),
+            })),
             home: root.join("api").to_string_lossy().to_string(),
             session_id: "s1".into(),
             yolo: false,
             custom_button: None,
             seed: None,
-            window_id: "@7".into(),
-            window_name: "acme:api".into(),
         };
         app.handle_event(crate::event::AppEvent::ResumeChecked(Box::new(
             check.clone(),
@@ -1370,7 +1381,7 @@ mod tests {
         app.modals.clear();
         // Gone, but its folder too: nothing starts, the user is told.
         let gone = crate::event::ResumeCheck {
-            gone: true,
+            found: Some(None),
             home: root.join("deleted").to_string_lossy().to_string(),
             ..check
         };
@@ -1437,13 +1448,13 @@ mod tests {
         // The hold ends when the live map shows the resumed session: from
         // then on the map itself guards it (Switch to it).
         app.handle_event(crate::event::AppEvent::LiveSessions {
-            sessions: vec![LiveSession::new(
+            sessions: Some(vec![LiveSession::new(
                 "s1",
                 LivePlace::Window {
                     window_id: "@9".into(),
                     window_name: "acme".into(),
                 },
-            )],
+            )]),
         });
         assert!(!app.resumes_in_flight.contains_key("s1"), "hold released");
     }
@@ -1471,7 +1482,7 @@ mod tests {
         let path = app.state.selected_path().unwrap();
         app.resume_checks.insert("s1".into());
         app.handle_event(crate::event::AppEvent::LiveSessions {
-            sessions: Vec::new(),
+            sessions: Some(Vec::new()),
         });
         assert!(
             app.guard_open_session(0, &path, false, None),
@@ -1497,21 +1508,21 @@ mod tests {
                 },
             )]
         };
-        app.handle_event(crate::event::AppEvent::LiveSessions { sessions: at("@3") });
+        app.handle_event(crate::event::AppEvent::LiveSessions {
+            sessions: Some(at("@3")),
+        });
         assert!(
             app.resumes_in_flight.contains_key("s1"),
             "the old window says nothing"
         );
         // A check that lands now must not start a second Claude.
         let check = crate::event::ResumeCheck {
-            gone: true,
+            found: Some(None),
             home: root.to_string_lossy().to_string(),
             session_id: "s1".into(),
             yolo: false,
             custom_button: None,
             seed: None,
-            window_id: "@3".into(),
-            window_name: "acme".into(),
         };
         app.handle_event(crate::event::AppEvent::ResumeChecked(Box::new(check)));
         assert!(
@@ -1520,7 +1531,9 @@ mod tests {
                 .is_some_and(|n| n.text.contains("already being opened")),
             "nothing started"
         );
-        app.handle_event(crate::event::AppEvent::LiveSessions { sessions: at("@9") });
+        app.handle_event(crate::event::AppEvent::LiveSessions {
+            sessions: Some(at("@9")),
+        });
         assert!(
             !app.resumes_in_flight.contains_key("s1"),
             "the new window ends it"

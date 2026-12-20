@@ -110,17 +110,6 @@ pub enum ConfirmAction {
         window_id: String,
         window_name: String,
     },
-    /// The guard's other shape: the session is running somewhere forestui
-    /// cannot jump to (another tmux session, or no tmux at all — found via
-    /// the plugin's heartbeat). Confirming resumes here anyway, eyes open:
-    /// two Claudes on one transcript diverge.
-    ForceResume {
-        path: String,
-        session_id: String,
-        yolo: bool,
-        custom_button: Option<usize>,
-        seed: Option<String>,
-    },
 }
 
 impl ConfirmAction {
@@ -135,13 +124,11 @@ impl ConfirmAction {
             | ConfirmAction::DeleteClaudeSession { .. } => "Delete",
             ConfirmAction::RemoveWorkspace(_) => "Remove",
             ConfirmAction::SwitchToWindow { .. } => "Switch",
-            ConfirmAction::ForceResume { .. } => "Resume anyway",
         }
     }
 
     /// Whether confirming destroys something. Drives the button's colour: a
-    /// "Switch" painted destructive-red would warn against the safe choice,
-    /// while "Resume anyway" — forking a running conversation — earns it.
+    /// "Switch" painted destructive-red would warn against the safe choice.
     pub fn is_destructive(&self) -> bool {
         !matches!(self, ConfirmAction::SwitchToWindow { .. })
     }
@@ -1244,6 +1231,10 @@ pub struct SettingsModal {
     /// Not shown here — it is set by dragging the divider — but carried
     /// through, so saving the dialog keeps the width (issue #74 R12).
     pub sidebar_width: u16,
+    /// Whether the user uninstalled the integration, for the Claude page's
+    /// "automatic install" line. Display only: the opt-out lives in its own
+    /// file (`claude_plugin::opted_out`), never in what Save writes.
+    pub claude_plugin_opted_out: bool,
     /// The short hostname, read once when the dialog opens, for the help
     /// text that previews the title — never from the draw path.
     pub hostname: Option<String>,
@@ -1319,6 +1310,9 @@ impl SettingsModal {
             tab_separator: look.separator,
             tab_separator_colour: look.colour,
             sidebar_width: settings.sidebar_width,
+            // Unit tests render this page; they must not depend on the
+            // developer's own opt-out.
+            claude_plugin_opted_out: !cfg!(test) && crate::services::claude_plugin::opted_out(),
             hostname: crate::util::short_hostname(),
             integration_status: crate::services::claude_plugin::status(),
             tab: SettingsTab::General,
@@ -2807,6 +2801,18 @@ mod tests {
         } else {
             panic!("wrong modal");
         }
+    }
+
+    /// Settings with no control in the dialog ride through it: saving the
+    /// dialog must not reset the sidebar width.
+    #[test]
+    fn saving_the_dialog_keeps_settings_it_has_no_control_for() {
+        let settings = Settings {
+            sidebar_width: 50,
+            ..Settings::default()
+        };
+        let back = SettingsModal::new(&settings).to_settings();
+        assert_eq!(back.sidebar_width, 50);
     }
 
     #[test]

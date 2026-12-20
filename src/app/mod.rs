@@ -186,9 +186,9 @@ pub struct App {
     /// shows the session (the normal guard takes over: Switch to it), or at
     /// `RESUME_GAP` at the latest — a Claude that never came up frees it.
     pub(super) resumes_in_flight: std::collections::HashMap<String, Instant>,
-    /// The window a resumed session's crashed Claude left behind, per held
-    /// session: the live map keeps showing the session there until the new
-    /// Claude reports, so that sighting must not release the hold.
+    /// Where a held session was last seen before its resume (`LivePlace::
+    /// key`): a scan already in flight may still show it there, and that
+    /// sighting must not release the hold.
     pub(super) resume_stale_windows: std::collections::HashMap<String, String>,
     /// Sessions whose "is its Claude gone?" check is running. A second
     /// Resume meanwhile is ignored — independently of the hold above, which
@@ -221,6 +221,15 @@ pub struct App {
     pub live_sessions: std::collections::HashMap<String, crate::services::live::LiveSession>,
     /// One live scan at a time — it shells out to tmux once per sweep.
     live_scan_in_flight: bool,
+    /// One exit watch per live claude process (`services/pid_watch.rs`):
+    /// its exit — a crash and `kill -9` included — is a live scan at once.
+    /// Each carries the watch's own number, so a late exit of a watch that
+    /// was replaced (a reused pid) cannot drop its successor.
+    exit_watches: std::collections::HashMap<u32, (u64, tokio::task::AbortHandle)>,
+    exit_watch_seq: u64,
+    /// Exits cannot be watched here: the agent engine re-checks liveness on
+    /// a clock instead (`LIVENESS_CHECK`).
+    pub(super) exits_unwatched: bool,
     /// What to call forestui's own tmux window, applied once the tmux
     /// connection is up.
     pub own_window_name: Option<String>,
@@ -378,6 +387,9 @@ impl App {
             sessions_refreshing: std::collections::HashSet::new(),
             live_sessions: std::collections::HashMap::new(),
             live_scan_in_flight: false,
+            exit_watches: std::collections::HashMap::new(),
+            exit_watch_seq: 0,
+            exits_unwatched: false,
             worktree_epochs: std::collections::HashMap::new(),
             renames_in_flight: std::collections::HashSet::new(),
             removals_in_flight: std::collections::HashSet::new(),
@@ -500,7 +512,7 @@ impl App {
         if self.self_update {
             self.check_for_update();
         }
-        self.check_plugin_version();
+        self.auto_install_plugin();
         self.probe_claude_cli();
     }
 
@@ -523,23 +535,36 @@ impl App {
         });
     }
 
-    /// Nag once per launch when the installed Claude integration is behind
-    /// this build. Off the loop like every other startup check: the status
-    /// read hashes the installed files, and a slow home directory must not
-    /// stall the first frame.
-    fn check_plugin_version(&self) {
+    /// Install or update the Claude integration by itself (issue #76) —
+    /// unless the user uninstalled it, or this is a source build — and say
+    /// once what was done. Off the loop like every other startup check: the
+    /// status read hashes the installed files, and a slow home directory
+    /// must not stall the first frame.
+    fn auto_install_plugin(&self) {
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let notice = tokio::task::spawn_blocking(|| {
-                crate::services::claude_plugin::upgrade_notice(
-                    &crate::services::claude_plugin::status(),
-                )
+            let outcome = tokio::task::spawn_blocking(move || {
+                let outcome = crate::services::claude_plugin::auto_install();
+                let jq = crate::services::claude_plugin::jq_available();
+                (outcome, jq)
             })
-            .await
-            .ok()
-            .flatten();
-            if let Some(notice) = notice {
-                tx.notify(notice, Severity::Warning);
+            .await;
+            match outcome {
+                Ok((Ok(Some(done)), jq)) => {
+                    tx.notify(done, Severity::Information);
+                    if !jq {
+                        tx.notify(
+                            "The Claude integration needs `jq`, which is not on PATH — \
+                             agent status and tab names stay off until it is installed",
+                            Severity::Warning,
+                        );
+                    }
+                }
+                Ok((Err(error), _)) => tx.notify(
+                    format!("Could not install the Claude integration: {error}"),
+                    Severity::Error,
+                ),
+                _ => {}
             }
         });
     }
@@ -600,13 +625,87 @@ impl App {
             return;
         }
         self.live_scan_in_flight = true;
+        // A real scan reads the machine's processes and sweeps stale
+        // heartbeats in the real home: unit tests fold scans by hand.
+        if cfg!(test) {
+            return;
+        }
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let sessions = tokio::task::spawn_blocking(crate::services::live::snapshot)
+            let sessions = tokio::task::spawn_blocking(crate::services::live::snapshot_checked)
                 .await
-                .unwrap_or_default();
+                .ok()
+                .flatten();
             tx.send(AppEvent::LiveSessions { sessions });
         });
+    }
+
+    /// Watch every live claude process for its exit, and stop watching the
+    /// ones the map no longer holds. A process that is already gone when its
+    /// watch is asked for is a scan now; a platform that cannot watch exits
+    /// says so once and leaves the clock to it.
+    fn sync_exit_watches(&mut self) {
+        let pids: std::collections::HashSet<u32> = self
+            .live_sessions
+            .values()
+            .flat_map(|live| live.copies().map(|copy| copy.pid))
+            .filter(|pid| *pid > 1)
+            .collect();
+        self.exit_watches.retain(|pid, (_, handle)| {
+            let keep = pids.contains(pid);
+            if !keep {
+                handle.abort();
+            }
+            keep
+        });
+        // Unit tests have no runtime to spawn on and no process to watch.
+        if cfg!(test) || self.exits_unwatched {
+            return;
+        }
+        let mut gone = false;
+        for pid in pids {
+            if self.exit_watches.contains_key(&pid) {
+                continue;
+            }
+            match crate::services::pid_watch::watch(pid) {
+                Ok(crate::services::pid_watch::Watch::Pending(fd)) => {
+                    let tx = self.tx.clone();
+                    self.exit_watch_seq += 1;
+                    let watch = self.exit_watch_seq;
+                    let task = tokio::spawn(async move {
+                        crate::services::pid_watch::exited(fd).await;
+                        tx.send(AppEvent::ClaudeExited { pid, watch });
+                    });
+                    self.exit_watches.insert(pid, (watch, task.abort_handle()));
+                }
+                Ok(crate::services::pid_watch::Watch::Exited) => gone = true,
+                Err(crate::services::pid_watch::Unavailable(reason)) => {
+                    self.exits_unwatched = true;
+                    for (_, handle) in self.exit_watches.values() {
+                        handle.abort();
+                    }
+                    self.exit_watches.clear();
+                    self.notify(
+                        format!(
+                            "Claude exits cannot be watched here ({reason}); forestui \
+                             re-checks every few seconds while an agent works"
+                        ),
+                        Severity::Warning,
+                    );
+                    break;
+                }
+            }
+        }
+        if gone {
+            self.request_live_scan();
+        }
+    }
+
+    /// Whether a live scan is in flight, resetting it to `reset` — for tests
+    /// that ask whether something started one.
+    #[cfg(test)]
+    pub(super) fn live_scan_in_flight_for_test(&mut self, reset: bool) -> bool {
+        std::mem::replace(&mut self.live_scan_in_flight, reset)
     }
 
     /// A live scan now, or right after the one already running — a heartbeat
@@ -630,6 +729,8 @@ impl App {
                     | Action::RenameSession(index)
                     | Action::TogglePinSession(index)
                     | Action::DeleteSession(index)
+                    | Action::LiveElsewhere(index)
+                    | Action::GoToTab { session: index, .. }
                     | Action::ResumeCustom { session: index, .. },
                 ),
                 _,
@@ -1280,6 +1381,7 @@ impl App {
                     | AppEvent::WorktreesScanned { .. }
                     | AppEvent::Sessions { .. }
                     | AppEvent::LiveSessions { .. }
+                    | AppEvent::ClaudeExited { .. }
                     | AppEvent::Agents(_)
                     // Folder events and the work they kick off repaint only
                     // through what they change (their folds set `redraw`).
@@ -1374,6 +1476,13 @@ impl App {
             }
             AppEvent::LiveSessions { sessions } => {
                 self.live_scan_in_flight = false;
+                let Some(sessions) = sessions else {
+                    // Nothing was learned; a rescan owed meanwhile still runs.
+                    if std::mem::take(&mut self.agents.rescan) {
+                        self.scan_live_sessions();
+                    }
+                    return;
+                };
                 // The snapshot already decided what counts as live: a window
                 // whose Claude exited stays out (that session is free again —
                 // holding it hostage to a shell prompt helped nobody), and a
@@ -1384,18 +1493,14 @@ impl App {
                         .map(|session| (session.session_id.clone(), session))
                         .collect();
                 // A resumed session the live map now shows is guarded by the
-                // map itself (Switch to it); its hold is no longer needed —
-                // unless the map still only shows it in the window its
-                // crashed Claude left behind, which says nothing about the
-                // new one.
+                // map itself (Go to tab); its hold is no longer needed —
+                // unless the map still only shows it where the Claude that
+                // just exited was (a scan already in flight), which says
+                // nothing about the new one.
                 let stale = &self.resume_stale_windows;
                 self.resumes_in_flight.retain(|id, _| match fresh.get(id) {
                     None => true,
-                    Some(live) => matches!(
-                        &live.place,
-                        crate::services::live::LivePlace::Window { window_id, .. }
-                            if stale.get(id) == Some(window_id)
-                    ),
+                    Some(live) => stale.get(id) == Some(&live.place.key()),
                 });
                 let held = &self.resumes_in_flight;
                 self.resume_stale_windows
@@ -1407,6 +1512,17 @@ impl App {
                     self.redraw = true;
                 }
                 self.agents_fold_live();
+                self.sync_exit_watches();
+            }
+            AppEvent::ClaudeExited { pid, watch } => {
+                if self
+                    .exit_watches
+                    .get(&pid)
+                    .is_some_and(|(seq, _)| *seq == watch)
+                {
+                    self.exit_watches.remove(&pid);
+                }
+                self.request_live_scan();
             }
             AppEvent::SessionDeleted {
                 path,
@@ -2700,10 +2816,27 @@ mod tests {
         )
     }
 
+    /// A scan that could not be taken says nothing: the map stays as it
+    /// was, rather than reading every live session as stopped — which would
+    /// put Claude back on their cards and Del back in reach.
+    #[tokio::test]
+    async fn a_failed_live_scan_keeps_the_map() {
+        let (_dir, mut app) = app_with_fixture();
+        app.handle_event(AppEvent::LiveSessions {
+            sessions: Some(vec![a_live_window("one")]),
+        });
+        app.handle_event(AppEvent::LiveSessions { sessions: None });
+        assert!(app.live_sessions.contains_key("one"));
+        app.handle_event(AppEvent::LiveSessions {
+            sessions: Some(Vec::new()),
+        });
+        assert!(app.live_sessions.is_empty(), "a scan that ran still counts");
+    }
+
     /// Resuming a session that is *running* must guard: an offer to switch
-    /// when it sits in one of our windows, an eyes-open "resume anyway" when
-    /// its heartbeat says it runs somewhere unreachable. A session with no
-    /// live entry resumes freely.
+    /// when it sits in one of our windows, a refusal when it runs somewhere
+    /// forestui will not take the user. A session with no live entry resumes
+    /// freely here (outside tests it is checked first-hand on the way).
     ///
     /// Exercised through `guard_open_session` directly, never through
     /// `run_action(Resume…)`: the resume path really launches windows, and a
@@ -2717,7 +2850,7 @@ mod tests {
         let path = app.state.selected_path().expect("a selection");
         app.sessions = Some(vec![a_session("one")]);
         app.handle_event(AppEvent::LiveSessions {
-            sessions: vec![a_live_window("one")],
+            sessions: Some(vec![a_live_window("one")]),
         });
 
         assert!(app.guard_open_session(0, &path, false, None));
@@ -2731,34 +2864,25 @@ mod tests {
         ));
         assert!(confirm.message.contains("claude:demo:wt"));
 
-        // Running somewhere unreachable: the guard warns about the fork and
-        // the confirm carries everything the resume needs, since there is no
-        // window to offer.
+        // Live elsewhere: nothing to offer and nothing to confirm — the
+        // guard refuses, and no second Claude starts on the conversation.
         app.modals.clear();
         app.handle_event(AppEvent::LiveSessions {
-            sessions: vec![a_live_elsewhere("one", 4242)],
+            sessions: Some(vec![a_live_elsewhere("one", 4242)]),
         });
         assert!(app.guard_open_session(0, &path, true, None));
-        let Some(crate::modal::Modal::Confirm(confirm)) = app.modals.last() else {
-            panic!("the elsewhere guard did not open a dialog");
-        };
-        assert!(confirm.message.contains("4242"), "{}", confirm.message);
-        match &confirm.action {
-            crate::modal::ConfirmAction::ForceResume {
-                session_id, yolo, ..
-            } => {
-                assert_eq!(session_id, "one");
-                assert!(*yolo, "the resume flavour must survive the dialog");
-            }
-            other => panic!("expected ForceResume, got {other:?}"),
-        }
-        assert_eq!(confirm.action.confirm_label(), "Resume anyway");
-        assert!(confirm.action.is_destructive(), "forking earns the red");
+        assert!(app.modals.is_empty(), "no dialog: {:?}", app.modals.last());
+        assert!(
+            app.notifications
+                .iter()
+                .any(|n| n.text.contains("live elsewhere") && n.text.contains("4242")),
+            "the refusal is said"
+        );
 
         // No live entry at all: the guard declines and the resume may run.
         app.modals.clear();
         app.handle_event(AppEvent::LiveSessions {
-            sessions: Vec::new(),
+            sessions: Some(Vec::new()),
         });
         assert!(!app.guard_open_session(0, &path, false, None));
         assert!(app.modals.is_empty(), "a free session must not guard");
@@ -2937,18 +3061,20 @@ mod tests {
 
         app.redraw = false;
         app.handle_event(AppEvent::LiveSessions {
-            sessions: sessions.clone(),
+            sessions: Some(sessions.clone()),
         });
         assert!(app.redraw, "the first result changes the frame");
         assert_eq!(app.live_sessions.len(), 2);
 
         app.redraw = false;
-        app.handle_event(AppEvent::LiveSessions { sessions });
+        app.handle_event(AppEvent::LiveSessions {
+            sessions: Some(sessions),
+        });
         assert!(!app.redraw, "an identical sweep must not repaint");
 
         // A session that ended disappears from the map wholesale.
         app.handle_event(AppEvent::LiveSessions {
-            sessions: Vec::new(),
+            sessions: Some(Vec::new()),
         });
         assert!(app.live_sessions.is_empty());
     }

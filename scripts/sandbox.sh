@@ -11,12 +11,12 @@
 #
 #   - its own tmux server (TMUX_TMPDIR) — your live tmux, your running
 #     forestui and their Claude tabs are never touched;
-#   - its own HOME and Claude config directory, holding only copies of your
-#     Claude login (`~/.claude/.credentials.json`) and global Claude state
+#   - its own HOME and Claude config directory, holding only your Claude
+#     login (see below) and a copy of your global Claude state
 #     (`~/.claude.json`, minus your project list and MCP servers). Anything the
-#     build writes — its settings, the Claude plugin it installs, heartbeats,
-#     transcripts — lands in the sandbox, never in your real `~/.claude` or
-#     `~/.config/forestui`;
+#     build writes — its settings, the Claude plugin it installs by itself,
+#     heartbeats, transcripts — lands in the sandbox, never in your real
+#     `~/.claude` or `~/.config/forestui`;
 #   - your `~/.tmux.conf` and git identity, so the bars look like yours and
 #     commits are yours; your shell dotfiles stay out (a one-line prompt marks
 #     every shell `[sandbox]`);
@@ -38,14 +38,25 @@
 # Control is off so sandbox sessions do not show up on your phone.
 #
 # When this tab detaches (or you close it) the sandbox tmux server is killed
-# and every file — including the copied credentials — is deleted. If another
+# and every file — including any copied credentials — is deleted. If another
 # terminal is still attached to the sandbox, it is left running and the script
 # prints the `--cleanup <dir>` command that finishes the job. `--keep` leaves
 # the directory behind for inspection.
 #
-# Your Claude login is a *copy*: a sandbox session that refreshes its token
-# refreshes the copy. If your account rotates refresh tokens, your real
-# sessions may then need one /login — run sandboxes with that in mind.
+# Your Claude login. Best: a long-lived token in
+# `~/.config/forestui-dev/sandbox-oauth-token` (mode 600) — the token alone,
+# as `claude setup-token` prints it (not the text around it), kept outside `~/.config/forestui` so removing
+# forestui's config keeps it. The sandbox hands it to Claude as
+# CLAUDE_CODE_OAUTH_TOKEN and copies no credentials at all: such a token has
+# no refresh token, so nothing in here can rotate your real login. Without
+# that file, your login is a *copy* of `~/.claude/.credentials.json`: a
+# sandbox session that refreshes its token refreshes the copy, and if your
+# account rotates refresh tokens your real sessions may then need one /login.
+#
+# The plugin is not installed by this script: the checkout's forestui
+# installs its own version by itself on start, the same automatic install a
+# release does (a source build only does that when FORESTUI_PLUGIN_AUTO_INSTALL
+# is set, which the sandbox does).
 #
 # Driving it from a tool (tu): strip any CLAUDE_* variables a surrounding
 # Claude session would leak, and clean up with `--cleanup <dir>` using the
@@ -69,7 +80,7 @@ while [ $# -gt 0 ]; do
     --cleanup) CLEANUP="${2:?--cleanup needs the sandbox directory}"; shift ;;
     --repo) REPOS+=("${2:?--repo needs a path}"); NREPOS=$((NREPOS + 1)); shift ;;
     --workspace) WORKSPACES+=("${2:?--workspace needs a path}"); NWORKSPACES=$((NWORKSPACES + 1)); shift ;;
-    -h | --help) sed -n '2,48p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,63p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -119,11 +130,36 @@ REAL_HOME="$HOME"
 for tool in jq git tmux claude cargo; do
   command -v "$tool" >/dev/null 2>&1 || { echo "missing: $tool" >&2; exit 1; }
 done
-# On Linux the login is a file to copy. On macOS it lives in the Keychain,
-# which a private config directory cannot see: Claude there will ask you to
-# /login once inside the sandbox.
-if [ ! -f "$REAL_HOME/.claude/.credentials.json" ]; then
-  echo "note: no ~/.claude/.credentials.json — Claude in the sandbox will ask you to log in." >&2
+# The login: a setup token if there is one (nothing to refresh, so nothing
+# to rotate), else a copy of the login file. On macOS the login lives in the
+# Keychain, which a private config directory cannot see: without a token,
+# Claude there will ask you to /login once inside the sandbox.
+TOKEN_FILE="$REAL_HOME/.config/forestui-dev/sandbox-oauth-token"
+TOKEN=""
+if [ -f "$TOKEN_FILE" ]; then
+  # Readable by anyone else is a leaked token; refuse rather than use it.
+  # `-L`: a link is judged by the file it points to.
+  if [ "$(ls -lnL "$TOKEN_FILE" | cut -c5-10)" != "------" ]; then
+    echo "$TOKEN_FILE is readable by others; run: chmod 600 $TOKEN_FILE" >&2
+    exit 1
+  fi
+  # The token itself, wherever it sits in the file: a paste of
+  # `claude setup-token`'s whole output still yields just the token. An empty
+  # file is no token (the copied login is used); text with no token in it is
+  # a mistake worth stopping for.
+  TOKEN="$(grep -o 'sk-ant-[A-Za-z0-9_-]*' "$TOKEN_FILE" | head -1 || true)"
+  if [ -z "$TOKEN" ] && grep -q '[^[:space:]]' "$TOKEN_FILE"; then
+    echo "$TOKEN_FILE holds no token (sk-ant-…)" >&2
+    exit 1
+  fi
+fi
+if [ -z "$TOKEN" ]; then
+  echo "note: no sandbox token — copying your login, which a sandbox Claude may refresh." >&2
+  echo "      For a token that cannot touch your real login: run claude setup-token, then save" >&2
+  echo "      the token it prints (only the token, mode 600) to $TOKEN_FILE" >&2
+  if [ ! -f "$REAL_HOME/.claude/.credentials.json" ]; then
+    echo "note: no ~/.claude/.credentials.json — Claude in the sandbox will ask you to log in." >&2
+  fi
 fi
 for repo in ${REPOS[@]+"${REPOS[@]}"}; do
   git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "not a git repository: $repo" >&2; exit 1; }
@@ -170,7 +206,11 @@ cleanup() {
   done
   [ -S "$sock" ] && tmux -S "$sock" kill-server >/dev/null 2>&1 || true
   if [ "$KEEP" = 1 ]; then
-    echo "Sandbox kept at $ROOT (contains a copy of your Claude credentials — delete it when done)."
+    if [ -f "$CLAUDE_DIR/.credentials.json" ]; then
+      echo "Sandbox kept at $ROOT (contains a copy of your Claude credentials — delete it when done)."
+    else
+      echo "Sandbox kept at $ROOT."
+    fi
   else
     rm -rf "$ROOT"
   fi
@@ -270,7 +310,7 @@ jq -n --argjson repos "$repos_json" --argjson workspaces "$workspaces_json" \
   '{repositories: $repos, workspaces: $workspaces}' > "$FOREST/.forestui-config.json"
 
 # --- Claude: your login, a clean config ------------------------------------
-if [ -f "$REAL_HOME/.claude/.credentials.json" ]; then
+if [ -z "$TOKEN" ] && [ -f "$REAL_HOME/.claude/.credentials.json" ]; then
   install -m 600 "$REAL_HOME/.claude/.credentials.json" "$CLAUDE_DIR/.credentials.json"
 fi
 GLOBAL="{}"
@@ -312,7 +352,10 @@ jq -n --argjson skip "${SKIP_DANGEROUS:-false}" '{skipDangerousModePermissionPro
   > "$CLAUDE_DIR/settings.json"
 
 # Everything below runs with the sandbox environment, and without anything a
-# surrounding Claude session or your shell setup would leak into it.
+# surrounding Claude session or your shell setup would leak into it. A token
+# of our own is set after the strip list is made — so an older one in this
+# shell's environment must not be on that list, or it would strip ours too.
+if [ -n "$TOKEN" ]; then unset CLAUDE_CODE_OAUTH_TOKEN; fi
 sandbox_env=(
   env
   -u TMUX -u TMUX_PANE
@@ -326,9 +369,14 @@ sandbox_env=(
   CLAUDE_CONFIG_DIR="$CLAUDE_DIR"
   TMUX_TMPDIR="$SOCKDIR"
   FORESTUI_NO_AUTO_UPDATE=1
+  # This source build installs its own plugin by itself, as a release would.
+  FORESTUI_PLUGIN_AUTO_INSTALL=1
 )
-
-"${sandbox_env[@]}" "$FUI" --claude-plugin install >/dev/null
+# The token goes in through the environment, after the CLAUDE_* strip above
+# was worked out — never on a command line, where `ps` would show it.
+if [ -n "$TOKEN" ]; then
+  export CLAUDE_CODE_OAUTH_TOKEN="$TOKEN"
+fi
 
 cat <<EOF
 

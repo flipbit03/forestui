@@ -233,6 +233,10 @@ pub fn destructive() -> Style {
     Style::default().fg(active().destructive)
 }
 
+pub fn warning() -> Style {
+    Style::default().fg(active().warning)
+}
+
 pub fn section_header() -> Style {
     Style::default()
         .fg(active().text_secondary)

@@ -8,6 +8,7 @@
    │                                                                                                                                   │
    │  CLAUDE CODE INTEGRATION                                                                                                          │
    │  Not installed                                                                                                                    │
+   │  Automatic install: off in source builds.                                                                                         │
    │  ┌───────────────────────┐                                                                                                        │
    │  │ Manage Integration... │                                                                                                        │
    │  └───────────────────────┘                                                                                                        │
@@ -23,7 +24,6 @@
    │  ┌──────────────────────────┐                                                                                                     │
    │  │ Manage Custom Buttons... │                                                                                                     │
    │  └──────────────────────────┘                                                                                                     │
-   │                                                                                                                                   │
    │                                                                                                                                   │
    │                                                                                                                                   │
    │                                                                                                                                   │
