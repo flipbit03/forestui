@@ -104,7 +104,10 @@ echo "claude stub \$*"
 printf '%s\t%s\n' \
   "\$(tmux display-message -p '#{window_name}' 2>/dev/null)" \
   "\$(tmux show-options -wqv @claude_birth_name 2>/dev/null)" >> "$ROOT/birth.txt"
-exec sleep 600
+# Stays alive as itself — a process named `claude` — rather than exec'ing
+# into sleep: forestui's liveness check believes a running claude process,
+# not whatever happens to be in the pane's foreground.
+while :; do sleep 600; done
 STUB
 chmod +x "$ROOT/bin/claude"
 

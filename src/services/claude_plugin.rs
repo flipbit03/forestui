@@ -157,10 +157,17 @@ pub fn auto_install(opted_out: bool) -> Result<Option<String>, String> {
         }
         AutoAction::Update => {
             install(true)?;
-            format!(
-                "Claude integration updated to version {SHIPPED_VERSION} — restart running \
-                 Claude sessions to pick it up"
-            )
+            match status {
+                Status::Drifted(files) => format!(
+                    "Claude integration repaired ({} replaced) — restart running Claude \
+                     sessions to pick it up",
+                    files.join(", ")
+                ),
+                _ => format!(
+                    "Claude integration updated to version {SHIPPED_VERSION} — restart \
+                     running Claude sessions to pick it up"
+                ),
+            }
         }
     };
     Ok(Some(message))

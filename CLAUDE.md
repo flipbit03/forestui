@@ -97,6 +97,7 @@ forestui/
 │       ├── tmux_control.rs   # The control-mode connection every tmux call uses
 │       ├── tmux_status.rs    # Tab tags and agent icons as tmux options (pure)
 │       ├── live.rs           # Where each Claude session runs, and its state
+│       ├── pid_watch.rs      # A process's exit as an event (pidfd / kqueue)
 │       ├── github.rs         # gh CLI integration
 │       ├── claude_plugin.rs  # Installing the Claude Code title-sync plugin
 │       ├── claude_session.rs # Claude Code session tracking
@@ -278,21 +279,23 @@ a workspace's root costs one `stat` and nothing more).
   would not start, say at the inotify instance limit) the agent engine falls
   back to its old per-tick `stat` of that one folder: a frozen agent status is
   the costliest thing a missing watch could cause.
-- **The cost of no timer:** a Claude that dies without its `SessionEnd`
-  hook (a crash, `kill -9`) leaves its heartbeat file — and, in a forestui
-  window, its shell and so its window — behind, and nothing on disk changes.
-  While any session forestui displays is working or waiting, the agent
-  engine re-checks liveness (a live scan) every 5s (`LIVENESS_CHECK`), so a
-  Claude that dies mid-turn — in a forestui window or anywhere else — loses
-  its badge within seconds. While idle, it stays "live" until the
-  next heartbeat event, selection change, focus return or `r`, rather than
-  ageing out within 10s. Resume re-checks the session's heartbeat before
-  offering to switch to its window (`live::claude_gone`, which fails closed:
-  no file or a `ps` that could not run counts as alive): a claude pid that is
-  dead (a crash) lets the resume through, while one that is merely suspended (Ctrl-Z — its pane is
-  at a shell, but `fg` can continue it) keeps the Switch offer, as does a
-  session known only from its window stamp. Delete re-checks both tmux and
-  the heartbeats before removing a transcript.
+- **A Claude's exit is an event too, not a timer** (issue #76). A Claude
+  that dies without its `SessionEnd` hook (a crash, `kill -9`) changes
+  nothing on disk, so no folder watch can see it. Every live claude process
+  is watched for its exit instead (`services/pid_watch.rs`: a `pidfd` on
+  Linux, a kqueue `EVFILT_PROC`/`NOTE_EXIT` on macOS, awaited through
+  tokio's reactor), and an exit is a live scan at once — the badge goes
+  within a fraction of a second, wherever the Claude ran. Only where exits
+  cannot be watched (another platform, an old kernel — said once) does the
+  agent engine re-check liveness every 5s (`LIVENESS_CHECK`) while a
+  displayed session is working or waiting. A *stop* is not an exit: Ctrl-Z,
+  `fg`, an exit to the shell and an up-arrow restart are seen through a
+  `refresh-client -B` subscription to every pane's foreground command
+  (`fui-fg`), which tmux pushes when it changes. Resume asks the process
+  table again before offering to switch (`live::claude_gone`, which fails
+  closed: a scan that could not run counts as alive), and so does Delete
+  before removing a transcript (`live::session_place`, refusing when it
+  cannot tell).
 
 **The tick must earn its repaints.** Ticks arrive ten times a second; an idle
 frame repaints once a second (matching the second granularity of the relative
@@ -333,9 +336,21 @@ dir, which Claude discovers on its own. Installing therefore writes nothing to
 the user's `settings.json`, and hooks they configured themselves are never
 parsed or rewritten; plugin hooks and settings hooks both run. Enabling and
 disabling is Claude's own business (`claude plugin enable|disable`), which is
-why nothing here edits `enabledPlugins`. Install it with
-`forestui --claude-plugin install`; `status` prints every path an install would
-write without writing any of them.
+why nothing here edits `enabledPlugins`.
+
+**It installs and updates itself** (issue #76). At startup, off the loop,
+`claude_plugin::auto_install` follows one pure table (`auto_action`): with
+Claude on the machine, a missing plugin is installed unless the user opted
+out, an outdated one or one whose files differ from this build's is
+overwritten, and a current one — or one a *newer* forestui installed, so two
+builds side by side never take turns — is left alone. Uninstalling (Settings
+or `forestui --claude-plugin uninstall`) sets `claude_plugin_opted_out` in
+`settings.json`, so it is never put back unasked; installing by hand clears
+it. A source build (`0.0.0`) never installs by itself unless
+`FORESTUI_PLUGIN_AUTO_INSTALL=1` — a `cargo run` must not rewrite the
+user's real install; `scripts/sandbox.sh` sets it against its private Claude
+config. One notification says what was done. `--claude-plugin status`
+prints every path an install would write without writing any of them.
 
 Three pieces make it work, and each is load-bearing:
 
@@ -355,23 +370,20 @@ window instead.
 - **`@claude_session_id`**, a second window option stamped the same way (from
   inside the window, ahead of the command), records which Claude session the
   window holds — the pre-minted `--session-id` for a fresh session, the
-  resumed id otherwise. It is what makes window ↔ session a recorded fact:
-  the live badge, the duplicate-open guard and the delete refusal all
-  resolve against one `list-windows` sweep over these stamps, never against
-  transcript mtimes. Corollary: the shell history line for a
+  resumed id otherwise. It does **not** decide liveness (see "Liveness is a
+  fact about processes" below); it is the last resort for *which* session a
+  claude process found in a forestui window runs, when no record covers it.
+  Corollary: the shell history line for a
   fresh session remembers the *resume* form (`claude -r '<id>'`), because
   `--session-id` refuses to run once the session exists and the up arrow
   exists precisely for the second run.
-- **Heartbeats** complete the picture for sessions forestui did not start.
-  The plugin's `heartbeat.sh` runs inside *every* Claude session on the
-  machine and keeps one file per session under `~/.config/forestui/live/`,
-  carrying the claude process id — validated against `ps` before it is
-  believed, swept when stale. `services/live.rs` merges heartbeats with the
-  window stamps: a heartbeat whose recorded pane sits on forestui's own tmux
-  session is switchable like a stamped window, anything else shows as
-  "live elsewhere" and resuming it is an eyes-open confirm. The hook also
-  re-stamps `@claude_session_id` on its window, healing a stale stamp left by
-  an earlier launch.
+- **Heartbeats** carry the session id, the claude process id and its start
+  time (`proc_start`: the start field of `/proc/<pid>/stat`, else `ps -o
+  lstart=` in UTC and the C locale — the same spelling `live::start_keys`
+  reads back), plus the agent state. The plugin's `heartbeat.sh` runs inside
+  *every* Claude session on the machine and keeps one file per session under
+  `~/.config/forestui/live/`. The hook also re-stamps `@claude_session_id`
+  on its window, healing a stale stamp left by an earlier launch.
 - **`@claude_birth_name`**, a tmux window option stamped when the window is
   created, answers one question: did forestui open this window? A window the
   user made by hand carries none and is left alone, as is a bare `claude` in a
@@ -411,6 +423,45 @@ that already asks for it (`--remote-control` or Claude's `--rc` alias, bare or
 override the button's name. A Claude too old to know the flag would refuse
 every launch, so `services/claude_cli.rs` asks `claude --help` once at startup
 and drops the flag only on a definite no; a probe that could not run keeps it.
+
+### Liveness is a fact about processes
+
+A running process is the only proof a session is live (issue #76). Files say
+which session a process runs, never whether it runs: a crash skips every
+cleanup hook, and on one machine 33 of 34 files in Claude's own
+`~/.claude/sessions/` named dead processes. `services/live.rs` therefore:
+
+1. reads the **records** first — heartbeats, and Claude Code's own registry
+   `<claude config>/sessions/<pid>.json` (`sessionId`, `procStart`,
+   `startedAt`, `updatedAt`, a busy/idle `status`; Claude's undocumented
+   format, read field by field and never written or swept);
+2. takes the **process table** (`ps -A`: pid, ppid, state, age, comm, args)
+   — after the records, so a record read first names a process that existed
+   when the table was taken;
+3. believes a record only while its pid runs, is Claude, and **started when
+   the record says**: an exact start-time match where the record carries one
+   (Claude's `procStart` compares on Linux only), else the process must not
+   be younger than the record's `startedAt` — a reused pid fails either way.
+   Stale heartbeats are swept; Claude's files are left alone;
+4. when two records name different sessions for one process (right after
+   `/clear` or `/resume`), the one **written last** wins; the heartbeat still
+   gives the detailed state when it agrees (Claude's alone maps busy →
+   working, anything else → idle);
+5. places each process by **walking its ancestry** up to a pane of
+   forestui's own tmux session (one `list-panes -s`): there it is a window
+   (and the pane is the one the screen check reads), anywhere else — another
+   tmux session or server, no tmux — it is elsewhere. A claude in a stamped
+   forestui window that no record covers takes the stamp's session, with a
+   stricter "is this Claude" test (no bare `node`);
+6. reports **every** process on a session: two are a duplicate, which the
+   card flags, and a stopped one (`T`, Ctrl-Z) is live and suspended.
+
+The session card follows: not live offers the launchers; live in a forestui
+tab offers **Go to tab** (one per tab, numbered by the status bar's index,
+when it runs twice); live elsewhere offers only a disabled **Live
+elsewhere** — forestui never switches the user's client to another tmux
+session, and never starts a second Claude on a running conversation (the
+click-time guard refuses an elsewhere resume outright).
 
 ### tmux control mode
 
@@ -482,10 +533,12 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   `tool_name == AskUserQuestion`. A `SessionStart` with `source: compact` is
   a compaction mid-turn and keeps the current status. The JSON is built by
   `jq -n`, never by `printf`.
-- **Noticing.** The heartbeat directory is watched (`app/watch.rs`): any
-  change there triggers a live scan, re-run right after if one was already
-  in flight (one `stat` a tick only when the watch is unavailable). tmux
-  pushes window switches, closes and client changes.
+- **Noticing.** The heartbeat directory and Claude's `sessions/` registry
+  are watched (`app/watch.rs`): any change there triggers a live scan,
+  re-run right after if one was already in flight (one `stat` a tick only
+  when the heartbeat watch is unavailable). Each live claude's exit is
+  watched per process (`services/pid_watch.rs`), and tmux pushes window
+  switches, closes, client changes and every pane's foreground command.
 - **What hooks cannot see.** No hook fires on Esc, on an approval or answer
   (until the tool finishes), or on some denials. While a session is taken to be
   working or waiting, its pane is read once a second (`agent_status::classify`):
@@ -494,7 +547,7 @@ that **forestui is the only brain**: the plugin reports, tmux displays, and
   while it streams text; a still pane with no spinner means the turn ended;
   the input box back while waiting means denied or cancelled. A correction
   holds until the plugin reports something new (a new `seq`). The check reads
-  the session's *own pane* (the heartbeat's `tmux_pane`), not the window's
+  the session's *own pane* (found by walking its process tree), not the window's
   active one; the change digest covers only the text above the input box; and
   for 30s after any report a session that reads as finished is checked too —
   Claude's spinner line (only that, never a merely changing pane) means work
@@ -981,15 +1034,21 @@ current checkout by hand — real tmux, real Claude sessions, their own tmux
 look — while their real forestui keeps running. Run from a terminal tab
 **outside tmux**, it builds the checkout and starts it on a private tmux
 server (`TMUX_TMPDIR`), a private `HOME` and a private Claude config holding
-only copies of the login and global Claude state, with a throwaway forest
+only the login and a copy of the global Claude state, with a throwaway forest
 (a demo repository with two worktrees, or clones of real ones via
 `--repo <path>`, repeatable; plus a demo workspace `acme` holding two
 repositories and a plain folder, or a real one staged via `--workspace <path>`,
 repeatable, its repositories cloned). Every repository and worktree it starts with is pre-trusted in Claude (a
 worktree created during testing asks once, as it would anywhere), the
 user's `~/.tmux.conf` and git identity are copied in, their shell dotfiles are
-kept out, and Remote Control is off. Detaching or closing the tab deletes
-everything; if another terminal is still attached it says so and prints the
+kept out, and Remote Control is off. The login is a long-lived token when
+`~/.config/forestui-dev/sandbox-oauth-token` exists (`claude setup-token`'s
+output, mode 600 — kept outside `~/.config/forestui` so removing forestui's
+config keeps it): handed to Claude as `CLAUDE_CODE_OAUTH_TOKEN`, it has no
+refresh token, so nothing in the sandbox can rotate the real login. Without
+it, `~/.claude/.credentials.json` is copied, with that risk. The checkout's
+forestui installs its own plugin by itself (`FORESTUI_PLUGIN_AUTO_INSTALL`).
+Detaching or closing the tab deletes everything; if another terminal is still attached it says so and prints the
 `--cleanup <dir>` command instead.
 
 Suggest it whenever a change needs judging by eye or by feel — layout, colours,

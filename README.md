@@ -99,22 +99,31 @@ running, so forestui sees sessions it did not start — a `claude -r` typed
 into a hand-made window, or a terminal with no tmux at all.
 
 Every session card shows what forestui knows about the conversation: the
-branch it last saw, its token totals with an estimated cost, and — when the
-session is running — a live badge: the window's name when it sits in a tmux
-window forestui can jump to, or "live elsewhere" when the plugin's heartbeat
-finds it running in some other terminal entirely.
-Resuming a session that is already open offers to
-switch to its window instead of starting a second Claude on the same
-transcript. Cards also carry `Rename` (a live session renames through its tmux
+branch it last saw, and its token totals with an estimated cost. Whether a
+session is running is decided by its **process**, not by any file or tab name:
+forestui finds every claude process on the machine and walks up its process
+tree to see where it runs, so exiting Claude with Ctrl-C, restarting it with
+the up arrow, a crash or a `kill -9` all show on the card at once. A running
+session's card offers **Go to tab** instead of launching Claude again; one
+stopped with Ctrl-Z says **Suspended (Ctrl-Z)**; one running somewhere
+forestui will not take you — another tmux session, a terminal with no tmux
+— says **Live elsewhere** and offers nothing to start, because two Claudes
+on one conversation would fork it. A session running twice is flagged as a
+duplicate, with a Go to tab for each copy in forestui's tabs. Cards also carry `Rename` (a live session renames through its tmux
 window, a stopped one through its transcript), `Pin` (pinned sessions stay at
 the top of the list however old they get; reorder them with `K`/`J` while the
 cursor is on a pinned card), and `Del` (permanent, confirmed, and refused
 while a window holds the transcript open).
 
+forestui **installs the plugin by itself** when it finds Claude on the
+machine, and keeps it updated from then on. If you uninstall it — from
+Settings › Claude, or the command line — forestui remembers, and never
+installs it again by itself; installing it by hand undoes that.
+
 ```bash
 forestui --claude-plugin status      # what an install would write
 forestui --claude-plugin install
-forestui --claude-plugin uninstall
+forestui --claude-plugin uninstall   # and stop forestui reinstalling it
 ```
 
 This installs a Claude Code plugin as its own directory. Your
