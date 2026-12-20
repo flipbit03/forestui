@@ -8,7 +8,7 @@
    │                                                                                                                                   │
    │  CLAUDE CODE INTEGRATION                                                                                                          │
    │  Not installed                                                                                                                    │
-   │  forestui installs and updates it by itself.                                                                                      │
+   │  Automatic install: off in source builds.                                                                                         │
    │  ┌───────────────────────┐                                                                                                        │
    │  │ Manage Integration... │                                                                                                        │
    │  └───────────────────────┘                                                                                                        │
