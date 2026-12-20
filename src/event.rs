@@ -82,12 +82,15 @@ pub enum AppEvent {
         sessions: Option<Vec<ClaudeSession>>,
     },
     /// The live scan finished: where every Claude session on the machine is
-    /// running right now — stamped tmux windows plus plugin heartbeats. A
+    /// running right now — every claude process and the session it runs. A
     /// snapshot of the whole view, so the fold replaces rather than merges —
     /// a session that ended simply stops being listed.
     LiveSessions {
         sessions: Vec<crate::services::live::LiveSession>,
     },
+    /// A live claude process exited (`services/pid_watch.rs`): the live map
+    /// is stale until the next scan.
+    ClaudeExited { pid: u32 },
     /// A transcript deletion finished. Folded on the main loop so the list,
     /// the pin state and the toast all change together.
     SessionDeleted {

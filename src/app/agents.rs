@@ -94,12 +94,13 @@ struct Applied {
 
 /// How often a working or waiting session's screen is read.
 const SCREEN_CHECK: Duration = Duration::from_secs(1);
-/// How often liveness is re-checked (a live scan: heartbeats against `ps`)
-/// while a session forestui displays is working or waiting. With no timer
-/// otherwise, this is what notices a Claude that died mid-turn without its
-/// `SessionEnd` hook — in a forestui window or anywhere else — whose files
-/// stay behind and change nothing.
+/// How often liveness is re-checked (a live scan) while a session forestui
+/// displays is working or waiting — **only where exits cannot be watched**
+/// (`services/pid_watch.rs`). Everywhere else a Claude's exit is an event,
+/// crash and `kill -9` included, and nothing re-checks on a clock.
 const LIVENESS_CHECK: Duration = Duration::from_secs(5);
+/// The `refresh-client -B` subscription to every pane's foreground command.
+const FOREGROUND_SUBSCRIPTION: &str = "fui-fg";
 /// How often the view is re-read while anything could need a "seen"
 /// decision — focus changes are the one thing tmux does not push.
 const VIEW_POLL: Duration = Duration::from_secs(1);
@@ -318,6 +319,15 @@ impl App {
             "refresh-client",
             "-B",
             &format!("fui-wscf:{pane}:#{{window-status-current-format}}"),
+        ]);
+        // Every pane's foreground command, pushed when it changes: Ctrl-Z, a
+        // `fg`, an exit to the shell and an up-arrow restart all change it
+        // in a Claude window, and none of them writes a file or ends the
+        // process — a stop is not an exit. Each change is a live scan.
+        tmux_control::send(&[
+            "refresh-client",
+            "-B",
+            &format!("{FOREGROUND_SUBSCRIPTION}:%*:#{{pane_current_command}}"),
         ]);
         self.agents_seed(&pane, generation);
         self.agents_refresh_view();
@@ -579,6 +589,10 @@ impl App {
             Notice::WindowsChanged => self.request_live_scan(),
             Notice::ClientsChanged => self.agents_refresh_view(),
             Notice::Subscription { name, value } => {
+                if name == FOREGROUND_SUBSCRIPTION {
+                    self.request_live_scan();
+                    return;
+                }
                 // An icon reference already in the value is forestui's own
                 // copy read back (a window a crashed run left formatted) —
                 // keeping it would inject a second one on top.
@@ -739,9 +753,13 @@ impl App {
         {
             self.agents_check_screens();
         }
-        // While something displayed is working or waiting, a crash would go
-        // unnoticed: nothing on disk changes. Re-check liveness, slowly.
-        if due(self.agents.last_liveness_check, LIVENESS_CHECK) && self.agents_any_active() {
+        // Where exits cannot be watched, a crash while something displayed
+        // is working or waiting would go unnoticed: nothing on disk changes.
+        // Re-check liveness, slowly.
+        if self.exits_unwatched
+            && due(self.agents.last_liveness_check, LIVENESS_CHECK)
+            && self.agents_any_active()
+        {
             self.agents.last_liveness_check = Some(Instant::now());
             self.request_live_scan();
         }

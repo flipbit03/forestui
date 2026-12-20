@@ -422,6 +422,13 @@ pub struct Settings {
     /// draws it narrower without forgetting the chosen width.
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: u16,
+    /// The user uninstalled the Claude integration, so forestui must not
+    /// install it again by itself (issue #76). Set by uninstalling from
+    /// Settings or `--claude-plugin uninstall`, cleared by installing from
+    /// either. Absent — every file written before this existed — means not
+    /// opted out.
+    #[serde(default)]
+    pub claude_plugin_opted_out: bool,
 }
 
 /// The sidebar's width before anyone drags the divider, and what a
@@ -527,6 +534,7 @@ impl Default for Settings {
             tab_separator: default_tab_separator(),
             tab_separator_colour: default_tab_separator_colour(),
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            claude_plugin_opted_out: false,
         }
     }
 }

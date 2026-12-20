@@ -966,10 +966,17 @@ fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec
         SettingsTab::Claude => {
             let status = modal.integration_status.label();
             let summary = modal.buttons_summary();
+            // forestui installs and updates it by itself — unless the user
+            // uninstalled it, which is remembered (issue #76).
+            let auto = if modal.claude_plugin_opted_out {
+                "Not installed by itself: you removed it."
+            } else {
+                "forestui installs and updates it by itself."
+            };
             vec![
                 stated(
                     "CLAUDE CODE INTEGRATION",
-                    &[status.as_str()],
+                    &[status.as_str(), auto],
                     SectionBody::Controls(vec![control(
                         "Manage Integration...",
                         focused(SettingsModal::FOCUS_INTEGRATION),

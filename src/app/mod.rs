@@ -221,6 +221,12 @@ pub struct App {
     pub live_sessions: std::collections::HashMap<String, crate::services::live::LiveSession>,
     /// One live scan at a time — it shells out to tmux once per sweep.
     live_scan_in_flight: bool,
+    /// One exit watch per live claude process (`services/pid_watch.rs`):
+    /// its exit — a crash and `kill -9` included — is a live scan at once.
+    exit_watches: std::collections::HashMap<u32, tokio::task::AbortHandle>,
+    /// Exits cannot be watched here: the agent engine re-checks liveness on
+    /// a clock instead (`LIVENESS_CHECK`).
+    pub(super) exits_unwatched: bool,
     /// What to call forestui's own tmux window, applied once the tmux
     /// connection is up.
     pub own_window_name: Option<String>,
@@ -378,6 +384,8 @@ impl App {
             sessions_refreshing: std::collections::HashSet::new(),
             live_sessions: std::collections::HashMap::new(),
             live_scan_in_flight: false,
+            exit_watches: std::collections::HashMap::new(),
+            exits_unwatched: false,
             worktree_epochs: std::collections::HashMap::new(),
             renames_in_flight: std::collections::HashSet::new(),
             removals_in_flight: std::collections::HashSet::new(),
@@ -500,7 +508,7 @@ impl App {
         if self.self_update {
             self.check_for_update();
         }
-        self.check_plugin_version();
+        self.auto_install_plugin();
         self.probe_claude_cli();
     }
 
@@ -523,23 +531,37 @@ impl App {
         });
     }
 
-    /// Nag once per launch when the installed Claude integration is behind
-    /// this build. Off the loop like every other startup check: the status
-    /// read hashes the installed files, and a slow home directory must not
-    /// stall the first frame.
-    fn check_plugin_version(&self) {
+    /// Install or update the Claude integration by itself (issue #76) —
+    /// unless the user uninstalled it, or this is a source build — and say
+    /// once what was done. Off the loop like every other startup check: the
+    /// status read hashes the installed files, and a slow home directory
+    /// must not stall the first frame.
+    fn auto_install_plugin(&self) {
         let tx = self.tx.clone();
+        let opted_out = self.settings.claude_plugin_opted_out;
         tokio::spawn(async move {
-            let notice = tokio::task::spawn_blocking(|| {
-                crate::services::claude_plugin::upgrade_notice(
-                    &crate::services::claude_plugin::status(),
-                )
+            let outcome = tokio::task::spawn_blocking(move || {
+                let outcome = crate::services::claude_plugin::auto_install(opted_out);
+                let jq = crate::services::claude_plugin::jq_available();
+                (outcome, jq)
             })
-            .await
-            .ok()
-            .flatten();
-            if let Some(notice) = notice {
-                tx.notify(notice, Severity::Warning);
+            .await;
+            match outcome {
+                Ok((Ok(Some(done)), jq)) => {
+                    tx.notify(done, Severity::Information);
+                    if !jq {
+                        tx.notify(
+                            "The Claude integration needs `jq`, which is not on PATH — \
+                             agent status and tab names stay off until it is installed",
+                            Severity::Warning,
+                        );
+                    }
+                }
+                Ok((Err(error), _)) => tx.notify(
+                    format!("Could not install the Claude integration: {error}"),
+                    Severity::Error,
+                ),
+                _ => {}
             }
         });
     }
@@ -609,6 +631,65 @@ impl App {
         });
     }
 
+    /// Watch every live claude process for its exit, and stop watching the
+    /// ones the map no longer holds. A process that is already gone when its
+    /// watch is asked for is a scan now; a platform that cannot watch exits
+    /// says so once and leaves the clock to it.
+    fn sync_exit_watches(&mut self) {
+        let pids: std::collections::HashSet<u32> = self
+            .live_sessions
+            .values()
+            .flat_map(|live| live.copies().map(|copy| copy.pid))
+            .filter(|pid| *pid > 1)
+            .collect();
+        self.exit_watches.retain(|pid, handle| {
+            let keep = pids.contains(pid);
+            if !keep {
+                handle.abort();
+            }
+            keep
+        });
+        // Unit tests have no runtime to spawn on and no process to watch.
+        if cfg!(test) || self.exits_unwatched {
+            return;
+        }
+        let mut gone = false;
+        for pid in pids {
+            if self.exit_watches.contains_key(&pid) {
+                continue;
+            }
+            match crate::services::pid_watch::watch(pid) {
+                Ok(crate::services::pid_watch::Watch::Pending(fd)) => {
+                    let tx = self.tx.clone();
+                    let task = tokio::spawn(async move {
+                        crate::services::pid_watch::exited(fd).await;
+                        tx.send(AppEvent::ClaudeExited { pid });
+                    });
+                    self.exit_watches.insert(pid, task.abort_handle());
+                }
+                Ok(crate::services::pid_watch::Watch::Exited) => gone = true,
+                Err(crate::services::pid_watch::Unavailable(reason)) => {
+                    self.exits_unwatched = true;
+                    for handle in self.exit_watches.values() {
+                        handle.abort();
+                    }
+                    self.exit_watches.clear();
+                    self.notify(
+                        format!(
+                            "Claude exits cannot be watched here ({reason}); forestui \
+                             re-checks every few seconds while an agent works"
+                        ),
+                        Severity::Warning,
+                    );
+                    break;
+                }
+            }
+        }
+        if gone {
+            self.request_live_scan();
+        }
+    }
+
     /// A live scan now, or right after the one already running — a heartbeat
     /// written mid-scan must not be lost to the in-flight guard.
     pub(super) fn request_live_scan(&mut self) {
@@ -630,6 +711,8 @@ impl App {
                     | Action::RenameSession(index)
                     | Action::TogglePinSession(index)
                     | Action::DeleteSession(index)
+                    | Action::LiveElsewhere(index)
+                    | Action::GoToTab { session: index, .. }
                     | Action::ResumeCustom { session: index, .. },
                 ),
                 _,
@@ -1280,6 +1363,7 @@ impl App {
                     | AppEvent::WorktreesScanned { .. }
                     | AppEvent::Sessions { .. }
                     | AppEvent::LiveSessions { .. }
+                    | AppEvent::ClaudeExited { .. }
                     | AppEvent::Agents(_)
                     // Folder events and the work they kick off repaint only
                     // through what they change (their folds set `redraw`).
@@ -1407,6 +1491,11 @@ impl App {
                     self.redraw = true;
                 }
                 self.agents_fold_live();
+                self.sync_exit_watches();
+            }
+            AppEvent::ClaudeExited { pid } => {
+                self.exit_watches.remove(&pid);
+                self.request_live_scan();
             }
             AppEvent::SessionDeleted {
                 path,
@@ -2731,29 +2820,20 @@ mod tests {
         ));
         assert!(confirm.message.contains("claude:demo:wt"));
 
-        // Running somewhere unreachable: the guard warns about the fork and
-        // the confirm carries everything the resume needs, since there is no
-        // window to offer.
+        // Live elsewhere: nothing to offer and nothing to confirm — the
+        // guard refuses, and no second Claude starts on the conversation.
         app.modals.clear();
         app.handle_event(AppEvent::LiveSessions {
             sessions: vec![a_live_elsewhere("one", 4242)],
         });
         assert!(app.guard_open_session(0, &path, true, None));
-        let Some(crate::modal::Modal::Confirm(confirm)) = app.modals.last() else {
-            panic!("the elsewhere guard did not open a dialog");
-        };
-        assert!(confirm.message.contains("4242"), "{}", confirm.message);
-        match &confirm.action {
-            crate::modal::ConfirmAction::ForceResume {
-                session_id, yolo, ..
-            } => {
-                assert_eq!(session_id, "one");
-                assert!(*yolo, "the resume flavour must survive the dialog");
-            }
-            other => panic!("expected ForceResume, got {other:?}"),
-        }
-        assert_eq!(confirm.action.confirm_label(), "Resume anyway");
-        assert!(confirm.action.is_destructive(), "forking earns the red");
+        assert!(app.modals.is_empty(), "no dialog: {:?}", app.modals.last());
+        assert!(
+            app.notifications
+                .iter()
+                .any(|n| n.text.contains("live elsewhere") && n.text.contains("4242")),
+            "the refusal is said"
+        );
 
         // No live entry at all: the guard declines and the resume may run.
         app.modals.clear();

@@ -1017,7 +1017,7 @@ mod tests {
                 .position(|row| row.contains(needle))
                 .unwrap_or_else(|| panic!("{needle:?} is not on screen:\n{screen}"))
         };
-        assert!(row_of("Rename") > row_of("Claude │"), "{screen}");
+        assert!(row_of("Rename") > row_of("Go to tab"), "{screen}");
         assert!(row_of("12 msgs") > row_of("on branch feat/x"), "{screen}");
         // The spend rides the meta line, beside the count it explains.
         assert!(
@@ -1062,6 +1062,114 @@ mod tests {
         assert_eq!(
             app.drawn_items.get(del).map(|(_, enabled)| *enabled),
             Some(true)
+        );
+    }
+
+    /// The launch row follows where the session runs (issue #76): nobody
+    /// running it offers the launchers; a forestui tab offers "Go to tab";
+    /// elsewhere offers nothing that fires; a duplicate offers every tab it
+    /// is in, and says it is a duplicate.
+    #[tokio::test]
+    async fn session_card_controls_follow_where_the_session_runs() {
+        use crate::services::live::{LiveCopy, LivePlace, LiveSession};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = test_app(&dir);
+        with_worktree(&mut app);
+        app.sessions = Some(vec![a_session()]);
+        let window = |id: &str| LivePlace::Window {
+            window_id: id.into(),
+            window_name: "Refactor the detail pane".into(),
+        };
+        let actions = |app: &mut App| -> Vec<(Action, bool)> {
+            render_buffer(app, 100, TALL);
+            app.drawn_items
+                .iter()
+                .filter_map(|(item, enabled)| match item {
+                    DetailItem::Action(
+                        action @ (Action::ResumeSession(0)
+                        | Action::ResumeYolo(0)
+                        | Action::GoToTab { session: 0, .. }
+                        | Action::LiveElsewhere(0)),
+                    ) => Some((action.clone(), *enabled)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let go = |id: &str| Action::GoToTab {
+            session: 0,
+            window_id: id.into(),
+        };
+
+        // Not live: the launchers.
+        assert_eq!(
+            actions(&mut app),
+            vec![
+                (Action::ResumeSession(0), true),
+                (Action::ResumeYolo(0), true)
+            ]
+        );
+
+        // Live in a forestui tab: one way there, no launcher.
+        app.live_sessions
+            .insert("abc".into(), LiveSession::new("abc", window("@3")));
+        assert_eq!(actions(&mut app), vec![(go("@3"), true)]);
+        let screen = render(&mut app);
+        assert!(screen.contains("Go to tab"), "{screen}");
+        assert!(screen.contains("· ● live"), "{screen}");
+
+        // Suspended: the badge says so; the tab is still where to go.
+        app.live_sessions.get_mut("abc").unwrap().suspended = true;
+        let screen = render(&mut app);
+        assert!(screen.contains("● Suspended (Ctrl-Z)"), "{screen}");
+        assert!(!screen.contains("● live"), "{screen}");
+        assert_eq!(actions(&mut app), vec![(go("@3"), true)]);
+
+        // Live elsewhere: a disabled box and nothing else.
+        app.live_sessions.insert(
+            "abc".into(),
+            LiveSession::new("abc", LivePlace::Elsewhere { pid: 77 }),
+        );
+        assert_eq!(
+            actions(&mut app),
+            vec![(Action::LiveElsewhere(0), false)],
+            "nothing on an elsewhere session may fire"
+        );
+        let screen = render(&mut app);
+        assert!(screen.contains("Live elsewhere"), "{screen}");
+        assert!(!screen.contains("● live"), "{screen}");
+
+        // Running twice, in two of our tabs: both are offered, by the tab
+        // number the status bar shows, and the card says it is a duplicate.
+        let mut twice = LiveSession::new("abc", window("@3"));
+        twice.window_index = "2".into();
+        twice.others.push(LiveCopy {
+            pid: 9,
+            place: window("@8"),
+            window_index: "5".into(),
+            pane: "%8".into(),
+            suspended: false,
+        });
+        app.live_sessions.insert("abc".into(), twice.clone());
+        assert_eq!(actions(&mut app), vec![(go("@3"), true), (go("@8"), true)]);
+        let screen = render(&mut app);
+        assert!(screen.contains("Go to tab 2"), "{screen}");
+        assert!(screen.contains("Go to tab 5"), "{screen}");
+        assert!(
+            screen.contains("● duplicate: 2 Claudes are running this session"),
+            "{screen}"
+        );
+
+        // Twice, once here and once elsewhere: the tab, and the disabled box.
+        twice.others[0].place = LivePlace::Elsewhere { pid: 9 };
+        app.live_sessions.insert("abc".into(), twice);
+        assert_eq!(
+            actions(&mut app),
+            vec![(go("@3"), true), (Action::LiveElsewhere(0), false)]
+        );
+        let screen = render(&mut app);
+        assert!(
+            screen.contains("Go to tab │"),
+            "a single tab is not numbered: {screen}"
         );
     }
 

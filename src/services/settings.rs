@@ -67,9 +67,58 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> std::io::Result<()>
     crate::util::write_atomically(path, &json)
 }
 
+/// Record whether the user opted out of the Claude integration, outside the
+/// app (the `--claude-plugin` CLI). Refuses to touch a settings file that
+/// exists but does not parse: loading that as defaults and saving would
+/// silently reset every other setting.
+pub fn set_claude_plugin_opted_out(opted_out: bool) -> Result<(), String> {
+    set_claude_plugin_opted_out_in(&settings_path(), opted_out)
+}
+
+/// File-scoped form of [`set_claude_plugin_opted_out`], for testing.
+pub fn set_claude_plugin_opted_out_in(path: &Path, opted_out: bool) -> Result<(), String> {
+    let mut settings = match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<Settings>(&raw)
+            .map_err(|e| format!("{} does not parse ({e}); left untouched", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    if settings.claude_plugin_opted_out == opted_out {
+        return Ok(());
+    }
+    settings.claude_plugin_opted_out = opted_out;
+    save_settings_to(path, &settings).map_err(|e| format!("could not save {}: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The CLI's opt-out write keeps every other setting, creates a missing
+    /// file, and refuses a corrupt one rather than resetting it.
+    #[test]
+    fn the_opt_out_write_keeps_everything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        set_claude_plugin_opted_out_in(&path, true).unwrap();
+        assert!(load_settings_from(&path).claude_plugin_opted_out);
+
+        let mut settings = load_settings_from(&path);
+        settings.branch_prefix = "mine/".into();
+        save_settings_to(&path, &settings).unwrap();
+        set_claude_plugin_opted_out_in(&path, false).unwrap();
+        let back = load_settings_from(&path);
+        assert!(!back.claude_plugin_opted_out);
+        assert_eq!(back.branch_prefix, "mine/");
+
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(set_claude_plugin_opted_out_in(&path, true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+
+        // A file from before the flag existed loads as not opted out.
+        std::fs::write(&path, "{\"branch_prefix\":\"x/\"}").unwrap();
+        assert!(!load_settings_from(&path).claude_plugin_opted_out);
+    }
 
     #[test]
     fn missing_file_yields_defaults() {

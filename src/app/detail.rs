@@ -29,7 +29,20 @@ pub enum Action {
     ClaudeCustom(usize),
     ResumeSession(usize),
     ResumeYolo(usize),
-    ResumeCustom { button: usize, session: usize },
+    ResumeCustom {
+        button: usize,
+        session: usize,
+    },
+    /// Switch to the tab a live session runs in. The window is carried, not
+    /// looked up again: what was drawn is what the click acts on.
+    GoToTab {
+        session: usize,
+        window_id: String,
+    },
+    /// The placeholder where a session live elsewhere would have its launch
+    /// controls. Always drawn disabled: there is nowhere to go and nothing
+    /// safe to start.
+    LiveElsewhere(usize),
     RenameSession(usize),
     TogglePinSession(usize),
     DeleteSession(usize),
@@ -540,29 +553,36 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
         // a window whose Claude exited never enters the map, because that
         // session is free again (see `services/live.rs`).
         if let Some(live) = live {
-            title_line.push((" · ".to_string(), theme::muted()));
             match &live.place {
                 crate::services::live::LivePlace::Window { window_name, .. } => {
-                    // The window name and the session name are one string by
-                    // design, so it is only worth printing when the two
-                    // actually differ — a `:2`-uniquified window, or an
-                    // unnamed session whose title is its first prompt while
-                    // the window carries forestui's name.
-                    let place = if window_name == &session.title {
-                        String::new()
+                    title_line.push((" · ".to_string(), theme::muted()));
+                    if live.suspended {
+                        // Stopped with Ctrl-Z: still this session's process,
+                        // and `fg` in its tab continues it.
+                        title_line.push(("● Suspended (Ctrl-Z)".to_string(), theme::warning()));
                     } else {
-                        format!(" in {}", crate::util::truncate(window_name, 25))
-                    };
-                    title_line.push((format!("● live{place}"), theme::accent()));
+                        // The window name and the session name are one string
+                        // by design, so it is only worth printing when the two
+                        // actually differ — a `:2`-uniquified window, or an
+                        // unnamed session whose title is its first prompt
+                        // while the window carries forestui's name.
+                        let place = if window_name == &session.title {
+                            String::new()
+                        } else {
+                            format!(" in {}", crate::util::truncate(window_name, 25))
+                        };
+                        title_line.push((format!("● live{place}"), theme::accent()));
+                    }
                 }
-                // A heartbeat with no reachable window: another tmux session,
-                // or no tmux at all. Live, but not somewhere to jump to.
-                crate::services::live::LivePlace::Elsewhere { .. } => {
-                    title_line.push(("● live elsewhere".to_string(), theme::accent()));
-                }
+                // Somewhere forestui will not take the user. The launch row
+                // says "Live elsewhere"; the title need not repeat it.
+                crate::services::live::LivePlace::Elsewhere { .. } => {}
             }
-            // What the agent is doing, in the same glyph the tab shows.
-            if let Some((indicator, glyph)) = app.agent_glyph(&session.id) {
+            // What the agent is doing, in the same glyph the tab shows. A
+            // stopped process is doing nothing, whatever it last reported.
+            if !live.suspended
+                && let Some((indicator, glyph)) = app.agent_glyph(&session.id)
+            {
                 title_line.push((" · ".to_string(), theme::muted()));
                 title_line.push((
                     format!("{glyph} {}", indicator.label()),
@@ -573,7 +593,20 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
         left.push(title_line);
         // The name is what you scan the list for, so it gets the whitespace —
         // everything below it reads as one block of detail about that name.
-        left.push(Vec::new());
+        // Unless two Claudes are running this one conversation: its histories
+        // are about to diverge, which earns that line and the loudest colour
+        // on the card — on a line of its own, where the buttons beside the
+        // title cannot clip it.
+        match live {
+            Some(live) if live.duplicated() => left.push(vec![(
+                format!(
+                    "● duplicate: {} Claudes are running this session",
+                    live.others.len() + 1
+                ),
+                theme::destructive(),
+            )]),
+            _ => left.push(Vec::new()),
+        }
         // The exchange the conversation stopped on. A turn identical to the
         // name is not worth a line of its own — that happens on an unnamed
         // session, whose name *is* its first message.
@@ -639,32 +672,13 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
         left.push(vec![(meta, theme::muted())]);
 
         // Two stacked button rows floating on the right: what launches Claude
-        // on top, what manages the record below. Flattened top-then-bottom
-        // they keep the item order the actions always had.
-        //
-        // The whole launch row wears the accent, YOLO-style customs included:
-        // five cards of red YOLO buttons read as a wall of warnings, and the
-        // CLAUDE section above already colours that choice at full strength.
-        let mut launch = vec![
-            ControlSpec::new(
-                Action::ResumeSession(index),
-                "Claude",
-                theme::Variant::Accent,
-            ),
-            ControlSpec::new(Action::ResumeYolo(index), "YOLO", theme::Variant::Accent),
-        ];
-        launch.extend(custom_controls(app, move |button| Action::ResumeCustom {
-            button,
-            session: index,
-        }));
-        // A session whose folder is gone cannot be resumed: Claude finds it
-        // by that folder. The controls keep their slots.
-        if home_missing {
-            for control in &mut launch {
-                control.enabled = false;
-                control.variant = theme::Variant::Normal;
-            }
-        }
+        // — or, for a live session, where it runs — on top, what manages the
+        // record below. Flattened top-then-bottom they keep the item order
+        // the actions always had.
+        let launch = match live {
+            Some(live) => live_controls(live, index),
+            None => launch_controls(app, index, home_missing),
+        };
         let manage = vec![
             ControlSpec::new(
                 Action::RenameSession(index),
@@ -695,6 +709,83 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
         });
         nodes.push(DetailNode::CardEnd);
     }
+}
+
+/// The launch row of a session nobody is running.
+///
+/// The whole row wears the accent, YOLO-style customs included: five cards
+/// of red YOLO buttons read as a wall of warnings, and the CLAUDE section
+/// above already colours that choice at full strength.
+fn launch_controls(app: &App, index: usize, home_missing: bool) -> Vec<ControlSpec> {
+    let mut launch = vec![
+        ControlSpec::new(
+            Action::ResumeSession(index),
+            "Claude",
+            theme::Variant::Accent,
+        ),
+        ControlSpec::new(Action::ResumeYolo(index), "YOLO", theme::Variant::Accent),
+    ];
+    launch.extend(custom_controls(app, move |button| Action::ResumeCustom {
+        button,
+        session: index,
+    }));
+    // A session whose folder is gone cannot be resumed: Claude finds it by
+    // that folder. The controls keep their slots.
+    if home_missing {
+        for control in &mut launch {
+            control.enabled = false;
+            control.variant = theme::Variant::Normal;
+        }
+    }
+    launch
+}
+
+/// The launch row of a live session: where it runs, never a second Claude on
+/// it. One "Go to tab" per process in a forestui window — two when the
+/// session is (wrongly) running twice, labelled by the tab number the status
+/// bar shows — and a disabled "Live elsewhere" when any process runs where
+/// forestui will not take the user.
+fn live_controls(live: &crate::services::live::LiveSession, index: usize) -> Vec<ControlSpec> {
+    use crate::services::live::LivePlace;
+    let copies: Vec<_> = live.copies().collect();
+    let windows: Vec<_> = copies
+        .iter()
+        .filter_map(|copy| match &copy.place {
+            LivePlace::Window { window_id, .. } => {
+                Some((window_id.clone(), copy.window_index.clone()))
+            }
+            LivePlace::Elsewhere { .. } => None,
+        })
+        .collect();
+    let several = windows.len() > 1;
+    let mut row: Vec<ControlSpec> = windows
+        .into_iter()
+        .map(|(window_id, window_index)| {
+            let label = if several && !window_index.is_empty() {
+                format!("Go to tab {window_index}")
+            } else {
+                "Go to tab".to_string()
+            };
+            ControlSpec::new(
+                Action::GoToTab {
+                    session: index,
+                    window_id,
+                },
+                label,
+                theme::Variant::Accent,
+            )
+        })
+        .collect();
+    if copies
+        .iter()
+        .any(|copy| matches!(copy.place, LivePlace::Elsewhere { .. }))
+    {
+        row.push(ControlSpec::disabled(
+            Action::LiveElsewhere(index),
+            "Live elsewhere",
+        ));
+    }
+    row
 }
 
 fn issues(nodes: &mut Vec<DetailNode>, app: &App) {
