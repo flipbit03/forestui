@@ -37,9 +37,9 @@
                                   │  CLAUDE: RECENT SESSIONS
                                   │
                                   │  ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
-                                  │  │ fix the dns check in the api · ● live in acme:api:2                ┌────────┐ ┌──────┐ ┌──────┐│
-                                  │  │                                                                    │ Claude │ │ YOLO │ │ Opus ││
-                                  │  │ claude: on it                                                      └────────┘ └──────┘ └──────┘│
+                                  │  │ fix the dns check in the api · ● live in acme:api:2                               ┌───────────┐│
+                                  │  │                                                                                   │ Go to tab ││
+                                  │  │ claude: on it                                                                     └───────────┘│
                                   │  │                                                                      ┌────────┐ ┌─────┐ ┌─────┐│
                                   │  │                                                                      │ Rename │ │ Pin │ │ Del ││
                                   │  │                                                                      └────────┘ └─────┘ └─────┘│
