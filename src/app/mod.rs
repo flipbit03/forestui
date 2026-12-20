@@ -186,9 +186,9 @@ pub struct App {
     /// shows the session (the normal guard takes over: Switch to it), or at
     /// `RESUME_GAP` at the latest — a Claude that never came up frees it.
     pub(super) resumes_in_flight: std::collections::HashMap<String, Instant>,
-    /// The window a resumed session's crashed Claude left behind, per held
-    /// session: the live map keeps showing the session there until the new
-    /// Claude reports, so that sighting must not release the hold.
+    /// Where a held session was last seen before its resume (`LivePlace::
+    /// key`): a scan already in flight may still show it there, and that
+    /// sighting must not release the hold.
     pub(super) resume_stale_windows: std::collections::HashMap<String, String>,
     /// Sessions whose "is its Claude gone?" check is running. A second
     /// Resume meanwhile is ignored — independently of the hold above, which
@@ -1493,18 +1493,14 @@ impl App {
                         .map(|session| (session.session_id.clone(), session))
                         .collect();
                 // A resumed session the live map now shows is guarded by the
-                // map itself (Switch to it); its hold is no longer needed —
-                // unless the map still only shows it in the window its
-                // crashed Claude left behind, which says nothing about the
-                // new one.
+                // map itself (Go to tab); its hold is no longer needed —
+                // unless the map still only shows it where the Claude that
+                // just exited was (a scan already in flight), which says
+                // nothing about the new one.
                 let stale = &self.resume_stale_windows;
                 self.resumes_in_flight.retain(|id, _| match fresh.get(id) {
                     None => true,
-                    Some(live) => matches!(
-                        &live.place,
-                        crate::services::live::LivePlace::Window { window_id, .. }
-                            if stale.get(id) == Some(window_id)
-                    ),
+                    Some(live) => stale.get(id) == Some(&live.place.key()),
                 });
                 let held = &self.resumes_in_flight;
                 self.resume_stale_windows

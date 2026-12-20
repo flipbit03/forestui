@@ -696,7 +696,8 @@ impl App {
         match check.found {
             None => {
                 self.notify(
-                    "Could not check whether this session is already running — try again",
+                    "Could not check whether this session is already running (the process \
+                     list or tmux did not answer), so it was not started",
                     Severity::Error,
                 );
                 return;
@@ -729,16 +730,18 @@ impl App {
             return;
         }
         let custom = check.custom_button.and_then(|i| self.custom_button(i));
+        // The button was removed while the check ran: starting a plain
+        // Claude instead would not be what was clicked.
+        if check.custom_button.is_some() && custom.is_none() {
+            self.notify("That button no longer exists", Severity::Warning);
+            return;
+        }
         // The live map may still show the session in the window of a Claude
         // that just exited, until the new one reports; that sighting must
         // not end the hold.
-        if let Some(crate::services::live::LivePlace::Window { window_id, .. }) = self
-            .live_sessions
-            .get(&check.session_id)
-            .map(|live| &live.place)
-        {
+        if let Some(live) = self.live_sessions.get(&check.session_id) {
             self.resume_stale_windows
-                .insert(check.session_id.clone(), window_id.clone());
+                .insert(check.session_id.clone(), live.place.key());
         }
         self.start_claude(
             &check.home,

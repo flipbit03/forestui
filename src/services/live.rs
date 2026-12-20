@@ -48,6 +48,17 @@ pub enum LivePlace {
     Elsewhere { pid: u32 },
 }
 
+impl LivePlace {
+    /// A key that tells one sighting of a session from another: the window
+    /// it is in, or the process running it elsewhere.
+    pub fn key(&self) -> String {
+        match self {
+            LivePlace::Window { window_id, .. } => window_id.clone(),
+            LivePlace::Elsewhere { pid } => format!("pid:{pid}"),
+        }
+    }
+}
+
 /// One claude process running a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveCopy {
@@ -240,7 +251,12 @@ pub fn snapshot_checked() -> Option<Vec<LiveSession>> {
     let mut records = read_heartbeat_records(&live_dir());
     records.extend(read_claude_records(&claude_sessions_dir()));
     let mut procs = process_table()?;
-    let named: Vec<u32> = records.iter().map(|r| r.pid).collect();
+    // `/proc` already gave every process its start time; `ps` did not.
+    let named: Vec<u32> = records
+        .iter()
+        .map(|r| r.pid)
+        .filter(|pid| procs.get(pid).is_some_and(|p| p.start_key.is_none()))
+        .collect();
     for (pid, key) in start_keys(&named) {
         if let Some(proc) = procs.get_mut(&pid) {
             proc.start_key = Some(key);
@@ -635,10 +651,93 @@ fn claude_record(value: &serde_json::Value, mtime: u64) -> Option<Record> {
 }
 
 /// Every process on the machine: pid, parent, stopped or not, age, command.
-/// Three `ps` runs — `comm` and `args` each alone, because macOS prints
-/// `comm` as a full path that may hold spaces, so one line holding both
-/// could not be split reliably. `None` when `ps` would not run.
+/// On Linux it is read straight from `/proc` — no process to spawn, and no
+/// `procps` needed on a slim host; elsewhere (or if `/proc` cannot be read)
+/// from `ps`. `None` when neither answered: the scan then says it could not
+/// tell, rather than read every session as stopped.
 pub fn process_table() -> Option<HashMap<u32, Proc>> {
+    #[cfg(target_os = "linux")]
+    if let Some(table) = proc_table() {
+        return Some(table);
+    }
+    ps_table()
+}
+
+/// The process table from `/proc`.
+#[cfg(target_os = "linux")]
+fn proc_table() -> Option<HashMap<u32, Proc>> {
+    // SAFETY: `sysconf` takes no pointers and has no side effects.
+    let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
+        .ok()
+        .filter(|ticks| *ticks > 0)?;
+    let boot = std::fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime ")?.trim().parse::<u64>().ok())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let mut procs = HashMap::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // A process that exits while the folder is read is simply not there.
+        let Some(mut proc) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| parse_proc_stat(&stat, ticks, boot, now))
+        else {
+            continue;
+        };
+        proc.args = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|raw| {
+                raw.split(|byte| *byte == 0)
+                    .filter(|arg| !arg.is_empty())
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        procs.insert(pid, proc);
+    }
+    (!procs.is_empty()).then_some(procs)
+}
+
+/// One `/proc/<pid>/stat` line. The command name may hold spaces and
+/// parentheses, so fields are counted from its *last* `)`: after it, the
+/// state, the parent, and — twentieth — the start time in clock ticks since
+/// boot. A zombie (`Z`) or a dead task (`X`) is no process at all.
+pub fn parse_proc_stat(stat: &str, ticks: u64, boot: u64, now: u64) -> Option<Proc> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    let comm = stat.get(open + 1..close)?.to_string();
+    let fields: Vec<&str> = stat.get(close + 1..)?.split_whitespace().collect();
+    let state = fields.first()?;
+    if state.starts_with('Z') || state.starts_with('X') {
+        return None;
+    }
+    let ppid = fields.get(1)?.parse().ok()?;
+    let start: u64 = fields.get(19)?.parse().ok()?;
+    let started = boot + start / ticks.max(1);
+    Some(Proc {
+        ppid,
+        stopped: state.starts_with('T'),
+        comm,
+        args: String::new(),
+        age_secs: Some(now.saturating_sub(started)),
+        start_key: Some(start.to_string()),
+    })
+}
+
+/// The process table from `ps`: three runs — `comm` and `args` each alone,
+/// because macOS prints `comm` as a full path that may hold spaces, so one
+/// line holding both could not be split reliably. All three or nothing.
+fn ps_table() -> Option<HashMap<u32, Proc>> {
     let run = |fields: &str| -> Option<String> {
         let output = std::process::Command::new("ps")
             .args(["-A", "-o", fields])
@@ -1576,6 +1675,45 @@ mod tests {
             parse_column("  7 /Applications/My App.app/x --flag\n"),
             vec![(7, "/Applications/My App.app/x --flag".to_string())]
         );
+    }
+
+    /// A `/proc/<pid>/stat` line reads like `ps` would: parent, stopped,
+    /// age, start key — and a zombie is no process.
+    #[test]
+    fn proc_stat_lines_read_like_ps() {
+        // Fields after the name: state, ppid, then 17 more, then the start.
+        let line = |state: &str| {
+            let mid = (5..=21)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("42 (a (weird) name) {state} 7 {mid} 5000 rest")
+        };
+        let proc = parse_proc_stat(&line("T"), 100, 1_000, 1_100).expect("parses");
+        assert_eq!(proc.ppid, 7);
+        assert!(proc.stopped);
+        assert_eq!(proc.comm, "a (weird) name");
+        assert_eq!(proc.start_key.as_deref(), Some("5000"));
+        // Started 50s after a boot at 1000; it is now 1100.
+        assert_eq!(proc.age_secs, Some(50));
+        assert!(parse_proc_stat(&line("S"), 100, 1_000, 1_100).is_some_and(|p| !p.stopped));
+        assert!(parse_proc_stat(&line("Z"), 100, 1_000, 1_100).is_none());
+        assert!(parse_proc_stat("garbage", 100, 1_000, 1_100).is_none());
+    }
+
+    /// The real table, read-only: this very test process is in it, with its
+    /// parent, its command line, and the start key `start_keys` would give.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_proc_table_finds_this_process() {
+        let table = proc_table().expect("/proc reads");
+        let me = std::process::id();
+        let proc = table.get(&me).expect("this process is listed");
+        // SAFETY: `getppid` takes no arguments and cannot fail.
+        let parent = unsafe { libc::getppid() };
+        assert_eq!(i64::from(proc.ppid), i64::from(parent));
+        assert!(!proc.args.is_empty());
+        assert_eq!(proc.start_key, start_keys(&[me]).remove(&me));
     }
 
     /// The command name in `/proc/<pid>/stat` may hold spaces and `)`.

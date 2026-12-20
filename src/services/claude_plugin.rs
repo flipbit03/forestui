@@ -188,13 +188,17 @@ pub fn auto_install_summary(opted_out: bool) -> &'static str {
     }
 }
 
-/// Whether Claude Code is on this machine: a `claude` on `PATH`, or its
-/// config folder (a Claude run at least once).
+/// Whether Claude Code is on this machine: a `claude` on `PATH`, or the
+/// global state file a Claude that ran here writes. Never the config folder
+/// alone — forestui creates `projects/` and `sessions/` in it to watch them,
+/// so after one launch it would exist on a machine that never had Claude.
 pub fn claude_detected() -> bool {
-    claude_config_dir().is_dir()
-        || std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|dir| dir.join("claude").is_file())
-        })
+    let config = claude_config_dir();
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("claude").is_file()))
+        || config.join(".claude.json").is_file()
+        || config.join(".credentials.json").is_file()
+        || util::home_dir().join(".claude.json").is_file()
 }
 
 /// Run [`auto_action`] for real and report what was done, for one startup

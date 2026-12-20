@@ -848,6 +848,10 @@ impl App {
         let targets: Vec<(String, String)> = self
             .live_sessions
             .values()
+            // A stopped Claude's pane shows its last frame (a spinner line
+            // included) above a shell prompt: reading it would make work of
+            // what is a pause.
+            .filter(|live| !live.suspended)
             .filter(|live| self.agents.tracker.active(&live.session_id) || recent(&live.session_id))
             .filter_map(|live| match &live.place {
                 // The session's own pane, as its heartbeat recorded it — a

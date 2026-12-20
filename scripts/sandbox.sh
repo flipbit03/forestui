@@ -143,11 +143,15 @@ if [ -f "$TOKEN_FILE" ]; then
     echo "$TOKEN_FILE is readable by others; run: chmod 600 $TOKEN_FILE" >&2
     exit 1
   fi
-  TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
-  case "$TOKEN" in
-    sk-ant-*) ;;
-    *) echo "$TOKEN_FILE should hold only the token (sk-ant-…), nothing else" >&2; exit 1 ;;
-  esac
+  # The token itself, wherever it sits in the file: a paste of
+  # `claude setup-token`'s whole output still yields just the token. An empty
+  # file is no token (the copied login is used); text with no token in it is
+  # a mistake worth stopping for.
+  TOKEN="$(grep -o 'sk-ant-[A-Za-z0-9_-]*' "$TOKEN_FILE" | head -1 || true)"
+  if [ -z "$TOKEN" ] && grep -q '[^[:space:]]' "$TOKEN_FILE"; then
+    echo "$TOKEN_FILE holds no token (sk-ant-…)" >&2
+    exit 1
+  fi
 fi
 if [ -z "$TOKEN" ]; then
   echo "note: no sandbox token — copying your login, which a sandbox Claude may refresh." >&2
