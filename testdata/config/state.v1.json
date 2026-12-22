@@ -12,7 +12,7 @@
           "branch": "feat/login",
           "path": "/home/me/forest/api/login",
           "is_archived": true,
-          "sort_order": 2,
+          "sort_order": 5000000000,
           "last_modified": "2026-08-01T10:00:00Z",
           "base_branch": "origin/main",
           "created_from_ref": "0123abc"

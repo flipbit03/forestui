@@ -16,7 +16,7 @@
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -32,9 +32,20 @@ pub struct ConfigFile {
     path: PathBuf,
     /// The version this build writes.
     version: u64,
-    /// The original still needs a copy, under this suffix, before anything may
-    /// be written over it.
-    uncopied: Option<String>,
+    original: Original,
+}
+
+/// What stands between a write and the file it would replace.
+#[derive(Debug, Clone, PartialEq)]
+enum Original {
+    /// Ours, in this build's shape.
+    Current,
+    /// Needs a copy under this suffix first.
+    Uncopied(String),
+    /// Could not be copied, and the user was told it is left alone. That holds
+    /// for the whole run, whatever becomes possible later: this run's data was
+    /// made without it.
+    LeftAlone(String),
 }
 
 /// What a load came to.
@@ -79,10 +90,7 @@ pub fn load<T: Default + Serialize + DeserializeOwned>(
     };
 
     // A version that is no version says as little as none.
-    let found = root
-        .remove(VERSION_KEY)
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let found = root.remove(VERSION_KEY).map_or(0, |v| version_in(&v));
     for migrate in migrations.iter().skip(found as usize) {
         migrate(&mut root);
     }
@@ -101,8 +109,13 @@ pub fn load<T: Default + Serialize + DeserializeOwned>(
         };
     }
 
+    // Another forestui starting at the same moment got here first: what counts
+    // is what it saved.
+    if std::fs::read(&file.path).is_ok_and(|now| now != bytes) {
+        return load(file.path, migrations);
+    }
     let name = file.name();
-    file.uncopied = Some(format!("v{found}.bak"));
+    file.original = Original::Uncopied(format!("v{found}.bak"));
     let saved = file.write(&data);
     let notice = match (newer, saved) {
         (false, Ok(_)) => None,
@@ -125,7 +138,7 @@ impl ConfigFile {
         Self {
             path,
             version: migrations.len() as u64,
-            uncopied: None,
+            original: Original::Current,
         }
     }
 
@@ -149,16 +162,22 @@ impl ConfigFile {
         Ok(copy)
     }
 
-    /// The file could not be used, or not all of it. It stays as it is until
-    /// the first save — a typo can still be fixed by hand — and is copied now.
+    /// The file could not be used, or not all of it. It is copied now and stays
+    /// as it is until the first save, which looks again: the user may have
+    /// repaired it by hand meanwhile, and that text needs a copy too.
     fn unreadable<T>(mut self, data: T, reason: &str) -> Loaded<T> {
-        self.uncopied = Some("corrupt".into());
+        let owed = Original::Uncopied("corrupt".into());
+        self.original = owed.clone();
         let name = self.name();
         let notice = match self.copy_original() {
-            Ok(copy) => format!(
-                "{name} could not be read ({reason}). The original is kept{}",
-                kept_as(copy)
-            ),
+            Ok(copy) => {
+                self.original = owed;
+                format!(
+                    "{name} could not be read ({reason}). The original is kept{}. \
+                     Quit forestui before repairing it",
+                    kept_as(copy)
+                )
+            }
             Err(error) => {
                 format!("{name} could not be read ({reason}) and is left alone: {error}")
             }
@@ -170,34 +189,49 @@ impl ConfigFile {
         }
     }
 
-    /// Copy the original beside itself if that is still owed. Existing copies
-    /// are never touched: one with the same contents will do, and otherwise
-    /// the next free number is taken.
+    /// Copy the original beside itself if that is still owed.
     fn copy_original(&mut self) -> io::Result<Option<PathBuf>> {
-        let Some(suffix) = self.uncopied.clone() else {
-            return Ok(None);
+        let suffix = match &self.original {
+            Original::Current => return Ok(None),
+            Original::LeftAlone(reason) => return Err(io::Error::other(reason.clone())),
+            Original::Uncopied(suffix) => suffix.clone(),
         };
         let copy = match std::fs::read(&self.path) {
-            Ok(original) => Some(
-                self.place_copy(&original, &suffix)
-                    .map_err(|e| io::Error::other(format!("no backup could be made ({e})")))?,
-            ),
+            Ok(original) => self.place_copy(&original, &suffix).map(Some),
             // Gone since: there is nothing left to lose.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(io::Error::other(format!(
-                    "no backup could be made ({error})"
-                )));
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         };
-        self.uncopied = None;
-        Ok(copy)
+        match copy {
+            Ok(copy) => {
+                self.original = Original::Current;
+                Ok(copy)
+            }
+            Err(error) => {
+                let reason = format!("no backup could be made ({error})");
+                self.original = Original::LeftAlone(reason.clone());
+                Err(io::Error::other(reason))
+            }
+        }
     }
 
+    /// Beside the config, or beside the file it links to where the link's own
+    /// folder takes none.
     fn place_copy(&self, original: &[u8], suffix: &str) -> io::Result<PathBuf> {
+        self.place_copy_at(&self.path, original, suffix).or_else(
+            |error| match std::fs::canonicalize(&self.path) {
+                Ok(real) if real != self.path => self.place_copy_at(&real, original, suffix),
+                _ => Err(error),
+            },
+        )
+    }
+
+    /// Existing copies are never touched: one with the same contents will do,
+    /// and otherwise the next free number is taken.
+    fn place_copy_at(&self, beside: &Path, original: &[u8], suffix: &str) -> io::Result<PathBuf> {
         let mut number = 1;
         loop {
-            let mut name = self.path.as_os_str().to_owned();
+            let mut name = beside.as_os_str().to_owned();
             name.push(format!(".{suffix}"));
             if number > 1 {
                 name.push(format!(".{number}"));
@@ -205,7 +239,7 @@ impl ConfigFile {
             let copy = PathBuf::from(name);
             match create_private(&copy) {
                 Ok(file) => {
-                    if let Err(error) = self.fill_copy(file, original) {
+                    if let Err(error) = self.fill_copy(file, original, &copy) {
                         let _ = std::fs::remove_file(&copy);
                         return Err(error);
                     }
@@ -222,7 +256,7 @@ impl ConfigFile {
         }
     }
 
-    fn fill_copy(&self, mut file: std::fs::File, original: &[u8]) -> io::Result<()> {
+    fn fill_copy(&self, mut file: std::fs::File, original: &[u8], copy: &Path) -> io::Result<()> {
         use io::Write;
         file.write_all(original)?;
         // Whoever may read the config may read its copy, and nobody else.
@@ -231,7 +265,7 @@ impl ConfigFile {
         }
         // On disk before the original is replaced, its folder entry included.
         file.sync_all()?;
-        if let Some(folder) = self.path.parent().and_then(|p| std::fs::File::open(p).ok()) {
+        if let Some(folder) = copy.parent().and_then(|p| std::fs::File::open(p).ok()) {
             let _ = folder.sync_all();
         }
         Ok(())
@@ -240,6 +274,13 @@ impl ConfigFile {
     fn name(&self) -> String {
         file_name(&self.path)
     }
+}
+
+/// The version a value names; none if it names none.
+fn version_in(value: &Value) -> u64 {
+    // Past 64 bits JSON numbers arrive as floats: absurd, but surely newer.
+    let huge = value.as_f64().is_some_and(|v| v >= u64::MAX as f64);
+    value.as_u64().unwrap_or(if huge { u64::MAX } else { 0 })
 }
 
 fn file_name(path: &Path) -> String {
@@ -265,30 +306,65 @@ fn create_private(path: &Path) -> io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// What can be read of an object that does not fit as a whole: each key on its
-/// own, and of a list the entries that fit. One odd repository must not cost
-/// the others.
+/// What can be read of an object that does not fit as a whole. One odd
+/// repository must not cost the others, nor one odd worktree its repository.
 fn readable_part<T: Default + DeserializeOwned>(root: Map<String, Value>) -> T {
-    let fits = |key: &str, value: &Value| {
-        let mut alone = Map::new();
-        alone.insert(key.to_string(), value.clone());
-        serde_json::from_value::<T>(Value::Object(alone)).is_ok()
-    };
-    let mut kept = Map::new();
-    for (key, value) in root {
-        if fits(&key, &value) {
-            kept.insert(key, value);
-        } else if let Value::Array(entries) = value {
-            let entries: Vec<Value> = entries
-                .into_iter()
-                .filter(|entry| fits(&key, &Value::Array(vec![entry.clone()])))
-                .collect();
-            if !entries.is_empty() {
-                kept.insert(key, Value::Array(entries));
-            }
-        }
+    let fits = |value: &Value| serde_json::from_value::<T>(value.clone()).is_ok();
+    mend(Value::Object(root), &fits)
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+/// A value without the parts that keep it from fitting, or nothing if that
+/// cannot be had.
+fn mend(value: Value, fits: &dyn Fn(&Value) -> bool) -> Option<Value> {
+    if fits(&value) {
+        return Some(value);
     }
-    serde_json::from_value(Value::Object(kept)).unwrap_or_default()
+    let mended = match value {
+        Value::Array(entries) => Value::Array(
+            entries
+                .into_iter()
+                .filter_map(|entry| mend(entry, &|e| fits(&json!([e]))))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            // If it fits with everything in it emptied, the fault is further
+            // in: refill it part by part. Otherwise keep the keys that fit on
+            // their own.
+            let hollow: Map<String, Value> = map
+                .iter()
+                .map(|(key, value)| (key.clone(), emptied(value)))
+                .collect();
+            let base = if fits(&Value::Object(hollow.clone())) {
+                hollow
+            } else {
+                Map::new()
+            };
+            let mut kept = base.clone();
+            for (key, value) in map {
+                let mended = mend(value, &|v| {
+                    let mut one = base.clone();
+                    one.insert(key.clone(), v.clone());
+                    fits(&Value::Object(one))
+                });
+                if let Some(value) = mended {
+                    kept.insert(key, value);
+                }
+            }
+            Value::Object(kept)
+        }
+        _ => return None,
+    };
+    fits(&mended).then_some(mended)
+}
+
+fn emptied(value: &Value) -> Value {
+    match value {
+        Value::Array(_) => json!([]),
+        Value::Object(_) => json!({}),
+        other => other.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -298,7 +374,6 @@ mod tests {
     use crate::models::{Workspace, Worktree};
     use crate::services::settings::MIGRATIONS as SETTINGS;
     use crate::state::MIGRATIONS as STATE;
-    use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
 
     /// A small config of its own for the mechanics: `items` was `things` in
@@ -523,13 +598,27 @@ mod tests {
             assert!(loaded.notice.unwrap().contains("no backup"), "said once");
             assert!(loaded.file.save(&fake(&[], 1)).is_err());
             assert_eq!(read(&path), original);
-            // The folder is writable again: the copy still comes first.
+            // "Left alone" was said, so it holds until the next start.
             writable(dir.path());
-            loaded.file.save(&fake(&[], 1)).unwrap();
-            let names = files(&dir);
-            assert_eq!(names.len(), 2, "{names:?}");
-            assert_eq!(read(&dir.path().join(&names[1])), original);
+            assert!(loaded.file.save(&fake(&[], 1)).is_err());
+            assert_eq!(read(&path), original);
+            assert_eq!(files(&dir), ["c.json"]);
         }
+    }
+
+    #[test]
+    fn a_repair_by_hand_is_copied_before_it_is_replaced() {
+        let (dir, path) = with("{ broken");
+        let mut loaded = load::<Fake>(path.clone(), FAKE);
+        assert!(loaded.notice.unwrap().contains("Quit forestui"));
+        let repaired = r#"{"config_version": 2, "size": 5}"#;
+        std::fs::write(&path, repaired).unwrap();
+        loaded.file.save(&fake(&[], 1)).unwrap();
+        assert_eq!(read(&dir.path().join("c.json.corrupt")), "{ broken");
+        assert_eq!(read(&dir.path().join("c.json.corrupt.2")), repaired);
+        // From here on the file is this run's own.
+        loaded.file.save(&fake(&[], 2)).unwrap();
+        assert_eq!(files(&dir).len(), 3);
     }
 
     #[test]
@@ -544,6 +633,10 @@ mod tests {
         assert!(loaded.notice.is_some());
         assert!(loaded.file.save(&fake(&[], 2)).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            loaded.file.save(&fake(&[], 2)).is_err(),
+            "for the whole run"
+        );
         assert_eq!(json_of(&path)["size"], 1);
         assert_eq!(files(&dir), ["c.json"]);
     }
@@ -564,6 +657,33 @@ mod tests {
         assert_eq!(read(&copy), r#"{"list": "a"}"#);
         let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640, "no wider than the original");
+    }
+
+    #[test]
+    fn a_link_in_a_read_only_folder_keeps_its_copy_beside_the_real_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = tempfile::tempdir().unwrap();
+        let real = dotfiles.path().join("real.json");
+        std::fs::write(&real, r#"{"list": "a"}"#).unwrap();
+        let path = dir.path().join("c.json");
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        if !readonly(dir.path()) {
+            return;
+        }
+        let mut loaded = load::<Fake>(path, FAKE);
+        assert_eq!(loaded.notice, None);
+        loaded.file.save(&fake(&["b"], 0)).unwrap();
+        writable(dir.path());
+        assert_eq!(files(&dotfiles), ["real.json", "real.json.v0.bak"]);
+        assert_eq!(json_of(&real)["items"], json!(["b"]));
+    }
+
+    #[test]
+    fn a_version_past_64_bits_is_a_newer_one() {
+        let (_dir, path) = with(r#"{"config_version": 99999999999999999999999, "size": 1}"#);
+        let loaded = load::<Fake>(path, FAKE);
+        assert_eq!(loaded.data, fake(&[], 1));
+        assert!(loaded.notice.unwrap().contains("newer"));
     }
 
     // -------------------------------------------------- the two real files
@@ -610,7 +730,7 @@ mod tests {
                     branch: "feat/login".into(),
                     path: "/home/me/forest/api/login".into(),
                     is_archived: true,
-                    sort_order: Some(2),
+                    sort_order: Some(5_000_000_000),
                     last_modified: at,
                     base_branch: Some("origin/main".into()),
                     created_from_ref: Some("0123abc".into()),
@@ -647,27 +767,43 @@ mod tests {
         out.dedup();
     }
 
-    /// Every version's sample loads into exactly `full`, and the newest one has
-    /// the shape this build writes.
+    /// Every version's sample loads with everything it can say, and the newest
+    /// one has the shape this build writes.
     ///
     /// Failing here means a saved struct changed: add a migration to that
-    /// file's list and a sample for the new version. Edit the newest sample
-    /// instead only while no release has written that version yet.
+    /// file's list, a sample for the new version, and a step to `without` that
+    /// takes out of `full` what the version before could not say — a new field
+    /// back to its default, usually. Older samples stay as they are. Edit the
+    /// newest sample instead only while no release has written that version.
     fn check_samples<T: Default + Serialize + DeserializeOwned>(
         file: &str,
         migrations: &[Migration],
-        full: &T,
+        mut full: T,
+        without: &[fn(&mut T)],
     ) {
+        assert_eq!(without.len(), migrations.len(), "one step per migration");
+        let whole = serde_json::to_value(&full).unwrap();
+        // A field left at its default would hide its own loss.
+        for (key, default) in serde_json::to_value(T::default())
+            .unwrap()
+            .as_object()
+            .unwrap()
+        {
+            assert_ne!(whole[key], *default, "{key} needs a value of its own");
+        }
         let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/config");
-        let full = serde_json::to_value(full).unwrap();
-        for version in 0..=migrations.len() {
+        for version in (0..=migrations.len()).rev() {
+            if let Some(take_out) = without.get(version) {
+                take_out(&mut full);
+            }
+            let expected = serde_json::to_value(&full).unwrap();
             let sample = read(&samples.join(format!("{file}.v{version}.json")));
             let (_dir, path) = with(&sample);
             let loaded = load::<T>(path.clone(), migrations);
             assert_eq!(loaded.notice, None);
             assert_eq!(
                 serde_json::to_value(&loaded.data).unwrap(),
-                full,
+                expected,
                 "{file} version {version} lost something"
             );
             let mut saved = json_of(&path);
@@ -681,18 +817,36 @@ mod tests {
                 assert_eq!(recorded, written, "{file}'s saved shape changed");
             }
             saved.as_object_mut().unwrap().remove("config_version");
-            assert_eq!(saved, full, "{file} version {version} as saved");
+            assert_eq!(saved, expected, "{file} version {version} as saved");
         }
     }
 
     #[test]
     fn every_settings_sample_loads_intact() {
-        check_samples("settings", SETTINGS, &every_setting());
+        // What each version could not say yet, oldest first.
+        let without: &[fn(&mut Settings)] = &[|_| {}];
+        check_samples("settings", SETTINGS, every_setting(), without);
     }
 
     #[test]
     fn every_state_sample_loads_intact() {
-        check_samples("state", STATE, &a_full_state());
+        let without: &[fn(&mut AppStateData)] = &[|_| {}];
+        check_samples("state", STATE, a_full_state(), without);
+    }
+
+    /// A key nobody wrote is defaulted, never an unreadable file.
+    #[test]
+    fn a_missing_key_costs_nothing_else() {
+        fn check<T: Default + Serialize + DeserializeOwned>(full: &T) {
+            let full = serde_json::to_value(full).unwrap();
+            for key in full.as_object().unwrap().keys() {
+                let mut root = full.clone();
+                root.as_object_mut().unwrap().remove(key);
+                assert!(serde_json::from_value::<T>(root).is_ok(), "without {key}");
+            }
+        }
+        check(&every_setting());
+        check(&a_full_state());
     }
 
     /// An older forestui still open can save the current shape back without a
@@ -730,5 +884,26 @@ mod tests {
         assert_eq!(loaded.data.pinned_sessions.len(), 1);
         assert!(loaded.notice.is_some());
         assert_eq!(files(&dir), ["c.json", "c.json.corrupt"]);
+    }
+
+    /// Further in, too: what is wrong inside a repository or a list of pins
+    /// costs that one entry.
+    #[test]
+    fn a_broken_worktree_or_pin_costs_only_itself() {
+        let mut data = serde_json::to_value(a_full_state()).unwrap();
+        let trees = data["repositories"][0]["worktrees"].as_array_mut().unwrap();
+        trees.push(json!({"name": 7}));
+        data["pinned_sessions"]["~/work/api"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(5));
+        data["pinned_sessions"]["odd"] = json!("no list");
+        let (_dir, path) = with(&data.to_string());
+        let loaded = load::<AppStateData>(path, STATE);
+        assert_eq!(
+            serde_json::to_value(&loaded.data).unwrap(),
+            serde_json::to_value(a_full_state()).unwrap()
+        );
+        assert!(loaded.notice.is_some());
     }
 }
