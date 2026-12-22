@@ -9,7 +9,7 @@ use std::time::Instant;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hold {
     /// Its window is still being opened. However long tmux takes, nothing but
-    /// its answer ends this.
+    /// its answer ends this, an answer past the timeout included.
     Opening,
     /// Its window was opened then, or may have been.
     Since(Instant),
@@ -20,8 +20,9 @@ enum Hold {
 /// started, by a *hold*.
 #[derive(Debug, Default)]
 pub(super) struct Resumes {
-    /// Sessions whose check is running. Apart from the holds, which a live
-    /// scan may release while the check runs.
+    /// Sessions whose check is running, a deletion's included: neither may
+    /// overtake the other. Apart from the holds, which a live scan may release
+    /// while the check runs.
     checks: HashSet<String>,
     /// Sessions whose new Claude the live map does not show yet: until it
     /// reports, nothing else would stop another starting on the same
@@ -52,6 +53,10 @@ impl Resumes {
 
     pub fn begin_check(&mut self, session_id: &str) {
         self.checks.insert(session_id.to_string());
+    }
+
+    pub fn any_checks(&self) -> bool {
+        !self.checks.is_empty()
     }
 
     pub fn end_check(&mut self, session_id: &str) {

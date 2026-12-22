@@ -49,6 +49,11 @@ fn main() -> anyhow::Result<()> {
         args.input_modes(),
         own_window_name,
     ));
+    // Dropped, the runtime would wait for whatever its blocking tasks wait
+    // for — up to seconds, with a tmux that stopped answering. By now the loop
+    // is gone, and nobody could use what they bring. The moment they do get is
+    // for one that is writing a file.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
 
     if let Err(error) = &result {
         report_crash(error);

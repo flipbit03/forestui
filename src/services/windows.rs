@@ -3,7 +3,8 @@
 //! one after another, away from the main loop, and folds the outcomes.
 
 use crate::models::CustomClaudeButton;
-use crate::services::tmux::{self, ClaudeLaunch, EditorWindow, NotOpened, WindowKind};
+use crate::services::live;
+use crate::services::tmux::{self, ClaudeLaunch, EditorWindow, Late, NotOpened, WindowKind};
 use crate::services::tmux_control::Failure;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +65,9 @@ pub enum WindowOutcome {
     /// The folder was gone by the time its turn came: tmux would have opened
     /// the window in the home folder and said nothing.
     FolderGone,
+    /// The session to resume runs somewhere by now. A second Claude would fork
+    /// the conversation.
+    AlreadyRunning,
     NotOpened(NotOpened),
     /// A select or a rename was done.
     Done,
@@ -77,7 +81,7 @@ impl WindowOutcome {
     pub fn is_unanswered(&self) -> bool {
         matches!(
             self,
-            Self::NotOpened(NotOpened::Silent | NotOpened::Unknown)
+            Self::NotOpened(NotOpened::Silent | NotOpened::Overdue | NotOpened::Unknown)
                 | Self::NotDone(Failure::NoAnswer)
         )
     }
@@ -107,6 +111,25 @@ impl WindowRequest {
         }
     }
 
+    /// The tag of the window it opens.
+    pub fn tag(&self) -> &str {
+        match self {
+            Self::Editor { .. } => WindowKind::Edit.as_str(),
+            Self::Terminal { .. } => WindowKind::Term.as_str(),
+            Self::Files { .. } => WindowKind::Files.as_str(),
+            Self::Claude(request) => request.launch().tag(),
+            Self::Select { .. } | Self::Rename { .. } => "",
+        }
+    }
+
+    /// The session it resumes, if it does.
+    pub fn resumes(&self) -> Option<&str> {
+        match self {
+            Self::Claude(request) => request.resume.as_deref(),
+            _ => None,
+        }
+    }
+
     /// What it comes to without an answer: `begun` if it may have been done.
     pub fn unanswered(&self, begun: bool) -> WindowOutcome {
         match self.folder() {
@@ -116,19 +139,29 @@ impl WindowRequest {
         }
     }
 
-    /// Carry the request out. Blocks until tmux has answered every call, so
-    /// never on the main loop.
-    pub fn perform(&self) -> WindowOutcome {
+    /// Carry the request out. Blocks until tmux has answered or has been given
+    /// up on, so never on the main loop. `late` is called if and only if this
+    /// comes to [`NotOpened::Overdue`]. `scans` keeps live scans from listing
+    /// the window before the caller has said what it is.
+    pub fn perform(&self, scans: &live::ScansHeld, late: Late) -> WindowOutcome {
         if let Some(folder) = self.folder()
             && !crate::util::path_exists(folder)
         {
             return WindowOutcome::FolderGone;
         }
-        let opened = |result: Result<(String, String), NotOpened>, tag: &str| match result {
+        // Checked before it was asked for, but its turn may have taken a while.
+        // (Not under test: the check reads this machine's real sessions.)
+        if !cfg!(test)
+            && let Some(id) = self.resumes()
+            && let Some(Some(_)) = live::session_place_while_held(id, scans)
+        {
+            return WindowOutcome::AlreadyRunning;
+        }
+        let opened = |result: Result<(String, String), NotOpened>| match result {
             Ok((window_id, name)) => WindowOutcome::Opened {
                 window_id,
                 name,
-                tag: tag.to_string(),
+                tag: self.tag().to_string(),
             },
             Err(why) => WindowOutcome::NotOpened(why),
         };
@@ -138,30 +171,21 @@ impl WindowRequest {
         };
         match self {
             Self::Editor { name, path, editor } => {
-                match tmux::create_editor_window(name, path, editor) {
-                    Ok(EditorWindow::Opened(id, name)) => {
-                        opened(Ok((id, name)), WindowKind::Edit.as_str())
-                    }
+                match tmux::create_editor_window(name, path, editor, late) {
+                    Ok(EditorWindow::Opened(id, name)) => opened(Ok((id, name))),
                     Ok(EditorWindow::Reused) => WindowOutcome::Reused,
                     Ok(EditorWindow::Unreachable) => WindowOutcome::Unreachable,
                     Err(why) => WindowOutcome::NotOpened(why),
                 }
             }
-            Self::Terminal { name, path } => opened(
-                tmux::create_shell_window(name, path),
-                WindowKind::Term.as_str(),
-            ),
-            Self::Files { name, path } => opened(
-                tmux::create_mc_window(name, path),
-                WindowKind::Files.as_str(),
-            ),
-            Self::Claude(request) => {
-                let launch = request.launch();
-                opened(
-                    tmux::create_claude_window(&request.name, &request.path, launch),
-                    launch.tag(),
-                )
-            }
+            Self::Terminal { name, path } => opened(tmux::create_shell_window(name, path, late)),
+            Self::Files { name, path } => opened(tmux::create_mc_window(name, path, late)),
+            Self::Claude(request) => opened(tmux::create_claude_window(
+                &request.name,
+                &request.path,
+                request.launch(),
+                late,
+            )),
             Self::Select { window_id, .. } => done(tmux::select_window(window_id)),
             Self::Rename { window_id, name } => done(tmux::rename_window_by_id(window_id, name)),
         }

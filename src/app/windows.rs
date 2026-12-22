@@ -9,10 +9,10 @@
 
 use super::App;
 use crate::event::{AppEvent, EventTx, Severity};
-use crate::services::live::hold_window_scans;
+use crate::services::live::{ScansHeld, hold_window_scans};
 use crate::services::tmux::NotOpened;
 use crate::services::tmux_control::Failure;
-use crate::services::windows::{ClaudeRequest, WindowOutcome, WindowRequest};
+use crate::services::windows::{WindowOutcome, WindowRequest};
 use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -44,15 +44,28 @@ impl WindowQueue {
             }
         }
         #[cfg(not(test))]
-        Self::with_worker(tx, WindowRequest::perform)
+        {
+            let late = tx.clone();
+            Self::with_worker(tx, move |request, scans| {
+                let (tx, asked) = (late.clone(), request.clone());
+                request.perform(
+                    scans,
+                    Box::new(move |window| {
+                        tx.send(AppEvent::WindowLate {
+                            request: asked,
+                            window,
+                        });
+                    }),
+                )
+            })
+        }
     }
 
-    /// A plain thread, not a tokio task: the runtime waits for its blocking
-    /// tasks before the process may end, and a forced quit must not wait for
-    /// a tmux that stopped answering.
+    /// A plain thread, not a tokio task: a request can take as long as tmux
+    /// does, and nothing the runtime runs should wait behind it.
     fn with_worker(
         tx: EventTx,
-        perform: impl Fn(&WindowRequest) -> WindowOutcome + Send + 'static,
+        perform: impl Fn(&WindowRequest, &ScansHeld) -> WindowOutcome + Send + 'static,
     ) -> Self {
         let (sender, requests) = mpsc::channel::<(WindowRequest, Instant)>();
         std::thread::spawn(move || {
@@ -61,7 +74,7 @@ impl WindowQueue {
             for (request, asked) in requests {
                 // Held until the answer is on its way, so that a live scan
                 // cannot show the new window before the loop knows its tag.
-                let _scans = hold_window_scans();
+                let scans = hold_window_scans();
                 // Whatever was asked while tmux was already not answering goes
                 // down with it. Repeated presses on a dead tmux would
                 // otherwise each wait out their own timeout, and all open at
@@ -69,7 +82,7 @@ impl WindowQueue {
                 let outcome = if silent_at.is_some_and(|at| asked < at) {
                     request.unanswered(false)
                 } else {
-                    let work = std::panic::AssertUnwindSafe(|| perform(&request));
+                    let work = std::panic::AssertUnwindSafe(|| perform(&request, &scans));
                     let outcome =
                         std::panic::catch_unwind(work).unwrap_or_else(|_| request.unanswered(true));
                     if outcome.is_unanswered() {
@@ -96,11 +109,11 @@ impl App {
     /// [`Self::fold_window_done`]'s.
     pub(super) fn request_window(&mut self, request: WindowRequest) {
         // A second press while the editor is still on its way asks for what is
-        // already coming.
+        // already coming — unless something else was asked for since: then it
+        // means "back to the editor", and the queue finds it open.
         if let WindowRequest::Editor { path, .. } = &request
-            && self.windows.pending.iter().any(
-                |other| matches!(other, WindowRequest::Editor { path: other, .. } if other == path),
-            )
+            && let Some(WindowRequest::Editor { path: last, .. }) = self.windows.pending.back()
+            && last == path
         {
             return;
         }
@@ -113,7 +126,7 @@ impl App {
             }
             #[cfg(test)]
             Worker::Inline => {
-                let outcome = request.perform();
+                let outcome = request.perform(&hold_window_scans(), Box::new(|_| {}));
                 self.fold_window_done(outcome);
             }
             #[cfg(test)]
@@ -131,14 +144,14 @@ impl App {
         if let WindowOutcome::Opened { window_id, tag, .. } = &outcome {
             self.agents_track_window(window_id, tag);
         }
-        if let WindowRequest::Claude(ClaudeRequest {
-            resume: Some(id), ..
-        }) = &request
-        {
+        if let Some(id) = request.resumes() {
             match &outcome {
                 WindowOutcome::Opened { .. } | WindowOutcome::NotOpened(NotOpened::Unknown) => {
                     self.resumes.hold(id);
                 }
+                // Its window may open whenever tmux recovers, and only then
+                // is there a Claude to see: held until the late answer.
+                WindowOutcome::NotOpened(NotOpened::Overdue) => {}
                 // Nothing started: a retry must not be told "already resuming".
                 _ => self.resumes.release(id),
             }
@@ -146,13 +159,34 @@ impl App {
         // It may have opened, or gone through, after all: the scan will tell.
         if matches!(
             outcome,
-            WindowOutcome::NotOpened(NotOpened::Unknown) | WindowOutcome::NotDone(_)
+            WindowOutcome::NotOpened(NotOpened::Overdue | NotOpened::Unknown)
+                | WindowOutcome::AlreadyRunning
+                | WindowOutcome::NotDone(_)
         ) || matches!(request, WindowRequest::Rename { .. })
         {
             self.request_live_scan();
         }
         self.announce(&request, outcome);
         self.quit_if_settled();
+    }
+
+    /// tmux answered after all. The window is stamped by now, and counts like
+    /// any other from here on.
+    pub(super) fn fold_window_late(
+        &mut self,
+        request: &WindowRequest,
+        window: Result<String, Failure>,
+    ) {
+        if let Ok(window_id) = &window {
+            self.agents_track_window(window_id, request.tag());
+        }
+        if let Some(id) = request.resumes() {
+            match window {
+                Err(Failure::Refused) => self.resumes.release(id),
+                // The connection ended: it may open yet, unseen.
+                Ok(_) | Err(Failure::NoAnswer) => self.resumes.hold(id),
+            }
+        }
     }
 
     fn announce(&mut self, request: &WindowRequest, outcome: WindowOutcome) {
@@ -171,6 +205,10 @@ impl App {
                 "Could not switch to the editor window".to_string(),
                 Severity::Error,
             ),
+            (_, WindowOutcome::AlreadyRunning) => (
+                "This session started somewhere else meanwhile, so it was not opened again".into(),
+                Severity::Warning,
+            ),
             (_, WindowOutcome::FolderGone) => (
                 format!(
                     "Directory no longer exists: {}",
@@ -186,11 +224,10 @@ impl App {
             (_, WindowOutcome::NotOpened(NotOpened::Refused)) => {
                 (format!("Failed to create {what} window"), Severity::Error)
             }
-            (_, WindowOutcome::NotOpened(NotOpened::Silent)) => (
-                format!("tmux did not answer, so the {what} window was not opened"),
-                Severity::Error,
-            ),
-            (_, WindowOutcome::NotOpened(NotOpened::Unknown)) => (
+            (_, WindowOutcome::NotOpened(NotOpened::Silent)) => {
+                return self.announce_silence(what);
+            }
+            (_, WindowOutcome::NotOpened(NotOpened::Overdue | NotOpened::Unknown)) => (
                 format!(
                     "tmux did not answer: the {what} window may still open, so check the \
                      tabs before trying again"
@@ -221,6 +258,21 @@ impl App {
             (_, WindowOutcome::Done) => return,
         };
         self.notify(text, severity);
+    }
+
+    /// Whatever was asked for behind a silent tmux fails at once, and only a
+    /// few notifications fit: one line for all of them, or they would push out
+    /// the one saying that a window may still open.
+    fn announce_silence(&mut self, what: &str) {
+        const SAID: &str = "tmux did not answer, so ";
+        let before = self.notifications.len();
+        self.notifications.retain(|n| !n.text.starts_with(SAID));
+        let rest = if self.notifications.len() < before {
+            "those windows were not opened".to_string()
+        } else {
+            format!("the {what} window was not opened")
+        };
+        self.notify(format!("{SAID}{rest}"), Severity::Error);
     }
 
     /// Start the editor on its own, outside tmux: a GUI editor, or no tmux.
@@ -365,7 +417,7 @@ mod tests {
     fn slow_opens_run_one_after_another() {
         let (tx, mut rx) = test_channel();
         let running = std::sync::atomic::AtomicUsize::new(0);
-        let queue = WindowQueue::with_worker(tx, move |request| {
+        let queue = WindowQueue::with_worker(tx, move |request, _| {
             use std::sync::atomic::Ordering::SeqCst;
             assert_eq!(running.fetch_add(1, SeqCst), 0, "two at once");
             std::thread::sleep(Duration::from_millis(60));
@@ -395,7 +447,7 @@ mod tests {
     fn requests_queued_behind_a_silent_tmux_go_down_with_it() {
         let (tx, mut rx) = test_channel();
         let (tried, tries) = mpsc::channel();
-        let queue = WindowQueue::with_worker(tx, move |request| {
+        let queue = WindowQueue::with_worker(tx, move |request, _| {
             tried.send(request.clone()).unwrap();
             std::thread::sleep(Duration::from_millis(50));
             WindowOutcome::NotOpened(NotOpened::Unknown)
@@ -421,7 +473,7 @@ mod tests {
     #[test]
     fn a_panic_is_an_answer_too() {
         let (tx, mut rx) = test_channel();
-        let queue = WindowQueue::with_worker(tx, |request| match request {
+        let queue = WindowQueue::with_worker(tx, |request, _| match request {
             WindowRequest::Terminal { name, .. } if name == "bad" => panic!("as asked"),
             _ => WindowOutcome::Done,
         });
@@ -440,7 +492,7 @@ mod tests {
     fn a_live_scan_waits_for_the_answer() {
         let (tx, mut rx) = test_channel();
         let (begun, has_begun) = mpsc::channel();
-        let queue = WindowQueue::with_worker(tx, move |_| {
+        let queue = WindowQueue::with_worker(tx, move |_, _| {
             begun.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(60));
             opened("@1", "term")
@@ -467,6 +519,14 @@ mod tests {
         assert_eq!(app.windows.pending.len(), 2, "another folder's is its own");
         answer(&mut app, opened("@1", "edit"));
         answer(&mut app, opened("@2", "edit"));
+        // Something else in between: the last press wins, so it is asked.
+        app.request_window(editor("/a"));
+        app.request_window(terminal("t"));
+        app.request_window(editor("/a"));
+        assert_eq!(app.windows.pending.len(), 3);
+        for _ in 0..3 {
+            answer(&mut app, WindowOutcome::Reused);
+        }
         // Once answered, a press asks again: it goes to the open window.
         app.request_window(editor("/a"));
         assert_eq!(app.windows.pending.len(), 1);
@@ -479,10 +539,11 @@ mod tests {
     /// Everything else may leave two editors on one folder.
     #[tokio::test]
     async fn only_a_refusal_starts_the_editor_outside_tmux() {
-        use NotOpened::{Refused, Silent, Unknown};
+        use NotOpened::{Overdue, Refused, Silent, Unknown};
         for (outcome, fallback) in [
             (WindowOutcome::NotOpened(Refused), true),
             (WindowOutcome::NotOpened(Silent), false),
+            (WindowOutcome::NotOpened(Overdue), false),
             (WindowOutcome::NotOpened(Unknown), false),
             (WindowOutcome::Unreachable, false),
             (WindowOutcome::FolderGone, false),
@@ -524,6 +585,7 @@ mod tests {
             (WindowOutcome::NotOpened(NotOpened::Silent), false),
             (WindowOutcome::NotOpened(NotOpened::Refused), false),
             (WindowOutcome::FolderGone, false),
+            (WindowOutcome::AlreadyRunning, false),
         ] {
             let (_dir, mut app) = held_app();
             app.sessions = Some(vec![a_session("one")]);
@@ -641,11 +703,119 @@ mod tests {
             name: "x".into(),
             path,
         };
-        assert_eq!(request.perform(), WindowOutcome::FolderGone);
         assert_eq!(
-            terminal("x").perform(),
+            request.perform(&hold_window_scans(), Box::new(|_| {})),
+            WindowOutcome::FolderGone
+        );
+        assert_eq!(
+            terminal("x").perform(&hold_window_scans(), Box::new(|_| {})),
             WindowOutcome::NotOpened(NotOpened::Refused),
             "no tmux under test"
         );
+    }
+
+    /// However late tmux opens it, the window gets its tag, and a resume stays
+    /// shut until then: no second Claude in between.
+    #[tokio::test]
+    async fn a_late_window_is_still_ours() {
+        for (window, held) in [
+            (Ok("@9".to_string()), true),
+            (Err(Failure::NoAnswer), true),
+            (Err(Failure::Refused), false),
+        ] {
+            let (_dir, mut app) = held_app();
+            app.sessions = Some(vec![a_session("one")]);
+            app.run_action(Action::ResumeYolo(0));
+            let request = app.windows.pending[0].clone();
+            answer(&mut app, WindowOutcome::NotOpened(NotOpened::Overdue));
+            assert!(said(&app)[0].contains("may still open"));
+            // Not even a scan that shows the session frees it.
+            app.handle_event(AppEvent::LiveSessions {
+                sessions: Some(vec![a_live_window("one")]),
+            });
+            assert!(app.resumes.is_opening("one"));
+            app.handle_event(AppEvent::WindowLate {
+                request,
+                window: window.clone(),
+            });
+            assert_eq!(app.resumes.is_opening("one"), held, "{window:?}");
+            assert_eq!(
+                app.agents.tag("@9"),
+                window.is_ok().then_some("yolo"),
+                "tagged with its button"
+            );
+        }
+    }
+
+    /// The one line that asks for something survives the failures behind it.
+    #[tokio::test]
+    async fn windows_that_failed_together_are_one_line() {
+        let (_dir, mut app) = held_app();
+        for _ in 0..6 {
+            app.request_window(terminal("x"));
+        }
+        answer(&mut app, WindowOutcome::NotOpened(NotOpened::Overdue));
+        for _ in 0..5 {
+            answer(&mut app, WindowOutcome::NotOpened(NotOpened::Silent));
+        }
+        assert_eq!(said(&app).len(), 2);
+        assert!(said(&app)[0].contains("may still open"));
+        assert_eq!(
+            said(&app)[1],
+            "tmux did not answer, so those windows were not opened"
+        );
+    }
+
+    /// A resume whose check still runs was asked for before the quit too.
+    #[tokio::test]
+    async fn quit_waits_for_a_resume_being_checked() {
+        let (_dir, mut app) = held_app();
+        let check = crate::event::ResumeCheck {
+            found: Some(None),
+            home: "/tmp".into(),
+            session_id: "one".into(),
+            yolo: false,
+            custom_button: None,
+            seed: None,
+        };
+        app.resumes.begin_check("one");
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        app.handle_event(AppEvent::ResumeChecked(Box::new(check.clone())));
+        assert!(!app.should_quit, "its window is next");
+        answer(&mut app, opened("@1", "claude"));
+        assert!(app.should_quit);
+
+        // A check that starts nothing lets the quit go on.
+        let (_dir, mut app) = held_app();
+        app.resumes.begin_check("one");
+        app.handle_key(key(KeyCode::Char('q')));
+        app.handle_event(AppEvent::ResumeChecked(Box::new(
+            crate::event::ResumeCheck {
+                found: None,
+                ..check
+            },
+        )));
+        assert!(app.should_quit);
+    }
+
+    /// A transcript is not deleted under a Claude that is about to start.
+    #[tokio::test]
+    async fn a_session_being_resumed_cannot_be_deleted() {
+        let (_dir, mut app) = held_app();
+        app.sessions = Some(vec![a_session("one")]);
+        app.run_action(Action::DeleteSession(0));
+        assert_eq!(app.modals.len(), 1);
+        let confirmed = app.modals.pop();
+        app.run_action(Action::ResumeSession(0));
+        app.run_action(Action::DeleteSession(0));
+        assert!(app.modals.is_empty());
+        assert_eq!(said(&app), ["This session is already being opened"]);
+
+        // Nor when the dialog was up first.
+        app.notifications.clear();
+        app.modals.push(confirmed.unwrap());
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(said(&app), ["This session is already being opened"]);
     }
 }

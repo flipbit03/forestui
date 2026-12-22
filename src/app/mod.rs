@@ -279,11 +279,15 @@ impl App {
     /// - A removal: quitting would orphan the git child. It finishes removing
     ///   the tree on disk, but the result is never folded, so the saved config
     ///   keeps a phantom entry.
-    /// - A window: what was asked for before the quit still happens, and an
-    ///   opened window gets its tag. Normally that is milliseconds.
+    /// - A window: what was asked for before the quit still happens — a resume
+    ///   whose check still runs included — and an opened window gets its tag.
+    ///   Normally that is milliseconds.
+    /// - A session deletion, which the user confirmed.
     pub(super) fn request_quit(&mut self) {
         let waiting_for = if self.worktrees.any_removing() {
             "a worktree deletion"
+        } else if self.windows.is_idle() {
+            "a session check"
         } else {
             "a tmux window"
         };
@@ -303,7 +307,9 @@ impl App {
 
     /// Honour a pending quit once nothing holds it any more.
     fn quit_if_settled(&mut self) {
-        if self.quit_pending && !self.worktrees.any_removing() && self.windows.is_idle() {
+        let settled =
+            !self.worktrees.any_removing() && self.windows.is_idle() && !self.resumes.any_checks();
+        if self.quit_pending && settled {
             self.should_quit = true;
         }
     }
@@ -447,6 +453,7 @@ impl App {
             AppEvent::Fs(paths) => self.fold_fs(paths),
             AppEvent::ResumeChecked(check) => self.fold_resume_checked(*check),
             AppEvent::WindowDone(outcome) => self.fold_window_done(outcome),
+            AppEvent::WindowLate { request, window } => self.fold_window_late(&request, window),
             AppEvent::FsLost(reason) => self.fold_fs_lost(reason),
             AppEvent::WatchPlan(plan, resync) => self.fold_watch_plan(*plan, resync),
             AppEvent::GitCommonDir { repo_id, dir } => self.fold_git_common_dir(repo_id, dir),

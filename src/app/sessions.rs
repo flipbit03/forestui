@@ -442,6 +442,7 @@ impl App {
         title: String,
         result: Result<(), String>,
     ) {
+        self.resumes.end_check(&session_id);
         match result {
             Ok(()) => {
                 // The pin dies with the transcript, whichever path it was
@@ -460,6 +461,7 @@ impl App {
                 Severity::Error,
             ),
         }
+        self.quit_if_settled();
     }
 
     pub(super) fn fold_session_renamed(

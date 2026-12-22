@@ -64,7 +64,8 @@ pub enum Notice {
 
 /// A reply as tmux words it: the output, or its error message.
 type Reply = Result<Vec<String>, String>;
-type Waiter = Option<mpsc::Sender<Result<Vec<String>, Failure>>>;
+/// Takes a command's reply. Runs on the reader thread, so it may not wait.
+type Waiter = Option<Box<dyn FnOnce(Result<Vec<String>, Failure>) + Send>>;
 
 /// Why a command has no output to give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,17 +290,49 @@ pub fn ask(args: &[&str]) -> Result<String, Failure> {
     ask_within(args, REPLY_TIMEOUT)
 }
 
+/// [`ask`], for a command whose reply matters however late it comes: once this
+/// has returned [`Failure::NoAnswer`], `late` is given the reply, or
+/// `NoAnswer` again if the connection ends without one. It runs before any
+/// later command's reply is handed out, so what it sends reaches tmux ahead of
+/// whatever is asked next.
+pub fn ask_or_later(
+    args: &[&str],
+    late: impl FnOnce(Result<String, Failure>) + Send + 'static,
+) -> Result<String, Failure> {
+    if legacy() {
+        return run_process(args).ok_or(Failure::Refused);
+    }
+    let control = current().ok_or(Failure::Refused)?;
+    let lines = control.query_or_later(&command_line(args), reply_timeout(), move |reply| {
+        late(reply.map(|lines| join_output(&lines)))
+    })?;
+    Ok(join_output(&lines))
+}
+
+/// Run one tmux command whose reply says nothing anyone acts on. What is asked
+/// next still finds it done: tmux takes a connection's commands in order.
+pub fn tell(args: &[&str]) {
+    if legacy() {
+        run_process(args);
+    } else {
+        send(args);
+    }
+}
+
+fn reply_timeout() -> Duration {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        SHUTDOWN_TIMEOUT
+    } else {
+        REPLY_TIMEOUT
+    }
+}
+
 fn ask_within(args: &[&str], timeout: Duration) -> Result<String, Failure> {
     if legacy() {
         return run_process(args).ok_or(Failure::Refused);
     }
-    let timeout = if SHUTTING_DOWN.load(Ordering::SeqCst) {
-        timeout.min(SHUTDOWN_TIMEOUT)
-    } else {
-        timeout
-    };
     let control = current().ok_or(Failure::Refused)?;
-    let lines = control.query(&command_line(args), timeout)?;
+    let lines = control.query(&command_line(args), timeout.min(reply_timeout()))?;
     Ok(join_output(&lines))
 }
 
@@ -407,7 +440,7 @@ impl Control {
                     Some(Parsed::Reply(reply)) => {
                         let waiter = reader_pending.lock().ok().and_then(|mut q| q.pop_front());
                         if let Some(Some(waiter)) = waiter {
-                            let _ = waiter.send(reply.map_err(|_| Failure::Refused));
+                            waiter(reply.map_err(|_| Failure::Refused));
                         }
                     }
                     // `%exit` is followed by end of output; the one exit
@@ -420,11 +453,15 @@ impl Control {
             // Whoever is still waiting gets an answer rather than a hang —
             // and nobody may queue behind them: `dead` is set under the
             // same lock `write` checks it under.
-            if let Ok(mut queue) = reader_pending.lock() {
-                reader_dead.store(true, Ordering::SeqCst);
-                for waiter in queue.drain(..).flatten() {
-                    let _ = waiter.send(Err(Failure::NoAnswer));
+            let waiting: Vec<Waiter> = match reader_pending.lock() {
+                Ok(mut queue) => {
+                    reader_dead.store(true, Ordering::SeqCst);
+                    queue.drain(..).collect()
                 }
+                Err(_) => Vec::new(),
+            };
+            for waiter in waiting.into_iter().flatten() {
+                waiter(Err(Failure::NoAnswer));
             }
             on_notice(Notice::Exited { generation });
         });
@@ -438,8 +475,22 @@ impl Control {
 
     fn query(&self, command: &str, timeout: Duration) -> Result<Vec<String>, Failure> {
         let (tx, rx) = mpsc::channel();
-        self.write(command, Some(tx));
+        let waiter = move |reply| {
+            let _ = tx.send(reply);
+        };
+        self.write(command, Some(Box::new(waiter)));
         rx.recv_timeout(timeout).unwrap_or(Err(Failure::NoAnswer))
+    }
+
+    fn query_or_later(
+        &self,
+        command: &str,
+        timeout: Duration,
+        late: impl FnOnce(Result<Vec<String>, Failure>) + Send + 'static,
+    ) -> Result<Vec<String>, Failure> {
+        let (waiter, handover) = Handover::new();
+        self.write(command, Some(waiter));
+        handover.wait(timeout, late)
     }
 
     fn write(&self, command: &str, waiter: Waiter) {
@@ -455,13 +506,78 @@ impl Control {
             return;
         };
         if self.dead.load(Ordering::SeqCst) {
+            drop(queue);
             if let Some(waiter) = waiter {
-                let _ = waiter.send(Err(Failure::Refused));
+                waiter(Err(Failure::Refused));
             }
             return;
         }
         queue.push_back(waiter);
         let _ = self.commands.send(command);
+    }
+}
+
+type LateReply = Box<dyn FnOnce(Result<Vec<String>, Failure>) + Send>;
+
+/// One reply, for whoever waits for it or, once they gave up, for what they
+/// left behind. Exactly one of the two gets it.
+struct Handover {
+    replies: mpsc::Receiver<Result<Vec<String>, Failure>>,
+    late: Arc<Mutex<Option<LateReply>>>,
+}
+
+impl Handover {
+    fn new() -> (LateReply, Self) {
+        let (tx, replies) = mpsc::channel();
+        let late: Arc<Mutex<Option<LateReply>>> = Arc::default();
+        let slot = late.clone();
+        let deliver = move |reply| {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.take() {
+                Some(late) => {
+                    drop(slot);
+                    late(reply);
+                }
+                None => {
+                    let _ = tx.send(reply);
+                }
+            }
+        };
+        (Box::new(deliver), Self { replies, late })
+    }
+
+    fn wait(
+        self,
+        timeout: Duration,
+        late: impl FnOnce(Result<Vec<String>, Failure>) + Send + 'static,
+    ) -> Result<Vec<String>, Failure> {
+        if let Ok(reply) = self.replies.recv_timeout(timeout) {
+            return self.settled(reply, late);
+        }
+        let mut slot = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        // It may have come between the timeout and the lock.
+        match self.replies.try_recv() {
+            Ok(reply) => {
+                drop(slot);
+                self.settled(reply, late)
+            }
+            Err(_) => {
+                *slot = Some(Box::new(late));
+                Err(Failure::NoAnswer)
+            }
+        }
+    }
+
+    /// A connection that ended is no answer now and brings none later.
+    fn settled(
+        &self,
+        reply: Result<Vec<String>, Failure>,
+        late: impl FnOnce(Result<Vec<String>, Failure>),
+    ) -> Result<Vec<String>, Failure> {
+        if reply == Err(Failure::NoAnswer) {
+            late(Err(Failure::NoAnswer));
+        }
+        reply
     }
 }
 
@@ -734,5 +850,43 @@ mod tests {
         assert_eq!(connect("%0", |_| {}), None);
         assert!(!connected());
         assert_eq!(run(&["list-sessions"]), None);
+    }
+
+    /// A reply goes to whoever waits; once they gave up, to what they left
+    /// behind; and to exactly one of them, however close it is.
+    #[test]
+    fn a_reply_is_handed_over_once() {
+        let line = || Ok(vec!["@9".to_string()]);
+        let (deliver, handover) = Handover::new();
+        deliver(line());
+        let got = handover.wait(Duration::from_secs(5), |_| panic!("it was in time"));
+        assert_eq!(got, line());
+
+        let (deliver, handover) = Handover::new();
+        let (tx, late) = mpsc::channel();
+        let got = handover.wait(Duration::ZERO, move |reply| tx.send(reply).unwrap());
+        assert_eq!(got, Err(Failure::NoAnswer));
+        assert!(late.try_recv().is_err());
+        deliver(line());
+        assert_eq!(late.recv().unwrap(), line());
+
+        // The connection ended while someone still waited.
+        let (deliver, handover) = Handover::new();
+        let (tx, late) = mpsc::channel();
+        deliver(Err(Failure::NoAnswer));
+        let got = handover.wait(Duration::from_secs(5), move |reply| tx.send(reply).unwrap());
+        assert_eq!(got, Err(Failure::NoAnswer));
+        assert_eq!(late.recv().unwrap(), Err(Failure::NoAnswer));
+
+        for _ in 0..500 {
+            let (deliver, handover) = Handover::new();
+            let (tx, late) = mpsc::channel();
+            let reader = std::thread::spawn(move || deliver(Ok(Vec::new())));
+            let got = handover.wait(Duration::from_micros(20), move |reply| {
+                tx.send(reply).unwrap();
+            });
+            reader.join().unwrap();
+            assert_eq!(got.is_ok(), late.try_recv().is_err(), "one of the two");
+        }
     }
 }

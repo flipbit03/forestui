@@ -300,6 +300,11 @@ impl App {
                 session_id,
                 title,
             } => {
+                if self.refuse_while_opening(&session_id) {
+                    return;
+                }
+                // Shut to a Resume until the file is gone or was kept.
+                self.resumes.begin_check(&session_id);
                 let tx = self.tx.clone();
                 let scope = self.scope_of(&path, &session_id);
                 let task_id = session_id.clone();
@@ -571,12 +576,8 @@ impl App {
         // has caught up yet (it may already have dropped the crashed one).
         if self
             .session_id(index)
-            .is_some_and(|id| self.resumes.is_opening(&id))
+            .is_some_and(|id| self.refuse_while_opening(&id))
         {
-            self.notify(
-                "This session is already being opened",
-                Severity::Information,
-            );
             return true;
         }
         let Some(session) = self.session_at(index) else {
@@ -620,6 +621,17 @@ impl App {
         true
     }
 
+    fn refuse_while_opening(&mut self, session_id: &str) -> bool {
+        let opening = self.resumes.is_opening(session_id);
+        if opening {
+            self.notify(
+                "This session is already being opened",
+                Severity::Information,
+            );
+        }
+        opening
+    }
+
     /// A session already running: an offer to switch to its window, or —
     /// somewhere forestui will not take the user — a refusal. Resuming there
     /// anyway would run two Claudes on one conversation.
@@ -658,6 +670,11 @@ impl App {
     /// last put it. A check that could not run starts nothing.
     pub(super) fn fold_resume_checked(&mut self, check: crate::event::ResumeCheck) {
         self.resumes.end_check(&check.session_id);
+        self.resume_checked(check);
+        self.quit_if_settled();
+    }
+
+    fn resume_checked(&mut self, check: crate::event::ResumeCheck) {
         // Nothing is started on these paths; the next click may check again.
         match check.found {
             None => {
@@ -929,6 +946,13 @@ impl App {
     }
 
     fn action_delete_session(&mut self, index: usize, path: &str) {
+        // Its Claude is not in the live map yet, but on its way.
+        if self
+            .session_id(index)
+            .is_some_and(|id| self.refuse_while_opening(&id))
+        {
+            return;
+        }
         let Some(session) = self.session_at(index) else {
             return;
         };

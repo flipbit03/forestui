@@ -253,6 +253,12 @@ pub enum AppEvent {
     /// The oldest of the user's window requests was carried out, or not
     /// (`app/windows.rs`).
     WindowDone(crate::services::windows::WindowOutcome),
+    /// tmux answered a request to open a window after it was given up on: the
+    /// window's id, or why there is none.
+    WindowLate {
+        request: crate::services::windows::WindowRequest,
+        window: Result<String, crate::services::tmux_control::Failure>,
+    },
     /// Reload the detail pane only.
     ReloadDetail,
     /// The agent status engine's background results and tmux's own events.
@@ -296,6 +302,7 @@ impl AppEvent {
             | AppEvent::SessionRenamed { .. }
             | AppEvent::ResumeChecked(_)
             | AppEvent::WindowDone(_)
+            | AppEvent::WindowLate { .. }
             | AppEvent::Issues { .. }
             | AppEvent::Meta(_)
             | AppEvent::Branches { .. }
