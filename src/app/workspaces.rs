@@ -64,9 +64,7 @@ impl App {
         self.state.add_workspace(workspace);
         self.report_save_error();
         self.state.select_workspace(id);
-        self.rebuild_rows();
-        self.sync_sidebar_index();
-        self.reload_detail();
+        self.refresh_sidebar_and_detail();
         self.scan_workspace(id);
         self.watch_sync();
     }
@@ -127,16 +125,15 @@ impl App {
             return;
         }
         let path = crate::util::expanduser(&workspace.path);
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            match tokio::task::spawn_blocking(move || child_repositories(&path)).await {
-                Ok(Ok(children)) => tx.send(AppEvent::WorkspaceScanned { id, children }),
-                Ok(Err(_)) => tx.send(AppEvent::WorkspaceScanFailed { id }),
+        self.tx.send_from_blocking(
+            move || child_repositories(&path),
+            move |scanned| match scanned {
+                Some(Ok(children)) => AppEvent::WorkspaceScanned { id, children },
                 // "Could not check" must never read as "the folder is gone":
                 // that would hide a workspace whose folder is right there.
-                Err(_) => tx.send(AppEvent::WorkspaceScanFailed { id }),
-            }
-        });
+                Some(Err(_)) | None => AppEvent::WorkspaceScanFailed { id },
+            },
+        );
     }
 
     pub(super) fn scan_all_workspaces(&mut self) {

@@ -52,8 +52,7 @@ impl App {
                     self.state.select_workspace(id);
                 }
             }
-            self.rebuild_rows();
-            self.sync_sidebar_index();
+            self.refresh_sidebar();
         }
         self.watch_start();
         self.reload_detail();

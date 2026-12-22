@@ -446,9 +446,7 @@ impl App {
                 .is_some_and(|w| w.id == id);
             if inside {
                 self.state.select_workspace(id);
-                self.rebuild_rows();
-                self.sync_sidebar_index();
-                self.reload_detail();
+                self.refresh_sidebar_and_detail();
                 return;
             }
         }
@@ -458,14 +456,11 @@ impl App {
             && self.state.selection.worktree_id().is_some();
         if hides_selection {
             self.state.select_repository(id);
-            self.rebuild_rows();
-            self.sync_sidebar_index();
-            self.reload_detail();
+            self.refresh_sidebar_and_detail();
             return;
         }
 
-        self.rebuild_rows();
-        self.sync_sidebar_index();
+        self.refresh_sidebar();
     }
 
     /// Route the wheel to the pane the pointer is over, not the focused one.

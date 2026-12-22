@@ -284,6 +284,21 @@ impl EventTx {
         let _ = self.0.send(event);
     }
 
+    /// Run blocking work off the loop and send what it comes to as one event.
+    /// `None` means the work panicked. The event is sent even then: a fold
+    /// that waits for it holds a guard.
+    pub fn send_from_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        event: impl FnOnce(Option<T>) -> AppEvent + Send + 'static,
+    ) {
+        let tx = self.clone();
+        tokio::spawn(async move {
+            let done = tokio::task::spawn_blocking(work).await.ok();
+            tx.send(event(done));
+        });
+    }
+
     pub fn notify(&self, text: impl Into<String>, severity: Severity) {
         self.send(AppEvent::Notify(text.into(), severity));
     }

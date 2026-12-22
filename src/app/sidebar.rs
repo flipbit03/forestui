@@ -194,6 +194,20 @@ impl App {
         }
     }
 
+    /// The rows changed: rebuild them and put the cursor back on the
+    /// selection. The detail pane is left alone, its scroll with it.
+    pub(super) fn refresh_sidebar(&mut self) {
+        self.rebuild_rows();
+        self.sync_sidebar_index();
+    }
+
+    /// The selection, or what the pane shows of it, changed along with the
+    /// rows. The pane starts over from the top.
+    pub(super) fn refresh_sidebar_and_detail(&mut self) {
+        self.refresh_sidebar();
+        self.reload_detail();
+    }
+
     pub(super) fn move_sidebar(&mut self, delta: isize) {
         if self.rows.is_empty() {
             return;

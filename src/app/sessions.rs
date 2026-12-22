@@ -17,7 +17,6 @@ impl App {
         if !self.scans.sessions.request(&path.to_string()) {
             return;
         }
-        let tx = self.tx.clone();
         let session_path = path.to_string();
         let event_path = path.to_string();
         // Cloned here so the task needs nothing from state: pins are the app's
@@ -34,8 +33,8 @@ impl App {
             .find(|w| w.path == path)
             .map(|w| self.workspace_worktree_paths(w.id))
             .unwrap_or_default();
-        tokio::spawn(async move {
-            let sessions = tokio::task::spawn_blocking(move || {
+        self.tx.send_from_blocking(
+            move || {
                 if under {
                     claude_session::get_sessions_tree_with_pins(
                         &session_path,
@@ -46,14 +45,12 @@ impl App {
                 } else {
                     claude_session::get_sessions_with_pins(&session_path, SESSION_LIMIT, &pinned)
                 }
-            })
-            .await
-            .ok();
-            tx.send(AppEvent::Sessions {
+            },
+            move |sessions| AppEvent::Sessions {
                 path: event_path,
                 sessions,
-            });
-        });
+            },
+        );
     }
 
     /// Ask where every Claude session is running — stamped tmux windows plus
@@ -68,14 +65,12 @@ impl App {
         if cfg!(test) {
             return;
         }
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let sessions = tokio::task::spawn_blocking(crate::services::live::snapshot_checked)
-                .await
-                .ok()
-                .flatten();
-            tx.send(AppEvent::LiveSessions { sessions });
-        });
+        self.tx
+            .send_from_blocking(crate::services::live::snapshot_checked, |sessions| {
+                AppEvent::LiveSessions {
+                    sessions: sessions.flatten(),
+                }
+            });
     }
 
     /// Watch every live claude process for its exit, and stop watching the
@@ -254,22 +249,31 @@ impl App {
             if !self.sessions_refreshing.insert(id.clone()) {
                 continue;
             }
-            let tx = self.tx.clone();
             let read_id = id.clone();
             let event_path = path.clone();
-            tokio::spawn(async move {
-                let session = tokio::task::spawn_blocking(move || {
-                    claude_session::refresh_one(&scope, &read_id)
-                })
-                .await
-                .ok()
-                .flatten();
-                tx.send(AppEvent::SessionRefreshed {
+            self.tx.send_from_blocking(
+                move || claude_session::refresh_one(&scope, &read_id),
+                move |session| AppEvent::SessionRefreshed {
                     path: event_path,
                     id,
-                    session: Box::new(session),
-                });
-            });
+                    session: Box::new(session.flatten()),
+                },
+            );
+        }
+    }
+
+    /// Put a re-read session in place of its card, if it still has one.
+    fn replace_card(&mut self, session_id: &str, fresh: ClaudeSession) {
+        let mut cards = self.sessions.iter_mut().flatten();
+        if let Some(slot) = cards.find(|s| s.id == session_id) {
+            *slot = fresh;
+        }
+    }
+
+    /// Take a session's card off the pane.
+    fn drop_card(&mut self, session_id: &str) {
+        if let Some(list) = self.sessions.as_mut() {
+            list.retain(|s| s.id != session_id);
         }
     }
 
@@ -288,16 +292,12 @@ impl App {
         if path != self.meta.path {
             return;
         }
-        if let Some(list) = self.sessions.as_mut() {
+        if self.sessions.is_some() {
             match session {
                 // Gone from disk: drop the card rather than leave a
                 // Resume button pointing at nothing.
-                None => list.retain(|s| s.id != id),
-                Some(fresh) => {
-                    if let Some(slot) = list.iter_mut().find(|s| s.id == id) {
-                        *slot = fresh;
-                    }
-                }
+                None => self.drop_card(&id),
+                Some(fresh) => self.replace_card(&id, fresh),
             }
             // A turn taken while we were away makes a session the most
             // recent one — within the recency half of the list, which
@@ -397,10 +397,8 @@ impl App {
                 // The pin dies with the transcript, whichever path it was
                 // pinned under — this is the one the card was deleted from.
                 self.state.remove_pin(&path, &session_id);
-                if path == self.meta.path
-                    && let Some(list) = self.sessions.as_mut()
-                {
-                    list.retain(|s| s.id != session_id);
+                if path == self.meta.path {
+                    self.drop_card(&session_id);
                 }
                 self.notify(
                     format!("Deleted session '{}'", crate::util::truncate(&title, 40)),
@@ -423,12 +421,12 @@ impl App {
     ) {
         match result {
             Ok(()) => {
+                // Not re-sorted: a rename adds no turn, so the card stays
+                // where the user is looking at it.
                 if path == self.meta.path
-                    && let Some(list) = self.sessions.as_mut()
                     && let Some(fresh) = session
-                    && let Some(slot) = list.iter_mut().find(|s| s.id == session_id)
                 {
-                    *slot = fresh;
+                    self.replace_card(&session_id, fresh);
                 }
                 self.notify("Session renamed", Severity::Information);
             }

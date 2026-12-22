@@ -553,16 +553,12 @@ impl App {
         }
         self.watch.plan_in_flight = true;
         let inputs = self.watch_inputs();
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let planned = tokio::task::spawn_blocking(move || plan(&inputs)).await;
-            if let Ok(planned) = planned {
-                tx.send(AppEvent::WatchPlan(Box::new(planned), resync));
-            } else {
-                // Keep the ask: the fold owes the resync to the next plan.
-                tx.send(AppEvent::WatchPlan(Box::default(), resync));
-            }
-        });
+        self.tx.send_from_blocking(
+            move || plan(&inputs),
+            // A failed plan still carries the ask: the fold owes the resync
+            // to the next one.
+            move |planned| AppEvent::WatchPlan(Box::new(planned.unwrap_or_default()), resync),
+        );
     }
 
     /// Apply a plan: one batch of watch changes (on macOS each separate call

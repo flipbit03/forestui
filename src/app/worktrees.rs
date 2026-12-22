@@ -90,9 +90,7 @@ impl App {
             Ok(git::RemoveOutcome::Removed) => {
                 self.bump_worktree_epoch_for(worktree_id);
                 self.state.remove_worktree(worktree_id);
-                self.rebuild_rows();
-                self.sync_sidebar_index();
-                self.reload_detail();
+                self.refresh_sidebar_and_detail();
                 self.report_save_error();
             }
             Ok(git::RemoveOutcome::Dirty(summary)) => {
@@ -158,9 +156,7 @@ impl App {
             self.collapsed.remove(&workspace);
         }
         self.state.select_worktree(repo_id, worktree_id);
-        self.rebuild_rows();
-        self.sync_sidebar_index();
-        self.reload_detail();
+        self.refresh_sidebar_and_detail();
         // Announced here rather than from the task, so a result that
         // was dropped above never produces a success toast for a
         // worktree that is not in the config — and `notify_saved`
@@ -224,8 +220,7 @@ impl App {
         // Changed worktrees are *sidebar rows*; no detail pane shows
         // them, so the pane is left alone — reloading it would reset
         // the scroll of whatever the user is reading, twice a minute.
-        self.rebuild_rows();
-        self.sync_sidebar_index();
+        self.refresh_sidebar();
         // …unless the reconcile disturbed the selection itself. A
         // pruned selection reloads the pane outright. A branch that
         // drifted on the selected worktree reseeds only the rename
@@ -299,9 +294,7 @@ impl App {
         // back while the task ran. Pressing Enter would then rename the
         // worktree straight back.
         self.rename_target = None;
-        self.rebuild_rows();
-        self.sync_sidebar_index();
-        self.reload_detail();
+        self.refresh_sidebar_and_detail();
         self.report_save_error();
     }
 
@@ -311,9 +304,7 @@ impl App {
         self.state
             .update_worktree(worktree_id, |worktree| worktree.branch = branch);
         self.rename_target = None;
-        self.rebuild_rows();
-        self.sync_sidebar_index();
-        self.reload_detail();
+        self.refresh_sidebar_and_detail();
         self.report_save_error();
     }
 }

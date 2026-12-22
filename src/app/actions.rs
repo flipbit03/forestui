@@ -196,6 +196,7 @@ impl App {
                 // The sidebar derives each row's branch suffix from
                 // `branch_prefix`, so a changed prefix has to rebuild the rows
                 // or they keep showing the old elision until something else does.
+                // The same rows in the same order: the cursor stays put.
                 self.rebuild_rows();
                 // The spinner style or the tab look may have changed; the
                 // sync re-sends exactly the tab values that differ.
@@ -303,9 +304,7 @@ impl App {
             ConfirmAction::RemoveRepository(repo_id) => {
                 self.state.remove_repository(repo_id);
                 self.watch.git_common.remove(&repo_id);
-                self.rebuild_rows();
-                self.sync_sidebar_index();
-                self.reload_detail();
+                self.refresh_sidebar_and_detail();
                 // Its admin folders leave the watch (a selection of nothing
                 // skips the detail reload's own re-plan).
                 self.watch_sync();
@@ -499,9 +498,7 @@ impl App {
             .map(|(_, w)| w.is_archived)
             .unwrap_or(false);
         self.state.set_archived(worktree_id, !archived);
-        self.rebuild_rows();
-        self.sync_sidebar_index();
-        self.reload_detail();
+        self.refresh_sidebar_and_detail();
     }
 
     pub(super) fn action_delete(&mut self) {
@@ -633,19 +630,18 @@ impl App {
             seed: self.session_window_name(index),
         };
         self.resume_checks.insert(session.id.clone());
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let id = check.session_id.clone();
-            let found = tokio::task::spawn_blocking(move || {
+        let id = check.session_id.clone();
+        self.tx.send_from_blocking(
+            move || {
                 crate::services::live::session_place(&id).map(|found| found.map(|live| live.place))
-            })
-            .await
-            .ok()
-            .flatten();
-            tx.send(AppEvent::ResumeChecked(Box::new(
-                crate::event::ResumeCheck { found, ..check },
-            )));
-        });
+            },
+            move |found| {
+                AppEvent::ResumeChecked(Box::new(crate::event::ResumeCheck {
+                    found: found.flatten(),
+                    ..check
+                }))
+            },
+        );
         true
     }
 
@@ -1232,9 +1228,7 @@ impl App {
         let repo_id = repo.id;
         self.state.add_repository(repo);
         self.state.select_repository(repo_id);
-        self.rebuild_rows();
-        self.sync_sidebar_index();
-        self.reload_detail();
+        self.refresh_sidebar_and_detail();
         // Existing worktrees appear via the same reconcile scan that keeps
         // them fresh afterwards — there is no one-shot import to opt into.
         self.scan_worktrees(repo_id);

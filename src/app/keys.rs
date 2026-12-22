@@ -215,6 +215,8 @@ impl App {
                     &self.settings,
                 )))),
             KeyCode::Char('r') => {
+                // The cursor needs no moving: nothing in state changed yet,
+                // so the rows come out as they were.
                 self.rebuild_rows();
                 self.reload_detail();
                 // Refresh is the gesture for "I know something changed" — it
@@ -224,6 +226,8 @@ impl App {
             }
             KeyCode::Char('A') => {
                 self.state.show_archived = !self.state.show_archived;
+                // The section is the list's last, so no other row moves and
+                // the cursor and the pane stay where they are.
                 self.rebuild_rows();
             }
             _ => {}
