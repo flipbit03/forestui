@@ -846,3 +846,62 @@ fn issues(nodes: &mut Vec<DetailNode>, app: &App) {
         nodes.push(DetailNode::CardEnd);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::{app_with_fixture, key};
+    use crate::models::ClaudeSession;
+    use crate::models::CustomClaudeButton;
+    use ratatui::crossterm::event::KeyCode;
+
+    #[tokio::test]
+    async fn detail_items_differ_between_repository_and_worktree() {
+        let (_dir, mut app) = app_with_fixture();
+        app.sessions = Some(Vec::new());
+        app.issues = Some(Vec::new());
+
+        let repo_items = app.detail_items();
+        assert!(repo_items.contains(&DetailItem::Action(Action::AddWorktree)));
+        assert!(repo_items.contains(&DetailItem::Action(Action::RemoveRepository)));
+        assert!(!repo_items.contains(&DetailItem::Field(Field::WorktreeName)));
+
+        app.handle_key(key(KeyCode::Down));
+        app.sessions = Some(Vec::new());
+        let worktree_items = app.detail_items();
+        assert!(worktree_items.contains(&DetailItem::Field(Field::WorktreeName)));
+        assert!(worktree_items.contains(&DetailItem::Field(Field::BranchName)));
+        assert!(worktree_items.contains(&DetailItem::Action(Action::Archive)));
+        assert!(!worktree_items.contains(&DetailItem::Action(Action::AddWorktree)));
+    }
+
+    #[tokio::test]
+    async fn custom_buttons_add_one_control_per_session_and_one_at_the_top() {
+        let (_dir, mut app) = app_with_fixture();
+        app.issues = Some(Vec::new());
+        app.sessions = Some(Vec::new());
+        let baseline = app.detail_items().len();
+
+        app.settings.custom_buttons.push(CustomClaudeButton {
+            label: "Opus".into(),
+            prefix: "opus".into(),
+            command: "claude --model opus".into(),
+        });
+        assert_eq!(app.detail_items().len(), baseline + 1);
+
+        app.sessions = Some(vec![ClaudeSession {
+            custom_title: None,
+            id: "s1".into(),
+            title: "t".into(),
+            recent_turns: Vec::new(),
+            last_timestamp: chrono::Utc::now(),
+            message_count: 1,
+            git_branch: None,
+            tokens: Default::default(),
+            model: None,
+            cwd: None,
+        }]);
+        // Resume + YOLO + one per custom button + Rename + Pin + Del.
+        assert_eq!(app.detail_items().len(), baseline + 1 + 6);
+    }
+}

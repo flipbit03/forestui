@@ -331,3 +331,89 @@ mod binding_tests {
         assert_eq!(d(SelectionKind::Worktree), Some("Delete"));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::{app_with_fixture, ctrl, key, snapshot_drawn};
+    use ratatui::crossterm::event::KeyCode;
+
+    #[tokio::test]
+    async fn typing_in_a_rename_field_does_not_trigger_hotkeys() {
+        let (_dir, mut app) = app_with_fixture();
+        app.handle_key(key(KeyCode::Down));
+        app.sessions = Some(Vec::new());
+        snapshot_drawn(&mut app);
+
+        app.focus = Focus::Detail;
+        let index = app
+            .detail_items()
+            .iter()
+            .position(|item| *item == DetailItem::Field(Field::WorktreeName))
+            .expect("rename field present");
+        app.detail_index = index;
+        let original = app.name_input.value().to_string();
+
+        // 'q' would otherwise quit.
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        assert!(app.name_input.value().ends_with('q'));
+
+        // Escape undoes the edit and hands focus back, so hotkeys work again.
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.name_input.value(), original);
+        assert_eq!(app.focus, Focus::Sidebar);
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(app.should_quit);
+    }
+
+    #[tokio::test]
+    async fn quit_hotkey_quits_and_unknown_keys_do_nothing() {
+        let (_dir, mut app) = app_with_fixture();
+        // `?` is deliberately unbound: the footer is the complete key surface.
+        app.handle_key(key(KeyCode::Char('?')));
+        assert!(app.notifications.is_empty());
+        assert!(app.modals.is_empty());
+
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(app.should_quit);
+    }
+
+    /// Defect B of issue #51: every binding fired on `Ctrl`+letter, so a
+    /// `Ctrl+A` that reached the pane — which is exactly what tmux's own
+    /// `bind C-a send-prefix` does — opened Add Repository, and `Ctrl+D`
+    /// started deleting a worktree. `Ctrl+C` stays quit.
+    #[tokio::test]
+    async fn control_modified_keys_never_fire_footer_bindings() {
+        let (_dir, mut app) = app_with_fixture();
+        let archived_before = app.state.show_archived;
+
+        for binding in ['a', 's', 'w', 'A', 'q'] {
+            app.handle_key(ctrl(KeyCode::Char(binding)));
+        }
+
+        assert!(app.modals.is_empty(), "a Ctrl combination opened a modal");
+        assert!(!app.should_quit, "Ctrl+Q quit the app");
+        assert_eq!(
+            app.state.show_archived, archived_before,
+            "Ctrl+A toggled the archived section"
+        );
+
+        app.handle_key(ctrl(KeyCode::Char('c')));
+        assert!(app.should_quit, "Ctrl+C no longer quits");
+    }
+
+    #[tokio::test]
+    async fn opening_a_modal_captures_keys() {
+        let (_dir, mut app) = app_with_fixture();
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.modals.len(), 1);
+
+        // 'q' now types into the modal instead of quitting.
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modals.is_empty());
+    }
+}

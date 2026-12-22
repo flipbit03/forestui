@@ -425,6 +425,14 @@ fn batch(raw_rx: &std::sync::mpsc::Receiver<Raw>, tx: &EventTx) {
 }
 
 impl App {
+    pub(super) fn fold_git_common_dir(&mut self, repo_id: Uuid, dir: Option<std::path::PathBuf>) {
+        self.watch.common_lookups.remove(&repo_id);
+        if let Some(dir) = dir {
+            self.watch.git_common.insert(repo_id, dir);
+            self.watch_sync();
+        }
+    }
+
     /// Start watching. Unit tests never do, like they never connect to tmux.
     pub(super) fn watch_start(&mut self) {
         if self.watch.started || cfg!(test) {

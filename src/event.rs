@@ -8,7 +8,7 @@
 use crate::models::{ClaudeSession, GitHubIssue, Worktree};
 use crate::services::github::AuthStatus;
 use chrono::{DateTime, Utc};
-use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::event::{self, Event, MouseEventKind};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
@@ -64,10 +64,6 @@ pub enum AppEvent {
     Tick,
     /// `gh auth status` finished.
     GhStatus(AuthStatus, Option<String>),
-    /// Claude sessions for a path finished loading. `None` means the scan
-    /// failed (a panicked blocking task) — the fold must release its in-flight
-    /// guard but keep whatever content is already on screen rather than
-    /// overwriting it with an authoritative-looking empty list.
     /// One transcript was re-read. Carries its id so the fold can replace that
     /// card alone, and `None` when the session no longer exists.
     SessionRefreshed {
@@ -75,6 +71,10 @@ pub enum AppEvent {
         id: String,
         session: Box<Option<ClaudeSession>>,
     },
+    /// Claude sessions for a path finished loading. `None` means the scan
+    /// failed (a panicked blocking task) — the fold must release its in-flight
+    /// guard but keep whatever content is already on screen rather than
+    /// overwriting it with an authoritative-looking empty list.
     Sessions {
         path: String,
         sessions: Option<Vec<ClaudeSession>>,
@@ -222,6 +222,59 @@ pub enum AppEvent {
     Agents(crate::app::agents::AgentEvent),
 }
 
+impl AppEvent {
+    /// Whether the event leaves the frame alone unless its own handling asks
+    /// for a repaint (`App::redraw`). Everything else repaints by arriving.
+    ///
+    /// Every variant is listed on purpose: a new event has to make the choice.
+    /// Ticks arrive ten times a second, and a scan almost always finds
+    /// nothing, so repainting an idle frame for each would keep the terminal
+    /// permanently busy. An event that says `true` here and forgets to set
+    /// `redraw` when it did change something leaves a stale screen.
+    pub fn repaints_itself(&self) -> bool {
+        match self {
+            // Pointer motion, held button or not, may well leave the frame
+            // identical; the mouse handler marks it dirty when it acts.
+            // Every other terminal event repaints.
+            AppEvent::Term(event) => matches!(
+                event,
+                Event::Mouse(mouse)
+                    if matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
+            ),
+            AppEvent::Tick
+            | AppEvent::Sessions { .. }
+            | AppEvent::LiveSessions { .. }
+            | AppEvent::ClaudeExited { .. }
+            | AppEvent::WorkspaceScanned { .. }
+            | AppEvent::WorkspaceScanFailed { .. }
+            | AppEvent::Fs(_)
+            | AppEvent::FsLost(_)
+            | AppEvent::WatchPlan(..)
+            | AppEvent::GitCommonDir { .. }
+            | AppEvent::WorktreesScanned { .. }
+            | AppEvent::Agents(_) => true,
+            AppEvent::GhStatus(..)
+            | AppEvent::SessionRefreshed { .. }
+            | AppEvent::SessionDeleted { .. }
+            | AppEvent::SessionRenamed { .. }
+            | AppEvent::ResumeChecked(_)
+            | AppEvent::Issues { .. }
+            | AppEvent::Meta(_)
+            | AppEvent::Branches { .. }
+            | AppEvent::FetchFailed(_)
+            | AppEvent::Notify(..)
+            | AppEvent::UpdateChecked(_)
+            | AppEvent::WorktreeAdded { .. }
+            | AppEvent::WorktreeCreateEnded { .. }
+            | AppEvent::WorktreeRenameAborted { .. }
+            | AppEvent::WorktreeRenamed { .. }
+            | AppEvent::WorktreeBranchRenamed { .. }
+            | AppEvent::WorktreeRemoveResult { .. }
+            | AppEvent::ReloadDetail => false,
+        }
+    }
+}
+
 /// Clonable handle used by background tasks to push events back to the loop.
 #[derive(Clone)]
 pub struct EventTx(UnboundedSender<AppEvent>);
@@ -244,7 +297,6 @@ impl EventTx {
     }
 }
 
-/// Create the channel and start the input reader and tick timer.
 /// A bare channel for tests: no stdin-polling reader thread, no tick task.
 /// [`start`] spawns both, and every test fixture that called it added another
 /// detached thread competing for the test binary's stdin.
@@ -254,6 +306,7 @@ pub fn test_channel() -> (EventTx, UnboundedReceiver<AppEvent>) {
     (EventTx(tx), rx)
 }
 
+/// Create the channel and start the input reader and tick timer.
 pub fn start() -> (EventTx, UnboundedReceiver<AppEvent>) {
     let (tx, rx) = unbounded_channel::<AppEvent>();
 

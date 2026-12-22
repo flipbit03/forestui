@@ -39,6 +39,13 @@ async fn load_branches(tx: EventTx, path: String, repo_id: Uuid, target: BranchT
 }
 
 impl App {
+    pub(super) fn fold_fetch_failed(&mut self, error: String) {
+        if let Some(Modal::CreateFromIssue(modal)) = self.modals.last_mut() {
+            modal.fetch_failed();
+        }
+        self.notify(format!("Fetch failed: {error}"), Severity::Error);
+    }
+
     // ------------------------------------------------------------------- modals
 
     pub(super) fn handle_modal_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
@@ -1378,5 +1385,241 @@ impl Drop for CreateEnded {
         self.tx.send(AppEvent::WorktreeCreateEnded {
             repo_id: self.repo_id,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::{
+        a_live_elsewhere, a_live_window, a_session, app_with_fixture, key,
+    };
+    use ratatui::crossterm::event::KeyCode;
+
+    #[tokio::test]
+    async fn delete_asks_for_confirmation_first() {
+        let (_dir, mut app) = app_with_fixture();
+        app.handle_key(key(KeyCode::Down));
+        let worktree_id = app
+            .state
+            .selection
+            .worktree_id()
+            .expect("worktree selected");
+
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(matches!(app.modals.last(), Some(Modal::Confirm(_))));
+        // Still there: nothing is destroyed before the user says yes.
+        assert!(app.state.find_worktree(worktree_id).is_some());
+
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.modals.is_empty());
+        // Still there: the entry leaves state only when git reports success.
+        assert!(app.state.find_worktree(worktree_id).is_some());
+
+        app.handle_event(AppEvent::WorktreeRemoveResult {
+            worktree_id,
+            outcome: Ok(git::RemoveOutcome::Removed),
+        });
+        assert!(app.state.find_worktree(worktree_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn archive_toggle_moves_the_worktree_out_of_the_active_list() {
+        let (_dir, mut app) = app_with_fixture();
+        app.handle_key(key(KeyCode::Down));
+        let worktree_id = app
+            .state
+            .selection
+            .worktree_id()
+            .expect("worktree selected");
+
+        app.handle_key(key(KeyCode::Char('h')));
+        let (_repo, worktree) = app.state.find_worktree(worktree_id).expect("still tracked");
+        assert!(worktree.is_archived);
+        assert_eq!(
+            app.rows.len(),
+            2,
+            "one repo + one remaining active worktree"
+        );
+    }
+
+    /// Resuming a session that is *running* must guard: an offer to switch
+    /// when it sits in one of our windows, a refusal when it runs somewhere
+    /// forestui will not take the user. A session with no live entry resumes
+    /// freely here (outside tests it is checked first-hand on the way).
+    ///
+    /// Exercised through `guard_open_session` directly, never through
+    /// `run_action(Resume…)`: the resume path really launches windows, and a
+    /// test binary inherits the developer's own `TMUX_PANE` — an earlier
+    /// version of this test opened a real window in a real tmux session.
+    /// The `cfg!(test)` gate in `services::tmux` now makes that impossible,
+    /// and this test stays off the launch path anyway.
+    #[tokio::test]
+    async fn resuming_an_open_session_offers_its_window_instead() {
+        let (_dir, mut app) = app_with_fixture();
+        let path = app.state.selected_path().expect("a selection");
+        app.sessions = Some(vec![a_session("one")]);
+        app.handle_event(AppEvent::LiveSessions {
+            sessions: Some(vec![a_live_window("one")]),
+        });
+
+        assert!(app.guard_open_session(0, &path, false, None));
+
+        let Some(crate::modal::Modal::Confirm(confirm)) = app.modals.last() else {
+            panic!("the guard did not open a dialog: {:?}", app.modals.last());
+        };
+        assert!(matches!(
+            confirm.action,
+            crate::modal::ConfirmAction::SwitchToWindow { .. }
+        ));
+        assert!(confirm.message.contains("claude:demo:wt"));
+
+        // Live elsewhere: nothing to offer and nothing to confirm — the
+        // guard refuses, and no second Claude starts on the conversation.
+        app.modals.clear();
+        app.handle_event(AppEvent::LiveSessions {
+            sessions: Some(vec![a_live_elsewhere("one", 4242)]),
+        });
+        assert!(app.guard_open_session(0, &path, true, None));
+        assert!(app.modals.is_empty(), "no dialog: {:?}", app.modals.last());
+        assert!(
+            app.notifications
+                .iter()
+                .any(|n| n.text.contains("live elsewhere") && n.text.contains("4242")),
+            "the refusal is said"
+        );
+
+        // No live entry at all: the guard declines and the resume may run.
+        app.modals.clear();
+        app.handle_event(AppEvent::LiveSessions {
+            sessions: Some(Vec::new()),
+        });
+        assert!(!app.guard_open_session(0, &path, false, None));
+        assert!(app.modals.is_empty(), "a free session must not guard");
+    }
+
+    /// Deleting a session asks first and really deletes after — and refuses
+    /// outright while a window holds the transcript open.
+    #[tokio::test]
+    async fn deleting_a_session_confirms_then_folds_the_result() {
+        let (_dir, mut app) = app_with_fixture();
+        let path = app.state.selected_path().expect("a selection");
+        app.meta.path = path.clone();
+        app.sessions = Some(vec![a_session("one")]);
+        app.state.toggle_pin(&path, "one");
+
+        // Open in a window: refused with a warning, no dialog.
+        app.live_sessions.insert("one".into(), a_live_window("one"));
+        app.run_action(Action::DeleteSession(0));
+        assert!(app.modals.is_empty(), "a live session must not confirm");
+        assert!(
+            app.notifications
+                .iter()
+                .any(|n| n.text.contains("close it first"))
+        );
+
+        // Not open: the confirm carries the session, and the fold removes the
+        // card, drops the pin and announces.
+        app.live_sessions.clear();
+        app.run_action(Action::DeleteSession(0));
+        let Some(crate::modal::Modal::Confirm(confirm)) = app.modals.last() else {
+            panic!("no confirmation dialog");
+        };
+        assert!(matches!(
+            confirm.action,
+            crate::modal::ConfirmAction::DeleteClaudeSession { .. }
+        ));
+
+        app.handle_event(AppEvent::SessionDeleted {
+            path: path.clone(),
+            session_id: "one".into(),
+            title: "session one".into(),
+            result: Ok(()),
+        });
+        assert!(app.sessions.as_ref().is_some_and(Vec::is_empty));
+        assert!(!app.state.is_pinned(&path, "one"), "the pin outlived it");
+        assert!(
+            app.notifications
+                .iter()
+                .any(|n| n.text.contains("Deleted session"))
+        );
+
+        // A failed delete keeps the card and says why.
+        app.sessions = Some(vec![a_session("two")]);
+        app.handle_event(AppEvent::SessionDeleted {
+            path,
+            session_id: "two".into(),
+            title: "session two".into(),
+            result: Err("permission denied".into()),
+        });
+        assert_eq!(app.sessions.as_ref().map(Vec::len), Some(1));
+        assert!(
+            app.notifications
+                .iter()
+                .any(|n| n.text.contains("permission denied"))
+        );
+    }
+
+    /// The rename dialog continues the name that already exists, the way
+    /// tmux's own rename prompt does: the window's name for a live session,
+    /// the card's shown title otherwise — never an empty field on a session
+    /// that visibly has a name.
+    #[tokio::test]
+    async fn the_rename_dialog_seeds_with_the_current_name() {
+        let (_dir, mut app) = app_with_fixture();
+        let path = app.state.selected_path().expect("a selection");
+        app.meta.path = path.clone();
+
+        // Unnamed session: the shown title is its first prompt.
+        app.sessions = Some(vec![a_session("one")]);
+        app.run_action(Action::RenameSession(0));
+        let Some(crate::modal::Modal::RenameSession(modal)) = app.modals.last() else {
+            panic!("no rename dialog");
+        };
+        assert_eq!(modal.name.value(), "session one");
+        app.modals.clear();
+
+        // A chosen name outranks the fallback title.
+        app.sessions.as_mut().unwrap()[0].custom_title = Some("chosen name".into());
+        app.run_action(Action::RenameSession(0));
+        let Some(crate::modal::Modal::RenameSession(modal)) = app.modals.last() else {
+            panic!("no rename dialog");
+        };
+        assert_eq!(modal.name.value(), "chosen name");
+        app.modals.clear();
+
+        // Live: the window's name is the truest form of the current name.
+        app.live_sessions.insert("one".into(), a_live_window("one"));
+        app.run_action(Action::RenameSession(0));
+        let Some(crate::modal::Modal::RenameSession(modal)) = app.modals.last() else {
+            panic!("no rename dialog");
+        };
+        assert_eq!(modal.name.value(), "claude:demo:wt");
+        app.modals.clear();
+
+        // An over-long fallback title is clipped to what typing could produce.
+        app.live_sessions.clear();
+        app.sessions.as_mut().unwrap()[0].custom_title = None;
+        app.sessions.as_mut().unwrap()[0].title = "x".repeat(100);
+        app.run_action(Action::RenameSession(0));
+        let Some(crate::modal::Modal::RenameSession(modal)) = app.modals.last() else {
+            panic!("no rename dialog");
+        };
+        assert_eq!(
+            modal.name.value().chars().count(),
+            crate::modal::MAX_SESSION_NAME_LENGTH
+        );
+    }
+
+    #[tokio::test]
+    async fn actions_refuse_to_run_against_a_missing_directory() {
+        let (_dir, mut app) = app_with_fixture();
+        app.handle_key(key(KeyCode::Down));
+
+        // The fixture never creates the worktree directories on disk.
+        app.run_action(Action::Terminal);
+        assert_eq!(app.notifications.len(), 1);
+        assert!(app.notifications[0].text.contains("no longer exists"));
+        assert_eq!(app.notifications[0].severity, Severity::Error);
     }
 }

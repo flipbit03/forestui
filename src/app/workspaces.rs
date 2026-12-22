@@ -49,6 +49,14 @@ pub fn count_line(count: usize) -> String {
 }
 
 impl App {
+    pub(super) fn fold_workspace_scan_failed(&mut self, id: Uuid) {
+        self.workspace_scans_in_flight.remove(&id);
+        // A change asked for since still gets its look.
+        if self.workspace_rescan.remove(&id) {
+            self.scan_workspace(id);
+        }
+    }
+
     /// Track a new workspace and select it.
     pub(super) fn add_workspace(&mut self, path: String, name: String) {
         let workspace = Workspace::new(name.trim().to_string(), path);
