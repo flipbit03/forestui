@@ -175,6 +175,11 @@ pub struct Agents {
 }
 
 impl Agents {
+    #[cfg(test)]
+    pub fn tag(&self, window: &str) -> Option<&str> {
+        self.tags.get(window).map(String::as_str)
+    }
+
     /// Bytes waiting for forestui's own terminal.
     pub fn take_terminal_output(&mut self) -> String {
         std::mem::take(&mut self.terminal_out)
@@ -193,6 +198,19 @@ impl Agents {
 /// forestui's own pane, which every tmux target here resolves from.
 fn own_pane() -> Option<String> {
     std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty())
+}
+
+/// Attach to tmux and ask which window forestui's own pane is in. Blocks on
+/// `tmux` processes and on a reply.
+fn open_connection(tx: &crate::event::EventTx, pane: &str) -> Option<(u64, Option<String>)> {
+    let tx = tx.clone();
+    let generation = tmux_control::connect(pane, move |notice| {
+        tx.send(AppEvent::Agents(AgentEvent::Tmux(notice)));
+    })?;
+    let window = tmux_control::run(&["display-message", "-p", "-t", pane, "#{window_id}"])
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    Some((generation, window))
 }
 
 fn send(args: &[String]) {
@@ -220,14 +238,30 @@ impl App {
     }
 
     fn agents_connect(&mut self) {
+        if let Some(pane) = own_pane() {
+            let connected = open_connection(&self.tx, &pane);
+            self.agents_connected(connected);
+        }
+    }
+
+    /// The same once the app is running, where nothing may wait for tmux. A
+    /// plain thread: a `tmux` process that hangs must not hold up the exit, as
+    /// a blocking task of the runtime would.
+    fn agents_reconnect(&self) {
+        if let Some(pane) = own_pane() {
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let connected = open_connection(&tx, &pane);
+                tx.send(AppEvent::Agents(AgentEvent::Connected(connected)));
+            });
+        }
+    }
+
+    fn agents_connected(&mut self, connected: Option<(u64, Option<String>)>) {
         let Some(pane) = own_pane() else {
             return;
         };
-        let tx = self.tx.clone();
-        let connected = tmux_control::connect(&pane, move |notice| {
-            tx.send(AppEvent::Agents(AgentEvent::Tmux(notice)));
-        });
-        let Some(generation) = connected else {
+        let Some((generation, own_window)) = connected else {
             // tmux would not start. Try again with backoff; until then every
             // tmux call answers as unreachable, as a failed process did.
             let delay = (self.agents.reconnect_delay * 2).clamp(RECONNECT_FIRST, RECONNECT_MAX);
@@ -240,10 +274,7 @@ impl App {
         agents.connected_at = Some(Instant::now());
         agents.reconnect_at = None;
         agents.own_pane = Some(pane.clone());
-        agents.own_window =
-            tmux_control::run(&["display-message", "-p", "-t", &pane, "#{window_id}"])
-                .map(|id| id.trim().to_string())
-                .filter(|id| !id.is_empty());
+        agents.own_window = own_window;
         // A new connection knows nothing of what the old one set; resending
         // everything is cheap and idempotent.
         agents.applied.clear();
@@ -290,6 +321,11 @@ impl App {
         self.agents_seed(&pane, generation);
         self.agents_refresh_view();
         self.request_live_scan();
+        // It can end before this ran, and its notice then named a connection
+        // nobody knew yet.
+        if tmux_control::ended() {
+            self.agents_notice(Notice::Exited { generation });
+        }
     }
 
     /// A window forestui just opened, with the tag it was stamped with:
@@ -301,6 +337,8 @@ impl App {
         self.agents
             .tagged_at
             .insert(window_id.to_string(), Instant::now());
+        // It may have closed again already, before anyone knew to drop its tag.
+        self.agents_check_windows();
         self.agents_sync();
         self.request_live_scan();
     }
@@ -401,6 +439,7 @@ impl App {
         match event {
             AgentEvent::Tick => self.agents_tick(),
             AgentEvent::Tmux(notice) => self.agents_notice(notice),
+            AgentEvent::Connected(connected) => self.agents_connected(connected),
             // Results read over a connection that has since ended describe a
             // tmux forestui no longer talks to (an empty view would make
             // every window "unseen"): dropped, and the in-flight flag stays
@@ -681,7 +720,7 @@ impl App {
             && Instant::now() >= at
         {
             self.agents.reconnect_at = None;
-            self.agents_connect();
+            self.agents_reconnect();
         }
 
         // Heartbeats are noticed by the folder watch (`app/watch.rs`). Only

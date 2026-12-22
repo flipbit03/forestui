@@ -18,6 +18,7 @@ mod sessions;
 mod sidebar;
 mod startup;
 pub(crate) mod watch;
+mod windows;
 mod workspaces;
 mod worktrees;
 
@@ -134,6 +135,8 @@ pub struct App {
     workspace_children: HashMap<Uuid, Vec<String>>,
     /// What forestui itself is changing about worktrees.
     worktrees: WorktreeChanges,
+    /// The user's window requests on their way to tmux.
+    windows: windows::WindowQueue,
     /// The sessions being resumed.
     resumes: Resumes,
     /// For the selected workspace: its resolved root, and the listed
@@ -155,8 +158,8 @@ pub struct App {
     /// The agent status engine: what every Claude session is doing, and what
     /// tmux and the panes show for it (see `app/agents.rs`).
     pub agents: agents::Agents,
-    /// Quit was requested while removals were in flight; honoured when the
-    /// last one folds. A second request quits immediately.
+    /// Quit was requested while a removal or a window was in flight; honoured
+    /// when the last one folds. A second request quits immediately.
     quit_pending: bool,
 
     /// What the last frame drew, for the mouse.
@@ -202,6 +205,7 @@ impl App {
     /// Build an app around explicit state instead of reading disk.
     pub fn with_state(tx: EventTx, state: AppState, settings: Settings) -> Self {
         let sidebar_width = settings.sidebar_width;
+        let windows = windows::WindowQueue::start(tx.clone());
         // The renderers read the active theme from the global; activate the
         // saved one before the first frame so launch never flashes the default.
         // `theme_name` carries the chosen slug — not `theme`, the inert
@@ -242,6 +246,7 @@ impl App {
             frame: Frame::default(),
             rename: RenameFields::default(),
             worktrees: WorktreeChanges::default(),
+            windows,
             resumes: Resumes::default(),
             live: Live::default(),
             collapsed: HashSet::new(),
@@ -268,19 +273,38 @@ impl App {
             .and_then(|status| status.title_suffix(compact))
     }
 
-    /// Quit, unless a removal is still in flight — quitting then would orphan
-    /// the git child: it finishes removing the tree on disk, but the result is
-    /// never folded, so the saved config keeps a phantom entry. A second
-    /// request forces the quit anyway.
+    /// Quit, unless something is still under way that quitting would cut
+    /// short. A second request forces the quit anyway.
+    ///
+    /// - A removal: quitting would orphan the git child. It finishes removing
+    ///   the tree on disk, but the result is never folded, so the saved config
+    ///   keeps a phantom entry.
+    /// - A window: what was asked for before the quit still happens, and an
+    ///   opened window gets its tag. Normally that is milliseconds.
     pub(super) fn request_quit(&mut self) {
-        if !self.worktrees.any_removing() || self.quit_pending {
-            self.should_quit = true;
+        let waiting_for = if self.worktrees.any_removing() {
+            "a worktree deletion"
         } else {
-            self.quit_pending = true;
+            "a tmux window"
+        };
+        if self.quit_pending {
+            self.should_quit = true;
+            return;
+        }
+        self.quit_pending = true;
+        self.quit_if_settled();
+        if !self.should_quit {
             self.notify(
-                "Waiting for a worktree deletion to finish — press again to force quit",
+                format!("Waiting for {waiting_for} to finish — press again to force quit"),
                 Severity::Information,
             );
+        }
+    }
+
+    /// Honour a pending quit once nothing holds it any more.
+    fn quit_if_settled(&mut self) {
+        if self.quit_pending && !self.worktrees.any_removing() && self.windows.is_idle() {
+            self.should_quit = true;
         }
     }
 
@@ -422,6 +446,7 @@ impl App {
             AppEvent::WorkspaceScanFailed { id } => self.fold_workspace_scan_failed(id),
             AppEvent::Fs(paths) => self.fold_fs(paths),
             AppEvent::ResumeChecked(check) => self.fold_resume_checked(*check),
+            AppEvent::WindowDone(outcome) => self.fold_window_done(outcome),
             AppEvent::FsLost(reason) => self.fold_fs_lost(reason),
             AppEvent::WatchPlan(plan, resync) => self.fold_watch_plan(*plan, resync),
             AppEvent::GitCommonDir { repo_id, dir } => self.fold_git_common_dir(repo_id, dir),

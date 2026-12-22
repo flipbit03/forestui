@@ -14,6 +14,7 @@ use crate::modal::{
 };
 use crate::modal::{IntegrationAction, ModalOutcome};
 use crate::models::{CustomClaudeButton, Repository, Worktree};
+use crate::services::windows::{ClaudeRequest, WindowRequest};
 use crate::services::{claude_session, git, github, settings as settings_service, tmux};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -236,28 +237,7 @@ impl App {
             // tab rename takes, and the only safe one while Claude holds the
             // transcript open.
             Some(window_id) => {
-                let tx = self.tx.clone();
-                let shown = name.clone();
-                tokio::spawn(async move {
-                    let renamed = tokio::task::spawn_blocking(move || {
-                        let renamed = tmux::rename_window_by_id(&window_id, &name);
-                        // The badge on screen names the window; refresh it in
-                        // the same breath so it does not spend the next sweep
-                        // interval telling the user the name they just changed.
-                        (renamed, crate::services::live::snapshot_checked())
-                    })
-                    .await
-                    .ok();
-                    match renamed {
-                        Some((true, sessions)) => {
-                            tx.info(format!(
-                                "Window renamed to '{shown}' — the session follows on its next prompt"
-                            ));
-                            tx.send(AppEvent::LiveSessions { sessions });
-                        }
-                        _ => tx.error("Could not rename the window"),
-                    }
-                });
+                self.request_window(WindowRequest::Rename { window_id, name });
             }
             // Stopped: append the same record `/rename` writes, then re-read
             // the transcript so the card shows the new name in the same fold
@@ -363,14 +343,11 @@ impl App {
                 window_id,
                 window_name,
             } => {
-                if tmux::select_window(&window_id) {
-                    self.notify(format!("Switched to {window_name}"), Severity::Information);
-                } else {
-                    // The window closed between the scan and the click; the
-                    // next sweep drops its badge.
-                    self.notify(format!("Window {window_name} is gone"), Severity::Warning);
-                    self.request_live_scan();
-                }
+                self.request_window(WindowRequest::Select {
+                    window_id,
+                    name: window_name,
+                    announce: true,
+                });
             }
         }
     }
@@ -843,25 +820,24 @@ impl App {
                 }
             }
             Action::GoToTab { window_id, .. } => {
-                if !tmux::select_window(&window_id) {
-                    // The window closed between the scan and the click; the
-                    // next scan redraws the card.
-                    let name = self
-                        .live
-                        .sessions
-                        .values()
-                        .flat_map(|live| live.copies())
-                        .find_map(|copy| match copy.place {
-                            crate::services::live::LivePlace::Window {
-                                window_id: id,
-                                window_name,
-                            } if id == window_id => Some(window_name),
-                            _ => None,
-                        })
-                        .unwrap_or(window_id);
-                    self.notify(format!("Window {name} is gone"), Severity::Warning);
-                    self.request_live_scan();
-                }
+                let name = self
+                    .live
+                    .sessions
+                    .values()
+                    .flat_map(|live| live.copies())
+                    .find_map(|copy| match copy.place {
+                        crate::services::live::LivePlace::Window {
+                            window_id: id,
+                            window_name,
+                        } if id == window_id => Some(window_name),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| window_id.clone());
+                self.request_window(WindowRequest::Select {
+                    window_id,
+                    name,
+                    announce: false,
+                });
             }
             // Drawn disabled, so never reached through a click or Enter.
             Action::LiveElsewhere(_) => {}
@@ -1003,68 +979,29 @@ impl App {
 
     fn open_in_editor(&mut self, path: &str) {
         let editor = self.settings.default_editor.clone();
-
         if tmux::is_inside_tmux() && tmux::is_tui_editor(&editor) {
-            let name = self.state.tmux_window_name(path);
-            match tmux::create_editor_window(&name, path, &editor) {
-                Some(tmux::EditorWindow::Opened(window_id, window_name)) => {
-                    self.agents_track_window(&window_id, tmux::WindowKind::Edit.as_str());
-                    self.notify(
-                        format!("Opened {editor} in {window_name}"),
-                        Severity::Information,
-                    );
-                    return;
-                }
-                Some(tmux::EditorWindow::Reused) => return,
-                // Starting the editor again, outside tmux, would put a
-                // second editor on the same files where nobody can see it.
-                Some(tmux::EditorWindow::Unreachable) => {
-                    self.notify("Could not switch to the editor window", Severity::Error);
-                    return;
-                }
-                None => {}
-            }
-        }
-
-        // GUI editor, or not inside tmux: spawn it detached.
-        let mut parts = editor.split_whitespace();
-        let Some(program) = parts.next() else {
-            return;
-        };
-        let args: Vec<&str> = parts.collect();
-        match std::process::Command::new(program)
-            .args(&args)
-            .arg(path)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(_) => self.notify(format!("Opened in {program}"), Severity::Information),
-            Err(_) => self.notify(format!("Editor '{editor}' not found"), Severity::Error),
+            self.request_window(WindowRequest::Editor {
+                name: self.state.tmux_window_name(path),
+                path: path.to_string(),
+                editor,
+            });
+        } else {
+            self.spawn_editor(&editor, path);
         }
     }
 
     fn open_in_terminal(&mut self, path: &str) {
-        let name = self.state.tmux_window_name(path);
-        if let Some((window_id, window_name)) = tmux::create_shell_window(&name, path) {
-            self.agents_track_window(&window_id, tmux::WindowKind::Term.as_str());
-            self.notify(
-                format!("Opened terminal in {window_name}"),
-                Severity::Information,
-            );
-        } else {
-            self.notify("Failed to create terminal window", Severity::Error);
-        }
+        self.request_window(WindowRequest::Terminal {
+            name: self.state.tmux_window_name(path),
+            path: path.to_string(),
+        });
     }
 
     fn open_in_file_manager(&mut self, path: &str) {
-        let name = self.state.tmux_window_name(path);
-        if let Some((window_id, window_name)) = tmux::create_mc_window(&name, path) {
-            self.agents_track_window(&window_id, tmux::WindowKind::Files.as_str());
-            self.notify(format!("Opened mc in {window_name}"), Severity::Information);
-        } else {
-            self.notify("Failed to create mc window", Severity::Error);
-        }
+        self.request_window(WindowRequest::Files {
+            name: self.state.tmux_window_name(path),
+            path: path.to_string(),
+        });
     }
 
     fn start_claude(
@@ -1079,49 +1016,20 @@ impl App {
         // live map had already dropped, too), holds off a second one of the
         // same session until the new Claude has had time to report.
         if let Some(id) = resume_session_id {
-            self.resumes.hold(id);
+            self.resumes.begin_open(id);
         }
-        let opening_name =
-            tmux::opening_window_name(seed_name.as_deref(), &self.state.tmux_window_name(path));
-        let launch = tmux::ClaudeLaunch {
-            resume_session_id,
+        self.request_window(WindowRequest::Claude(ClaudeRequest {
+            name: tmux::opening_window_name(
+                seed_name.as_deref(),
+                &self.state.tmux_window_name(path),
+            ),
+            path: path.to_string(),
+            resume: resume_session_id.map(str::to_string),
             yolo,
-            custom_command: custom.as_ref().map(|b| b.command.as_str()),
-            custom_prefix: custom.as_ref().map(|b| b.prefix.as_str()),
+            custom,
             remote_control: self.settings.remote_control
                 && crate::services::claude_cli::remote_control_supported(),
-        };
-        let window = tmux::create_claude_window(&opening_name, path, launch);
-
-        match window {
-            Some((window_id, window_name)) => {
-                // Dress the window now, before the live scan can see Claude
-                // running in it: its tag and tab format are in place from
-                // the first frame.
-                self.agents_track_window(&window_id, launch.tag());
-                let verb = if resume_session_id.is_some() {
-                    "Resuming"
-                } else {
-                    "Started"
-                };
-                let label = match (&custom, yolo) {
-                    (Some(button), _) => format!(" ({})", button.label),
-                    (None, true) => " (YOLO)".to_string(),
-                    (None, false) => String::new(),
-                };
-                self.notify(
-                    format!("{verb} Claude{label} in {window_name}"),
-                    Severity::Information,
-                );
-            }
-            None => {
-                // Nothing started: a retry must not be told "already resuming".
-                if let Some(id) = resume_session_id {
-                    self.resumes.release(id);
-                }
-                self.notify("Failed to create Claude window", Severity::Error);
-            }
-        }
+        }));
     }
 
     pub(super) fn submit_rename(&mut self, field: Field) {

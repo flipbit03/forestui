@@ -162,9 +162,7 @@ impl App {
     ) {
         self.worktrees.end_removal(&worktree_id);
         // A quit that waited on this removal can go through now.
-        if self.quit_pending && !self.worktrees.any_removing() {
-            self.should_quit = true;
-        }
+        self.quit_if_settled();
         // The entry may have been removed by other means while git ran.
         let Some((_, worktree)) = self.state.find_worktree(worktree_id) else {
             return;

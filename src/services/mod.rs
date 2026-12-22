@@ -14,3 +14,4 @@ pub mod tmux_control;
 pub mod tmux_status;
 pub mod tmux_view;
 pub mod watch_plan;
+pub mod windows;

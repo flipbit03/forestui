@@ -34,7 +34,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -62,8 +62,19 @@ pub enum Notice {
     Exited { generation: u64 },
 }
 
+/// A reply as tmux words it: the output, or its error message.
 type Reply = Result<Vec<String>, String>;
-type Waiter = Option<mpsc::Sender<Reply>>;
+type Waiter = Option<mpsc::Sender<Result<Vec<String>, Failure>>>;
+
+/// Why a command has no output to give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// It did nothing: tmux reported an error, or could not be reached.
+    Refused,
+    /// It was sent and nothing came back in time. tmux may have done it, or
+    /// may still.
+    NoAnswer,
+}
 
 /// How long an ordinary call waits for its reply. tmux answers in
 /// milliseconds; this only bounds a server that has stopped reading.
@@ -88,17 +99,16 @@ static OWN_CLIENT_PID: AtomicU32 = AtomicU32::new(0);
 
 /// One live connection.
 pub struct Control {
-    inner: Mutex<Inner>,
+    child: Child,
+    /// Commands for the thread that writes them, one line each. A tmux that
+    /// stopped reading fills the pipe, and a write to it then blocks for as
+    /// long as that lasts — which must be nobody's problem but that thread's.
+    commands: mpsc::Sender<String>,
     pending: Arc<Mutex<VecDeque<Waiter>>>,
     /// Set by the reader once tmux's output ended, under the `pending` lock:
     /// a command written after that would wait out its whole timeout for a
     /// reply nobody will ever deliver.
     dead: Arc<AtomicBool>,
-}
-
-struct Inner {
-    stdin: ChildStdin,
-    child: Child,
 }
 
 fn current_cell() -> &'static RwLock<Option<Arc<Control>>> {
@@ -251,6 +261,12 @@ pub fn connected() -> bool {
     current().is_some()
 }
 
+/// Whether the current connection has already ended. Its [`Notice::Exited`]
+/// may have come before anyone knew its generation.
+pub fn ended() -> bool {
+    current().is_some_and(|control| control.dead.load(Ordering::SeqCst))
+}
+
 fn current() -> Option<Arc<Control>> {
     current_cell().read().ok().and_then(|c| c.clone())
 }
@@ -265,17 +281,26 @@ pub fn run(args: &[&str]) -> Option<String> {
 /// [`run`] with an explicit wait, for the exit path, which must not hang on
 /// a server that stopped answering.
 pub fn run_within(args: &[&str], timeout: Duration) -> Option<String> {
+    ask_within(args, timeout).ok()
+}
+
+/// [`run`], saying why there is no output.
+pub fn ask(args: &[&str]) -> Result<String, Failure> {
+    ask_within(args, REPLY_TIMEOUT)
+}
+
+fn ask_within(args: &[&str], timeout: Duration) -> Result<String, Failure> {
     if legacy() {
-        return run_process(args);
+        return run_process(args).ok_or(Failure::Refused);
     }
     let timeout = if SHUTTING_DOWN.load(Ordering::SeqCst) {
         timeout.min(SHUTDOWN_TIMEOUT)
     } else {
         timeout
     };
-    let control = current()?;
-    let lines = control.query(&command_line(args), timeout).ok()?;
-    Some(join_output(&lines))
+    let control = current().ok_or(Failure::Refused)?;
+    let lines = control.query(&command_line(args), timeout)?;
+    Ok(join_output(&lines))
 }
 
 /// Run one tmux command without waiting for its reply. For the steady
@@ -348,13 +373,23 @@ impl Control {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let stdin = child.stdin.take()?;
+        let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
         OWN_CLIENT_PID.store(child.id(), Ordering::SeqCst);
         let pending: Arc<Mutex<VecDeque<Waiter>>> = Arc::default();
         let reader_pending = pending.clone();
         let dead = Arc::new(AtomicBool::new(false));
         let reader_dead = dead.clone();
+        let (commands, queued) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for command in queued {
+                // A broken pipe is a tmux that is gone: the reader sees its
+                // output end and releases whoever is waiting.
+                if writeln!(stdin, "{command}").is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        });
         std::thread::spawn(move || {
             let mut parser = Parser::default();
             let mut reader = BufReader::new(stdout);
@@ -372,7 +407,7 @@ impl Control {
                     Some(Parsed::Reply(reply)) => {
                         let waiter = reader_pending.lock().ok().and_then(|mut q| q.pop_front());
                         if let Some(Some(waiter)) = waiter {
-                            let _ = waiter.send(reply);
+                            let _ = waiter.send(reply.map_err(|_| Failure::Refused));
                         }
                     }
                     // `%exit` is followed by end of output; the one exit
@@ -388,23 +423,23 @@ impl Control {
             if let Ok(mut queue) = reader_pending.lock() {
                 reader_dead.store(true, Ordering::SeqCst);
                 for waiter in queue.drain(..).flatten() {
-                    let _ = waiter.send(Err("tmux control client ended".into()));
+                    let _ = waiter.send(Err(Failure::NoAnswer));
                 }
             }
             on_notice(Notice::Exited { generation });
         });
         Some(Arc::new(Control {
-            inner: Mutex::new(Inner { stdin, child }),
+            child,
+            commands,
             pending,
             dead,
         }))
     }
 
-    fn query(&self, command: &str, timeout: Duration) -> Reply {
+    fn query(&self, command: &str, timeout: Duration) -> Result<Vec<String>, Failure> {
         let (tx, rx) = mpsc::channel();
         self.write(command, Some(tx));
-        rx.recv_timeout(timeout)
-            .unwrap_or_else(|_| Err("tmux did not answer".into()))
+        rx.recv_timeout(timeout).unwrap_or(Err(Failure::NoAnswer))
     }
 
     fn write(&self, command: &str, waiter: Waiter) {
@@ -415,33 +450,25 @@ impl Control {
             .chars()
             .filter(|c| *c != '\n' && *c != '\r')
             .collect();
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
-        };
-        // Queue and write under one lock, so the queue's order is the pipe's.
+        // Both queues under one lock, so the replies' order is the pipe's.
         let Ok(mut queue) = self.pending.lock() else {
             return;
         };
         if self.dead.load(Ordering::SeqCst) {
             if let Some(waiter) = waiter {
-                let _ = waiter.send(Err("tmux control client ended".into()));
+                let _ = waiter.send(Err(Failure::Refused));
             }
             return;
         }
-        if writeln!(inner.stdin, "{command}").is_ok() && inner.stdin.flush().is_ok() {
-            queue.push_back(waiter);
-        } else if let Some(waiter) = waiter {
-            let _ = waiter.send(Err("tmux control client is gone".into()));
-        }
+        queue.push_back(waiter);
+        let _ = self.commands.send(command);
     }
 }
 
 impl Drop for Control {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            let _ = inner.child.kill();
-            let _ = inner.child.wait();
-        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

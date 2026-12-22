@@ -886,10 +886,20 @@ fn our_panes() -> Option<Vec<Pane>> {
     if !tmux::is_inside_tmux() {
         return Some(Vec::new());
     }
+    let _windows = hold_window_scans();
     tmux::list_session_panes(
         "#{pane_id}\t#{pane_pid}\t#{window_id}\t#{window_index}\t#{@claude_session_id}\t#{window_name}",
     )
     .map(|out| parse_panes(&out))
+}
+
+/// Keep the scans from listing windows while the guard lives. Whoever opens a
+/// window holds it until its tag is on the way to the main loop: a scan showing
+/// the window first would have its tab drawn untagged for a moment.
+pub fn hold_window_scans() -> std::sync::MutexGuard<'static, ()> {
+    static WINDOWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // It guards no data, so a panic elsewhere leaves nothing half done.
+    WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Pure form of [`our_panes`]' parse. The window name goes last: it is the

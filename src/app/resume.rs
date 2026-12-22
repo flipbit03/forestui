@@ -6,6 +6,15 @@ use crate::services::live::LiveSession;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// Its window is still being opened. However long tmux takes, nothing but
+    /// its answer ends this.
+    Opening,
+    /// Its window was opened then, or may have been.
+    Since(Instant),
+}
+
 /// The resumes under way. A session is shut to a second Resume first by its
 /// *check* ("does a process already run it?"), then, once its Claude was
 /// started, by a *hold*.
@@ -19,7 +28,7 @@ pub(super) struct Resumes {
     /// conversation. A hold ends when a live scan shows the session (the
     /// card's Go to tab takes over), or at [`RESUME_GAP`] at the latest — a
     /// Claude that never came up frees it.
-    holds: HashMap<String, Instant>,
+    holds: HashMap<String, Hold>,
     /// Where a held session was last seen before its resume (`LivePlace::
     /// key`): a scan already in flight may still show it there, and that
     /// sighting must not release the hold.
@@ -30,7 +39,10 @@ impl Resumes {
     /// Whether a Resume of this session was just checked or started. Holds
     /// past the gap say nothing any more and are dropped here.
     pub fn is_opening(&mut self, session_id: &str) -> bool {
-        self.holds.retain(|_, at| at.elapsed() < RESUME_GAP);
+        self.holds.retain(|_, hold| match hold {
+            Hold::Opening => true,
+            Hold::Since(at) => at.elapsed() < RESUME_GAP,
+        });
         self.is_held(session_id) || self.checks.contains(session_id)
     }
 
@@ -46,9 +58,15 @@ impl Resumes {
         self.checks.remove(session_id);
     }
 
-    /// Hold the session: its Claude is being started now.
+    /// Hold the session: a window for its Claude was just asked for.
+    pub fn begin_open(&mut self, session_id: &str) {
+        self.holds.insert(session_id.to_string(), Hold::Opening);
+    }
+
+    /// The window is there, or may be: from now on the live map can take over.
     pub fn hold(&mut self, session_id: &str) {
-        self.holds.insert(session_id.to_string(), Instant::now());
+        self.holds
+            .insert(session_id.to_string(), Hold::Since(Instant::now()));
     }
 
     /// Nothing was started after all: a retry must go through at once.
@@ -68,8 +86,10 @@ impl Resumes {
     /// one.
     pub fn settle(&mut self, live: &HashMap<String, LiveSession>) {
         let stale = &self.stale_places;
-        self.holds.retain(|id, _| match live.get(id) {
+        self.holds.retain(|id, hold| match live.get(id) {
             None => true,
+            // Whatever the map shows, it is not the window still to come.
+            _ if *hold == Hold::Opening => true,
             Some(live) => stale.get(id) == Some(&live.place.key()),
         });
         let holds = &self.holds;

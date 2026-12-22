@@ -24,6 +24,9 @@ use uuid::Uuid;
 pub enum AgentEvent {
     /// The engine's own 50ms clock (see [`start`]).
     Tick,
+    /// The control connection was made anew, or not: its generation, and the
+    /// window forestui's pane is in.
+    Connected(Option<(u64, Option<String>)>),
     /// Something tmux pushed over the control connection.
     Tmux(Notice),
     /// Who is looking at what, freshly read — on the connection with this
@@ -247,6 +250,9 @@ pub enum AppEvent {
         worktree_id: Uuid,
         outcome: Result<crate::services::git::RemoveOutcome, String>,
     },
+    /// The oldest of the user's window requests was carried out, or not
+    /// (`app/windows.rs`).
+    WindowDone(crate::services::windows::WindowOutcome),
     /// Reload the detail pane only.
     ReloadDetail,
     /// The agent status engine's background results and tmux's own events.
@@ -289,6 +295,7 @@ impl AppEvent {
             | AppEvent::SessionDeleted { .. }
             | AppEvent::SessionRenamed { .. }
             | AppEvent::ResumeChecked(_)
+            | AppEvent::WindowDone(_)
             | AppEvent::Issues { .. }
             | AppEvent::Meta(_)
             | AppEvent::Branches { .. }
