@@ -16,7 +16,9 @@
 //! - **Claude's own registry** — `<claude config>/sessions/<pid>.json`, which
 //!   Claude Code keeps for every interactive session, plugin or not. Read
 //!   defensively (it is Claude's undocumented format, and never written or
-//!   swept here); its `status` is only busy or idle.
+//!   swept here); its `status` says whether the session is busy, waiting for
+//!   the user, or free. How it and the heartbeat make one state is
+//!   [`crate::services::live_state`].
 //! - **Window stamps** (`@claude_session_id`) — the last resort, naming the
 //!   session of a claude process found in a forestui window that neither
 //!   record covers (no plugin, a Claude too old to keep a registry).
@@ -31,6 +33,7 @@
 //! are both reported — that is a conversation about to fork.
 
 use crate::agent_status::AgentState;
+use crate::services::live_state::{self, Activity, Agent, Ask, ClaudeStatus, Details};
 use crate::services::tmux;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -78,8 +81,8 @@ pub struct LiveSession {
     pub session_id: String,
     /// Where the primary copy runs: in a forestui window if any copy is.
     pub place: LivePlace,
-    /// What the session was last reported doing — `Idle` with no report.
-    pub state: AgentState,
+    /// What the session is doing, by its last report and Claude's own record.
+    pub activity: Activity,
     /// Which report that was. Bumped on every hook, so a repeated word is
     /// still news (see [`crate::agent_status::Tracker::observe`]).
     pub seq: u64,
@@ -112,7 +115,7 @@ impl LiveSession {
         Self {
             session_id: session_id.into(),
             place,
-            state: AgentState::Idle,
+            activity: Activity::default(),
             seq: 0,
             cwd: String::new(),
             pane: String::new(),
@@ -160,6 +163,16 @@ pub struct Heartbeat {
     /// from a plugin too old to record it.
     #[serde(default)]
     pub proc_start: String,
+    /// Agents running now; none from a plugin too old to report them.
+    #[serde(default)]
+    pub agents: Vec<Agent>,
+    /// Commands left running in the background, as of the last turn's end.
+    #[serde(default)]
+    pub shells: usize,
+    #[serde(default)]
+    pub ask: Option<Ask>,
+    #[serde(default)]
+    pub error: String,
 }
 
 /// How old a heartbeat's `.tmp` sibling must be before a scan treats it as a
@@ -234,6 +247,10 @@ pub struct Record {
     /// When the record says its session started, ms since the epoch.
     pub started_ms: Option<u64>,
     pub state: AgentState,
+    /// What a heartbeat says beyond its state (empty from Claude's record).
+    pub details: Details,
+    /// Claude's own status and since when (none from a heartbeat).
+    pub status: Option<(ClaudeStatus, u64)>,
     pub seq: u64,
     pub cwd: String,
     /// The heartbeat file, for the sweep (none for Claude's own files).
@@ -322,7 +339,7 @@ pub fn resolve(
         pid: u32,
         session_id: String,
         written_ms: u64,
-        state: AgentState,
+        activity: Activity,
         seq: u64,
         cwd: String,
     }
@@ -346,6 +363,14 @@ pub fn resolve(
             .max_by_key(|r| r.written_ms)
             .copied()
             .unwrap_or(winner);
+        let activity = live_state::combine(
+            live_state::Reported {
+                state: detailed.state,
+                at: detailed.written_ms,
+                details: &detailed.details,
+            },
+            same.iter().find_map(|r| r.status),
+        );
         let cwd = same
             .iter()
             .map(|r| r.cwd.as_str())
@@ -356,7 +381,7 @@ pub fn resolve(
             pid: *pid,
             session_id: winner.session_id.clone(),
             written_ms: winner.written_ms,
-            state: detailed.state,
+            activity,
             seq: detailed.seq,
             cwd,
         });
@@ -386,7 +411,7 @@ pub fn resolve(
                         pid,
                         session_id: pane.stamp.clone(),
                         written_ms: 0,
-                        state: AgentState::Idle,
+                        activity: Activity::default(),
                         seq: 0,
                         cwd: String::new(),
                     });
@@ -460,7 +485,7 @@ pub fn resolve(
             Some(LiveSession {
                 session_id,
                 place: first.place,
-                state: claim.state,
+                activity: claim.activity,
                 seq: claim.seq,
                 cwd: claim.cwd,
                 pane: first.pane,
@@ -534,6 +559,13 @@ pub fn read_heartbeat_records(dir: &Path) -> Vec<Record> {
             start_key: (!beat.proc_start.is_empty()).then(|| beat.proc_start.clone()),
             started_ms: None,
             state: AgentState::parse(&beat.status),
+            details: Details {
+                agents: beat.agents,
+                commands: beat.shells,
+                ask: beat.ask,
+                error: beat.error,
+            },
+            status: None,
             seq: beat.seq,
             cwd: beat.cwd,
             session_id: beat.session_id,
@@ -635,10 +667,17 @@ fn claude_record(value: &serde_json::Value, mtime: u64) -> Option<Record> {
         None
     };
     let updated = number("updatedAt").or_else(|| number("statusUpdatedAt"));
-    let state = match value.get("status").and_then(serde_json::Value::as_str) {
-        Some("busy") => AgentState::Working,
-        _ => AgentState::Idle,
-    };
+    let status = value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|word| {
+            let waiting_for = value.get("waitingFor").and_then(|v| v.as_str());
+            ClaudeStatus::parse(word, waiting_for.unwrap_or_default())
+        })
+        .map(|status| {
+            let since = number("statusUpdatedAt").or(updated).unwrap_or(mtime);
+            (status, since)
+        });
     Some(Record {
         source: Source::Claude,
         pid,
@@ -648,7 +687,10 @@ fn claude_record(value: &serde_json::Value, mtime: u64) -> Option<Record> {
         written_ms: updated.unwrap_or(0).max(mtime),
         start_key: proc_start,
         started_ms: number("startedAt"),
-        state,
+        // The status says it all: see `live_state::combine`.
+        state: AgentState::Idle,
+        details: Details::default(),
+        status,
         // Claude bumps the time on every status change: as good a counter
         // as the plugin's `seq` for telling news from a repeat.
         seq: number("statusUpdatedAt").or(updated).unwrap_or(0),
@@ -1082,66 +1124,245 @@ mod tests {
 
     /// A missing directory is the common case (plugin not installed, nothing
     /// ever ran) and must be silence, not an error.
+    fn running(beat: &Heartbeat) -> Vec<&str> {
+        beat.agents.iter().map(|a| a.id.as_str()).collect()
+    }
+
+    /// The events a real session fired around two background subagents, one
+    /// stopped by the user: that one never reports its end.
+    #[cfg(unix)]
+    #[test]
+    fn the_script_tracks_running_agents() {
+        let Some(script) = Script::new() else {
+            return;
+        };
+        script.fire("UserPromptSubmit", "");
+        let start = |id: &str, kind: &str| {
+            script.fire(
+                "SubagentStart",
+                &format!(r#""agent_id":"{id}","agent_type":"{kind}""#),
+            )
+        };
+        let one = start("a1", "Explore");
+        assert_eq!(
+            (one.status.as_str(), running(&one)),
+            ("working", vec!["a1"])
+        );
+        let two = start("a2", "general-purpose");
+        assert_eq!(running(&two), ["a1", "a2"]);
+        assert_eq!(two.seq, one.seq, "an agent starting is not a new status");
+        assert_eq!(running(&start("a2", "general-purpose")), ["a1", "a2"]);
+        // Claude's own helpers have no type, and are not agents.
+        script.run(
+            "SubagentStop",
+            r#"{"session_id":"s","agent_id":"h1","agent_type":""}"#,
+            None,
+        );
+
+        let listed = |ids: &[(&str, &str)]| {
+            let items: Vec<String> = ids
+                .iter()
+                .map(|(id, kind)| {
+                    format!(
+                        r#"{{"id":"{id}","type":"{kind}","status":"running","agent_type":"x"}}"#
+                    )
+                })
+                .collect();
+            format!(r#""background_tasks":[{}]"#, items.join(","))
+        };
+        // The list decides: a1 is gone without a word, a3 was missed.
+        let list = listed(&[("a2", "subagent"), ("a3", "subagent"), ("sh", "shell")]);
+        let stop = script.fire("Stop", &list);
+        assert_eq!(stop.status, "done");
+        assert_eq!(running(&stop), ["a2", "a3"]);
+        assert_eq!(stop.shells, 1);
+        // An agent stopping is still in the list of its own event.
+        let gone = script.fire(
+            "SubagentStop",
+            &format!(r#""agent_id":"a2","agent_type":"x",{list}"#),
+        );
+        assert_eq!((gone.status.as_str(), running(&gone)), ("done", vec!["a3"]));
+        let end = script.fire("Stop", r#""background_tasks":[]"#);
+        assert_eq!((running(&end), end.shells), (vec![], 0));
+    }
+
+    /// A teammate is listed as running even while it idles, and under an id
+    /// of its own; a workflow's agents are not listed at all.
+    #[cfg(unix)]
+    #[test]
+    fn the_script_counts_teammates_and_workflow_agents_by_their_events() {
+        let Some(script) = Script::new() else {
+            return;
+        };
+        script.fire("UserPromptSubmit", "");
+        let bob = r#""agent_id":"abob-24af","agent_type":"bob""#;
+        let list = r#""background_tasks":[{"id":"t26","type":"teammate","status":"running"}]"#;
+        script.fire("SubagentStart", bob);
+        let working = script.fire("Stop", list);
+        assert_eq!(running(&working), ["abob-24af"]);
+        let idle = script.fire("SubagentStop", &format!("{bob},{list}"));
+        assert!(idle.agents.is_empty());
+        let later = script.fire("Stop", list);
+        assert!(later.agents.is_empty(), "an idle teammate is not running");
+
+        script.fire(
+            "SubagentStart",
+            r#""agent_id":"w1","agent_type":"workflow-subagent""#,
+        );
+        let flow = script.fire(
+            "Stop",
+            r#""background_tasks":[{"id":"wf","type":"workflow","status":"running","name":"nap"}]"#,
+        );
+        assert_eq!(running(&flow), ["wf", "w1"]);
+        let done = script.fire("Stop", r#""background_tasks":[]"#);
+        assert!(done.agents.is_empty());
+    }
+
+    /// What is asked, and by whom: the main conversation moving on closes its
+    /// own question, never a subagent's.
+    #[cfg(unix)]
+    #[test]
+    fn the_script_keeps_what_is_asked() {
+        let Some(script) = Script::new() else {
+            return;
+        };
+        script.fire("UserPromptSubmit", "");
+        let asked = script.fire(
+            "PermissionRequest",
+            "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"make \\\"a b\\\"\\n\\tcheck\",\"description\":\"d\"}",
+        );
+        let ask = asked.ask.expect("an ask");
+        assert_eq!(
+            (ask.kind.as_str(), ask.tool.as_str()),
+            ("permission", "Bash")
+        );
+        assert_eq!(ask.text, "make \"a b\" check", "one clean line");
+        assert!(ask.at > 1_700_000_000_000, "ms since the epoch: {}", ask.at);
+        let answered = script.fire("PostToolUse", r#""tool_name":"Bash""#);
+        assert_eq!((answered.status.as_str(), answered.ask), ("working", None));
+
+        let question = script.fire(
+            "PermissionRequest",
+            r#""tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which one?"}]}"#,
+        );
+        assert_eq!(question.status, "question");
+        assert_eq!(question.ask.unwrap().text, "Which one?");
+        let next = script.fire("UserPromptSubmit", "");
+        assert_eq!((next.status.as_str(), next.ask), ("working", None));
+
+        // A subagent asks, and the main turn ends meanwhile.
+        let agent = r#""agent_id":"a1","agent_type":"general-purpose""#;
+        let list = r#""background_tasks":[{"id":"a1","type":"subagent","status":"running","agent_type":"general-purpose"}]"#;
+        script.fire("SubagentStart", agent);
+        script.fire(
+            "PermissionRequest",
+            &format!(r#"{agent},"tool_name":"Bash","tool_input":{{"command":"ls"}}"#),
+        );
+        let still = script.fire("Stop", list);
+        assert_eq!(still.status, "permission");
+        assert_eq!(still.ask.unwrap().text, "ls");
+        // The main conversation using the same tool answers nothing.
+        assert_eq!(
+            script.fire("PostToolUse", r#""tool_name":"Bash""#).status,
+            "permission"
+        );
+        let approved = script.fire("PostToolUse", &format!(r#"{agent},"tool_name":"Bash""#));
+        assert_eq!(approved.status, "done", "back to what the main turn said");
+        assert_eq!(running(&approved), ["a1"]);
+
+        // Denied, and the agent gives up: its question goes with it.
+        script.fire(
+            "PermissionRequest",
+            &format!(r#"{agent},"tool_name":"Bash","tool_input":{{"command":"ls"}}"#),
+        );
+        let over = script.fire("SubagentStop", &format!("{agent},{list}"));
+        assert_eq!((over.status.as_str(), over.ask), ("done", None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_script_says_why_a_turn_failed() {
+        let Some(script) = Script::new() else {
+            return;
+        };
+        let failed = script.fire("StopFailure", r#""error":"rate_limit""#);
+        assert_eq!(
+            (failed.status.as_str(), failed.error.as_str()),
+            ("error", "rate_limit")
+        );
+        let next = script.fire("UserPromptSubmit", "");
+        assert_eq!(next.error, "");
+    }
+
     #[test]
     fn a_missing_live_dir_reads_as_no_heartbeats() {
         assert!(read_heartbeat_records(Path::new("/nowhere/forestui-live")).is_empty());
         assert!(read_claude_records(Path::new("/nowhere/claude-sessions")).is_empty());
     }
 
-    /// Run the shipped `heartbeat.sh` for real, with `ps` and `tmux` faked on
+    /// The shipped `heartbeat.sh`, run for real with `ps` and `tmux` faked on
     /// PATH: the pid walk needs an ancestor that claims to be claude, and a
-    /// test must never speak to a real tmux server. This pins the script's
-    /// whole observable contract — the file it writes, the sweep on
-    /// SessionEnd, the id sanitisation, and the window-stamp healing call.
+    /// test must never speak to a real tmux server.
     #[cfg(unix)]
-    #[test]
-    fn the_heartbeat_script_writes_sweeps_and_heals() {
-        use std::os::unix::fs::PermissionsExt;
-        if std::process::Command::new("jq")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            eprintln!("jq not installed; skipping the script test");
-            return;
+    struct Script {
+        home: tempfile::TempDir,
+        path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Script {
+        /// `None` where there is no `jq` to run it with.
+        fn new() -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            if std::process::Command::new("jq")
+                .arg("--version")
+                .output()
+                .is_err()
+            {
+                eprintln!("jq not installed; skipping the script test");
+                return None;
+            }
+            let home = tempfile::tempdir().unwrap();
+            let bin = home.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let script = bin.join("heartbeat.sh");
+            std::fs::write(
+                &script,
+                include_str!("../../assets/claude-plugin/heartbeat.sh"),
+            )
+            .unwrap();
+            // A fake ps: every ancestry query answers pid 4242, whose command is
+            // claude — so the walk terminates on the first hop.
+            std::fs::write(
+                bin.join("ps"),
+                "#!/bin/sh\ncase \"$*\" in *ppid*) echo 4242;; *comm*) echo claude;; *lstart*) echo 'Sat  Dec 20 00:31:00 2026';; esac\n",
+            )
+            .unwrap();
+            // A fake tmux that records its argv instead of reaching any server.
+            std::fs::write(
+                bin.join("tmux"),
+                format!(
+                    "#!/bin/sh\necho \"$@\" >> {}\n",
+                    home.path().join("tmux.log").display()
+                ),
+            )
+            .unwrap();
+            for file in [&script, &bin.join("ps"), &bin.join("tmux")] {
+                let mut perms = std::fs::metadata(file).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(file, perms).unwrap();
+            }
+            Some(Self { home, path: script })
         }
 
-        let home = tempfile::tempdir().unwrap();
-        let bin = home.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let script = bin.join("heartbeat.sh");
-        std::fs::write(
-            &script,
-            include_str!("../../assets/claude-plugin/heartbeat.sh"),
-        )
-        .unwrap();
-        // A fake ps: every ancestry query answers pid 4242, whose command is
-        // claude — so the walk terminates on the first hop.
-        std::fs::write(
-            bin.join("ps"),
-            "#!/bin/sh\ncase \"$*\" in *ppid*) echo 4242;; *comm*) echo claude;; *lstart*) echo 'Sat  Dec 20 00:31:00 2026';; esac\n",
-        )
-        .unwrap();
-        // A fake tmux that records its argv instead of reaching any server.
-        std::fs::write(
-            bin.join("tmux"),
-            format!(
-                "#!/bin/sh\necho \"$@\" >> {}\n",
-                home.path().join("tmux.log").display()
-            ),
-        )
-        .unwrap();
-        for file in [&script, &bin.join("ps"), &bin.join("tmux")] {
-            let mut perms = std::fs::metadata(file).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(file, perms).unwrap();
-        }
-
-        let run = |event: &str, input: &str, pane: Option<&str>| {
-            let mut cmd = std::process::Command::new(&script);
+        fn run(&self, event: &str, input: &str, pane: Option<&str>) {
+            let mut cmd = std::process::Command::new(&self.path);
             cmd.arg(event)
-                .env("HOME", home.path())
-                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("HOME", self.home.path())
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.home.path().join("bin").display()),
+                )
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null());
             match pane {
@@ -1169,9 +1390,37 @@ mod tests {
                 .write_all(input.as_bytes())
                 .unwrap();
             assert!(child.wait().unwrap().success());
-        };
+        }
 
-        let live = home.path().join(".config/forestui/live");
+        fn live(&self) -> PathBuf {
+            self.home.path().join(".config/forestui/live")
+        }
+
+        /// Fire one event of session `s` and read what the file says then.
+        fn fire(&self, event: &str, fields: &str) -> Heartbeat {
+            let comma = if fields.is_empty() { "" } else { "," };
+            self.run(
+                event,
+                &format!(r#"{{"session_id":"s","cwd":"/w"{comma}{fields}}}"#),
+                None,
+            );
+            let raw = std::fs::read_to_string(self.live().join("s.json")).expect("a heartbeat");
+            serde_json::from_str(&raw).expect("valid JSON")
+        }
+    }
+
+    /// This pins the script's whole observable contract — the file it writes,
+    /// the sweep on SessionEnd, the id sanitisation, and the window-stamp
+    /// healing call.
+    #[cfg(unix)]
+    #[test]
+    fn the_heartbeat_script_writes_sweeps_and_heals() {
+        let Some(script) = Script::new() else {
+            return;
+        };
+        let home = &script.home;
+        let run = |event: &str, input: &str, pane: Option<&str>| script.run(event, input, pane);
+        let live = script.live();
 
         // SessionStart writes the heartbeat, with the walked-to claude pid.
         run(
@@ -1381,6 +1630,8 @@ mod tests {
             start_key: None,
             started_ms: None,
             state: AgentState::Idle,
+            details: Details::default(),
+            status: None,
             seq: 0,
             cwd: String::new(),
             file: None,
@@ -1466,7 +1717,7 @@ mod tests {
         let mut old_beat = record(Source::Heartbeat, 7, "before-clear", 100);
         old_beat.state = AgentState::Done;
         let mut claude = record(Source::Claude, 7, "after-clear", 200);
-        claude.state = AgentState::Working;
+        claude.status = Some((ClaudeStatus::Busy, 200));
         claude.cwd = "/w/a".into();
         // Process 8: both agree; the heartbeat's detail wins over Claude's
         // coarse busy/idle.
@@ -1474,13 +1725,14 @@ mod tests {
         beat.state = AgentState::Permission;
         beat.seq = 4;
         let mut coarse = record(Source::Claude, 8, "agreed", 400);
-        coarse.state = AgentState::Working;
+        // Older than the heartbeat's question: it has not caught up.
+        coarse.status = Some((ClaudeStatus::Busy, 250));
         let resolved = resolve(&procs, &[old_beat, claude, beat, coarse], &[], 0);
         let live = by_id(&resolved);
         assert!(!live.contains_key("before-clear"));
-        assert_eq!(live["after-clear"].state, AgentState::Working);
+        assert_eq!(live["after-clear"].activity.state, AgentState::Working);
         assert_eq!(live["after-clear"].cwd, "/w/a");
-        assert_eq!(live["agreed"].state, AgentState::Permission);
+        assert_eq!(live["agreed"].activity.state, AgentState::Permission);
         assert_eq!(live["agreed"].seq, 4);
         assert!(
             resolved.stale.is_empty(),
@@ -1638,18 +1890,18 @@ mod tests {
         assert_eq!(rec.cwd, "/w/f");
         assert_eq!(rec.started_ms, Some(1000));
         assert_eq!(rec.written_ms, 5000);
-        assert_eq!(rec.state, AgentState::Working);
+        assert_eq!(rec.status.map(|(s, _)| s), Some(ClaudeStatus::Busy));
         assert_eq!(rec.seq, 4000);
         if cfg!(target_os = "linux") {
             assert_eq!(rec.start_key.as_deref(), Some("312513828"));
         }
         // The file rewritten later than its time says: the file wins.
         assert_eq!(claude_record(&value, 9000).unwrap().written_ms, 9000);
-        // Old entries carry only the basics; idle and unknown words read idle.
+        // Old entries carry only the basics.
         let old: serde_json::Value =
             serde_json::from_str(r#"{"pid":2966,"sessionId":"s-2","status":"shell"}"#).unwrap();
         let rec = claude_record(&old, 10).expect("parses");
-        assert_eq!(rec.state, AgentState::Idle);
+        assert_eq!(rec.status, Some((ClaudeStatus::Shell, 10)));
         assert_eq!(rec.start_key, None);
         assert_eq!(rec.written_ms, 10);
         // Without the two fields that matter, it is not a record.

@@ -43,7 +43,7 @@ const EXECUTABLES: &[&str] = &["hooks/tmux-title.sh", "hooks/heartbeat.sh"];
 /// is recognised as old rather than reported as the user having edited it.
 /// Skipping the bump also makes two builds with different bytes overwrite each
 /// other's install on every start: each sees the other's files as drifted.
-const SHIPPED_VERSION: &str = "7";
+const SHIPPED_VERSION: &str = "8";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {

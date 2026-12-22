@@ -11,7 +11,9 @@
 //! tested against.
 
 use super::App;
+use crate::agent_status::Indicator;
 use crate::models::Speaker;
+use crate::services::live_state;
 use crate::theme;
 use ratatui::style::Style;
 
@@ -613,11 +615,26 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
             if !live.suspended
                 && let Some((indicator, glyph)) = app.agent_glyph(&session.id)
             {
+                let label = match indicator {
+                    Indicator::Error => live_state::error_label(&live.activity.error),
+                    other => other.label(),
+                };
                 title_line.push((" · ".to_string(), theme::muted()));
-                title_line.push((
-                    format!("{glyph} {}", indicator.label()),
-                    theme::agent(indicator),
-                ));
+                title_line.push((format!("{glyph} {label}"), theme::agent(indicator)));
+            }
+            // What runs besides the conversation itself.
+            for (count, what) in [
+                (live.activity.agents, "agent"),
+                (live.activity.commands, "command"),
+            ] {
+                if count > 0 && !live.suspended {
+                    let plural = if count == 1 { "" } else { "s" };
+                    title_line.push((" · ".to_string(), theme::muted()));
+                    title_line.push((
+                        format!("{count} {what}{plural} running"),
+                        theme::secondary(),
+                    ));
+                }
             }
         }
         left.push(title_line);
@@ -627,11 +644,20 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
         // The exchange the conversation stopped on. A turn identical to the
         // name is not worth a line of its own — that happens on an unnamed
         // session, whose name *is* its first message.
-        for turn in session
+        let mut turns: Vec<_> = session
             .recent_turns
             .iter()
             .filter(|turn| turn.text != session.title)
-        {
+            .collect();
+        // While Claude asks for something, that is what matters: it takes the
+        // last turn's place, so the card keeps its height.
+        let asked = live
+            .filter(|live| !live.suspended)
+            .and_then(|live| live.activity.ask.as_deref());
+        if asked.is_some() {
+            turns.pop();
+        }
+        for turn in turns {
             let style = match turn.speaker {
                 Speaker::User => theme::secondary(),
                 Speaker::Claude => theme::muted(),
@@ -644,6 +670,9 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
                 ),
                 style,
             )]);
+        }
+        if let Some(asked) = asked {
+            left.push(vec![(crate::util::truncate(asked, 60), theme::warning())]);
         }
         // Exactly one blank between the conversation and the closing lines.
         left.push(Vec::new());

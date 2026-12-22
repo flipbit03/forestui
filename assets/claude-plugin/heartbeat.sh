@@ -5,12 +5,12 @@
 # forestui opened; this hook runs inside *every* session on the machine, which
 # is the one vantage point that sees them all.
 #
-# Installed and removed by forestui; edits here are reported as drift rather
-# than silently overwritten.
+# Installed, updated and removed by forestui, which puts its own copy back over
+# any change made here. For hooks of your own, write your own plugin.
 #
 # One file per session under ~/.config/forestui/live/, written on SessionStart
-# and refreshed on UserPromptSubmit (which also covers a plugin installed
-# mid-session), removed on SessionEnd.
+# (or the first event after it, for a plugin installed mid-session), refreshed
+# by every event below and removed on SessionEnd.
 #
 # The file also carries what the session is doing — `status`, one word per
 # event — and `seq`, a counter bumped on every report so forestui can tell a
@@ -42,24 +42,6 @@ if [ "$event" = "SessionEnd" ]; then
   rm -f "$dir/$sid.json" 2>/dev/null
   exit 0
 fi
-
-# The word each event reports. A question reaches us through the same
-# PermissionRequest as an approval, told apart by the tool asking.
-case "$event" in
-  SessionStart | Notification) status=idle ;;
-  UserPromptSubmit | PostToolUse | PostToolUseFailure | ElicitationResult) status=working ;;
-  PermissionRequest)
-    if [ "$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null)" = "AskUserQuestion" ]; then
-      status=question
-    else
-      status=permission
-    fi
-    ;;
-  Elicitation) status=question ;;
-  Stop) status=done ;;
-  StopFailure) status=error ;;
-  *) exit 0 ;;
-esac
 
 mkdir -p "$dir" 2>/dev/null || exit 0
 
@@ -110,50 +92,121 @@ echo "$$" > "$lock/pid"
 trap release EXIT
 trap 'release; exit 1' INT TERM HUP
 
-current=""
-seq=0
-waiting=""
+# What this session's file said before, and what it says after this event. All
+# of it is decided in one jq program: read once, written once.
+#
+# `status` is one word for the session, `seq` counts the reports that changed
+# it. Next to them, details forestui shows or checks against Claude's own
+# busy/idle record:
+#
+#   agents   the subagents, workflows and teammates running now
+#   shells   commands left running in the background, as of the last Stop
+#   ask      what the user is being asked, by whom (`agent`, empty for the
+#            main conversation), since when, and the status to go back to
+#   error    why the last turn failed, in Claude's word
+old='{}'
 if [ -f "$dir/$sid.json" ]; then
-  current=$(jq -r '.status // empty' "$dir/$sid.json" 2>/dev/null)
-  seq=$(jq -r '.seq // 0' "$dir/$sid.json" 2>/dev/null)
-  waiting=$(jq -r '.waiting_tool // empty' "$dir/$sid.json" 2>/dev/null)
-  case "$seq" in '' | *[!0-9]*) seq=0 ;; esac
+  old=$(jq -c 'if type == "object" then . else {} end' "$dir/$sid.json" 2>/dev/null)
+  [ -n "$old" ] || old='{}'
 fi
-tool=$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null)
+next=$(printf '%s' "$input" | jq -c --arg event "$event" --argjson old "$old" '
+  . as $in
+  | ($in.agent_id // "") as $agent
+  | ($in.tool_name // "") as $tool
+  | ($old + {
+      status: ($old.status // ""), seq: ($old.seq // 0),
+      agents: ($old.agents // []), shells: ($old.shells // 0),
+      ask: ($old.ask // null), error: ($old.error // "")
+    } | del(.waiting_tool)) as $was
 
-# Precedence. Work resuming after a tool says "working" only over a state it
-# can actually follow: waiting on the user (they answered). A late one must
-# never reopen a turn that ended — that is the spinner that never stops — and
-# a tool finishing *alongside* the one waiting for approval must not hide the
-# wait: only the waiting tool's own result ends it. (PermissionRequest carries
-# no tool_use_id to match on; the tool's name is the best key there is.)
-case "$event" in
-  PostToolUse | PostToolUseFailure)
-    case "$current" in
-      permission | question) ;;
-      *) exit 0 ;;
-    esac
-    if [ -n "$waiting" ] && [ "$tool" != "$waiting" ]; then
-      exit 0
-    fi
-    ;;
-  ElicitationResult)
-    [ "$current" = "question" ] || exit 0
-    ;;
-  # A compaction restarts the session's bookkeeping in the middle of a turn:
-  # Claude is still working, so keep whatever it was doing.
-  SessionStart)
-    source=$(printf '%s' "$input" | jq -r '.source // empty' 2>/dev/null)
-    if [ "$source" = "compact" ] && [ -n "$current" ]; then
-      status="$current"
-    fi
-    ;;
-esac
-case "$event" in
-  PermissionRequest) waiting="$tool" ;;
-  *) [ "$status" = "permission" ] || [ "$status" = "question" ] || waiting="" ;;
-esac
-seq=$((seq + 1))
+  # One line of text, short enough for a card.
+  | def line: tostring | gsub("[[:cntrl:][:space:]]+"; " ") | .[0:200];
+    def report(word): .status = word | .seq += 1;
+    def waits: .status == "permission" or .status == "question";
+    # The main conversation moved on, so nothing it asked is still open. A
+    # subagent keeps waiting for its own answer.
+    def main_moved_on(word):
+      if .ask != null and (.ask.agent // "") != "" and waits
+      then .ask.was = word | .seq += 1
+      else .ask = null | report(word) end;
+    def asks(word):
+      ($in.tool_input // {}) as $i
+      | (if waits then (.ask.was // "working")
+         elif $agent == "" then "working" else .status end) as $before
+      | .ask = {
+          kind: word, tool: $tool, agent: $agent, was: $before,
+          at: (now * 1000 | floor),
+          text: ((if ($i | type) == "object" then
+                    ($i.questions[0]?.question // $i.command // $i.file_path // $i.path
+                     // $i.notebook_path // $i.url // $i.pattern // $i.query
+                     // $i.skill // $i.description)
+                  else null end) // $in.message // "" | line)
+        }
+      | report(word);
+    # An agent that is gone is not waiting for an answer.
+    def drop_orphan_ask:
+      (.ask.agent // "") as $asker
+      | if $asker == "" or any(.agents[]; .id == $asker) then .
+        else .ask.was as $before | .ask = null
+          | if waits then report($before // "working") else . end end;
+    # Everything Claude lists as running is running. Two kinds are not in
+    # that list under the id they start and stop with: a teammate, which is
+    # listed even while it idles, and the agents of a workflow.
+    def in_flight:
+      ($in.background_tasks // null) as $list
+      | if ($list | type) != "array" then . else
+          [$list[] | select(.type == "subagent" or .type == "workflow")
+            | {id: .id, type: (if .type == "workflow" then "workflow" else (.agent_type // "") end)}] as $listed
+          | ([$list[].type]) as $types
+          | .agents = ($listed + [.agents[]
+              | . as $a
+              | select(($listed | map(.id) | index($a.id)) == null)
+              | select((($types | index("workflow")) != null and $a.type == "workflow-subagent")
+                    or (($types | index("teammate")) != null and ($a.id | startswith("a" + $a.type + "-"))))])
+          | .shells = ([$types[] | select(. == "shell" or . == "monitor")] | length)
+          | drop_orphan_ask
+        end;
+
+  $was
+  | if $event == "SessionStart" then
+      # A compaction restarts the session in the middle of a turn: Claude is
+      # still doing whatever it was doing.
+      if $in.source == "compact" and .status != "" then .seq += 1
+      else .agents = [] | .shells = 0 | .ask = null | .error = "" | report("idle") end
+    elif $event == "UserPromptSubmit" then
+      .error = "" | main_moved_on("working")
+    elif $event == "PermissionRequest" then
+      # A question comes through the same event, told apart by its tool.
+      asks(if $tool == "AskUserQuestion" then "question" else "permission" end)
+    elif $event == "Elicitation" then asks("question")
+    elif $event == "PostToolUse" or $event == "PostToolUseFailure" then
+      # Only the tool that was waiting ends the wait, and only the agent that
+      # asked for it: another one finishing alongside must not hide the
+      # question, and a late result must never reopen a turn that ended.
+      if waits and $tool == (.ask.tool // $tool) and $agent == (.ask.agent // "")
+      then (.ask.was // "working") as $before | .ask = null | report($before)
+      else empty end
+    elif $event == "ElicitationResult" then
+      if .status == "question" then (.ask.was // "working") as $before | .ask = null | report($before)
+      else empty end
+    elif $event == "SubagentStart" then
+      # The internal helpers Claude runs for itself have no type.
+      if $agent == "" or ($in.agent_type // "") == "" then empty
+      else .agents = ([.agents[] | select(.id != $agent)] + [{id: $agent, type: $in.agent_type}]) end
+    elif $event == "SubagentStop" then
+      # The list this event carries still holds the agent that is stopping.
+      if any(.agents[]; .id == $agent) then .agents = [.agents[] | select(.id != $agent)] | drop_orphan_ask
+      else empty end
+    elif $event == "Notification" then
+      # Idle at the prompt: Claude sends this only with no agent running.
+      .agents = [] | .ask = null | report("idle")
+    elif $event == "Stop" then in_flight | main_moved_on("done")
+    elif $event == "StopFailure" then
+      .error = ($in.error // "" | line) | main_moved_on("error")
+    elif $event == "Interrupt" then main_moved_on("idle")
+    else empty end
+' 2>/dev/null)
+[ -n "$next" ] || exit 0
 
 pane="${TMUX_PANE:-}"
 found=""
@@ -161,21 +214,17 @@ cwd=""
 started=""
 # A report between prompts reuses what the last full write found: walking the
 # process tree on every tool call would cost a handful of `ps` runs each.
-if [ -f "$dir/$sid.json" ]; then
-  case "$event" in
-    SessionStart | UserPromptSubmit) ;;
-    *)
-      found=$(jq -r '.pid // empty' "$dir/$sid.json" 2>/dev/null)
-      pane=$(jq -r '.tmux_pane // empty' "$dir/$sid.json" 2>/dev/null)
-      cwd=$(jq -r '.cwd // empty' "$dir/$sid.json" 2>/dev/null)
-      started=$(jq -r '.proc_start // empty' "$dir/$sid.json" 2>/dev/null)
-      ;;
-  esac
-fi
+case "$event" in
+  SessionStart | UserPromptSubmit) ;;
+  *)
+    found=$(printf '%s' "$old" | jq -r '.pid // empty' 2>/dev/null)
+    ;;
+esac
 case "$found" in *[!0-9]*) found="" ;; esac
 
-if [ -z "$found" ]; then
-  pane="${TMUX_PANE:-}"
+if [ -n "$found" ]; then
+  place='{}'
+else
   # Walk up to the claude process this hook belongs to. The hook's own parent
   # is a shell claude spawned for the command, which dies the moment the hook
   # ends — recording *its* pid would make every heartbeat instantly stale.
@@ -216,16 +265,15 @@ if [ -z "$found" ]; then
   else
     started=$(TZ=UTC LC_ALL=C ps -o lstart= -p "$found" 2>/dev/null | awk '{$1=$1; print}')
   fi
+  place=$(jq -n -c --argjson pid "$found" --arg pane "$pane" --arg cwd "$cwd" --arg started "$started" \
+    '{pid: $pid, tmux_pane: $pane, cwd: $cwd, proc_start: $started}' 2>/dev/null) || exit 0
 fi
 
 # Written whole then renamed, so forestui never reads half a file. jq builds
-# the JSON, so any cwd — empty, quoted, with a newline — stays valid.
+# the JSON, so any text — empty, quoted, with a newline — stays valid.
 tmp="$dir/.$sid.$$.tmp"
-jq -n -c --arg sid "$sid" --argjson pid "$found" --arg pane "$pane" --arg cwd "$cwd" \
-  --arg status "$status" --argjson seq "$seq" --arg waiting "$waiting" \
-  --arg started "$started" \
-  '{session_id: $sid, pid: $pid, tmux_pane: $pane, cwd: $cwd, status: $status,
-    seq: $seq, waiting_tool: $waiting, proc_start: $started}' \
+printf '%s' "$next" | jq -c --arg sid "$sid" --argjson place "$place" \
+  '. + {session_id: $sid} + $place' \
   > "$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; exit 0; }
 mv -f "$tmp" "$dir/$sid.json" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 

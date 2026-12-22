@@ -472,7 +472,7 @@ pub fn classify(pane_text: &str) -> Option<Screen> {
         .rev()
         .take(SPINNER_SEARCH)
         .find(|line| !line.trim().is_empty() && !line.starts_with(char::is_whitespace));
-    if above.is_some_and(|line| is_spinner_line(line)) {
+    if above.is_some_and(|line| is_spinner_line(line) || is_agents_line(line)) {
         return Some(Screen::Working);
     }
     let prompt = lines
@@ -552,9 +552,46 @@ fn is_spinner_line(line: &str) -> bool {
             .is_some_and(|c| c.is_ascii_digit())
 }
 
+/// `✻ Waiting for 2 background agents to finish` — what Claude leaves in the
+/// spinner line's place when its turn is over and its agents still work.
+fn is_agents_line(line: &str) -> bool {
+    line.strip_prefix(SPINNER_GLYPHS)
+        .and_then(|rest| rest.strip_prefix(" Waiting for "))
+        .is_some_and(|rest| {
+            rest.starts_with(|c: char| c.is_ascii_digit()) && rest.trim_end().ends_with("to finish")
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A turn that is over while its agents work: Claude says so where the
+    /// spinner was. Older ones of those lines, further up, mean nothing.
+    #[test]
+    fn waiting_for_agents_reads_as_working() {
+        let screen = |above: &str| {
+            let rule = "─".repeat(80);
+            format!("● STARTED\n\n{above}\n\n{rule}\n❯ \n{rule}\n  ? for shortcuts\n")
+        };
+        for line in [
+            "✻ Waiting for 1 background agent to finish",
+            "✻ Waiting for 12 background agents to finish",
+            "✻ Waiting for 1 dynamic workflow to finish",
+        ] {
+            assert_eq!(classify(&screen(line)), Some(Screen::Working), "{line}");
+        }
+        assert_eq!(
+            classify(&screen(
+                "✻ Waiting for 1 background agent to finish\n\n● All done."
+            )),
+            Some(Screen::Prompt)
+        );
+        assert_eq!(
+            classify(&screen("✻ Waiting for you to finish")),
+            Some(Screen::Prompt)
+        );
+    }
 
     /// The plugin's words, and the fallback for words it does not know yet.
     #[test]

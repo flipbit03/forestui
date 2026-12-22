@@ -7,6 +7,7 @@ pub mod config_file;
 pub mod git;
 pub mod github;
 pub mod live;
+pub mod live_state;
 pub mod pid_watch;
 pub mod settings;
 pub mod tmux;
