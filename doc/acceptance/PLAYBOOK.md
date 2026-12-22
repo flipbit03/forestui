@@ -443,3 +443,31 @@ One entry each, never two.
 ### UC-115: The divider can be dragged (P0)
 Saved on release, held between 20 columns and half the width, reset by a
 double-click.
+
+### UC-116: A moved pin keeps the cursor on its control (P0)
+Pin three sessions, one of them live. With the cursor on any control of a
+pinned card, press `K` and `J`. The card moves one place, the cursor stays on
+the same control of the same card, and the pane scrolls to keep it in view.
+At either end of the pinned block the key does nothing.
+
+### UC-117: Config files migrate, and originals are kept (P0)
+Start once on each of these, for `settings.json` and for the forest's
+`.forestui-config.json`:
+
+- **No `config_version`:** nothing is said. The file now carries the current
+  version with everything in it, and the original is beside it as `.v0.bak`.
+- **A higher `config_version` than this build writes:** what it understands is
+  there, one notification names the backup, and the next start says nothing.
+- **Broken JSON:** forestui starts on defaults, one notification names the
+  `.corrupt` copy, and the file itself stays as it was until something is saved.
+- **A read-only folder:** forestui starts and says so once. The file is never
+  replaced without a copy.
+
+A backup that exists is never overwritten: the next one gets a number.
+
+### UC-118: A tmux that stops answering never freezes forestui (P0)
+Put a `tmux` first on `PATH` that holds back the replies of `tmux -C`, and hold
+them. Press `t`, then move around, open Settings and close it: every key answers
+at once. After the wait one notification says the window was not opened, or may
+still open if tmux had already been asked for it, and nothing is opened a second
+time. `e` pressed twice opens one editor. `q` waits, and a second `q` quits.
