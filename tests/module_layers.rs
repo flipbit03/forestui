@@ -115,15 +115,10 @@ fn modules_use_only_the_ones_below_them() {
             panic!("`{module}` has no place in LAYERS: put it above what it uses")
         });
         let code = shipped_code(&std::fs::read_to_string(&file).expect("readable"));
-        // `super` as far as the crate's root would hide a module from the
-        // check below.
+        // `super` as far as the crate's root names the same modules. (Inside an
+        // inline module it stops short of it; those names are no layers.)
         let depth = relative.components().count() - usize::from(relative.ends_with("mod.rs"));
-        if code.contains(&"super::".repeat(depth)) {
-            broken.push(format!(
-                "{} climbs to the root: say crate::",
-                relative.display()
-            ));
-        }
+        let code = code.replace(&"super::".repeat(depth), "crate::");
         for used in used_modules(&code) {
             if rank(&used).is_some_and(|other| other > own) {
                 broken.push(format!("{} uses crate::{used}", relative.display()));
