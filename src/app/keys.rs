@@ -226,8 +226,9 @@ impl App {
             }
             KeyCode::Char('A') => {
                 self.state.show_archived = !self.state.show_archived;
-                // The section is the list's last, so no other row moves and
-                // the cursor and the pane stay where they are.
+                // The section is the list's last, so no other row moves. (A
+                // cursor on a row it hides goes to the last one left, and the
+                // pane stays on the hidden worktree.)
                 self.rebuild_rows();
             }
             _ => {}
