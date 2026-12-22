@@ -29,6 +29,11 @@ impl App {
         if let Some(name) = self.own_window_name.take() {
             tmux::rename_window(&name);
         }
+        // The config files were read before there was a screen to say it on.
+        let notices = [self.state.take_load_notice(), self.settings_notice.take()];
+        for notice in notices.into_iter().flatten() {
+            self.notify(notice, Severity::Warning);
+        }
         if self.input_modes.focus {
             match tmux::ensure_focus_events() {
                 tmux::FocusEvents::Ours => self.focus_events_owned = true,

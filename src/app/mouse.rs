@@ -491,12 +491,7 @@ impl App {
             return;
         }
         self.settings.sidebar_width = self.divider.width;
-        // Unit tests drive drags too, and must never write the real
-        // settings file.
-        if cfg!(test) {
-            return;
-        }
-        if let Err(error) = crate::services::settings::save_settings(&self.settings) {
+        if let Err(error) = self.save_settings() {
             self.notify(
                 format!("Could not save the sidebar width: {error}"),
                 crate::app::Severity::Error,

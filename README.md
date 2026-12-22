@@ -381,6 +381,7 @@ Settings are stored in `~/.config/forestui/settings.json`:
 
 ```json
 {
+  "config_version": 1,
   "default_editor": "nvim",
   "branch_prefix": "feat/",
   "theme_name": "forest-dark",
@@ -399,6 +400,13 @@ Settings are stored in `~/.config/forestui/settings.json`:
   "tab_separator_colour": "colour75"
 }
 ```
+
+This file and each forest's `.forestui-config.json` carry a `config_version`,
+and a newer forestui updates them by itself on start. The original is never
+lost: it is kept beside the file first, as `settings.json.v0.bak` (the number is
+the old version). A file that cannot be read does not stop forestui either. It
+starts with what it could read, keeps the original as `settings.json.corrupt`,
+and says so. An existing backup is never overwritten.
 
 Press `s` in the app to open Settings. It has four tabs — **General**
 (editor, branch prefix), **Appearance** (theme, spinner style and speed, the

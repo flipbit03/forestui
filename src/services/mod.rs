@@ -3,6 +3,7 @@
 pub mod claude_cli;
 pub mod claude_plugin;
 pub mod claude_session;
+pub mod config_file;
 pub mod git;
 pub mod github;
 pub mod live;

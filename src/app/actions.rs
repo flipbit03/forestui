@@ -187,7 +187,7 @@ impl App {
                 // it was handed, rather than trusting a dialog to have left
                 // the global in the right place.
                 crate::theme::set_active(&self.settings.theme_name);
-                if let Err(error) = settings_service::save_settings(&self.settings) {
+                if let Err(error) = self.save_settings() {
                     self.notify(format!("Could not save settings: {error}"), Severity::Error);
                 } else {
                     self.notify("Settings saved", Severity::Information);

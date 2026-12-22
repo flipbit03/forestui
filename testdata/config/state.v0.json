@@ -1,0 +1,34 @@
+{
+  "repositories": [
+    {
+      "id": "01010101-0101-0101-0101-010101010101",
+      "name": "api",
+      "source_path": "~/work/api",
+      "worktrees": [
+        {
+          "id": "02020202-0202-0202-0202-020202020202",
+          "name": "login",
+          "branch": "feat/login",
+          "path": "/home/me/forest/api/login",
+          "is_archived": true,
+          "sort_order": 2,
+          "last_modified": "2026-08-01T10:00:00Z",
+          "base_branch": "origin/main",
+          "created_from_ref": "0123abc"
+        }
+      ]
+    }
+  ],
+  "pinned_sessions": {
+    "~/work/api": [
+      "03030303-0303-0303-0303-030303030303"
+    ]
+  },
+  "workspaces": [
+    {
+      "id": "04040404-0404-0404-0404-040404040404",
+      "name": "acme",
+      "path": "/home/me/acme"
+    }
+  ]
+}

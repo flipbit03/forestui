@@ -3,8 +3,9 @@
 //! Preferences live in `~/.config/forestui/settings.json` (global). The forest
 //! path is a CLI argument, not a setting, so multiple forests stay independent.
 
+use super::config_file::{self, ConfigFile, Loaded, Migration};
 use crate::models::Settings;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 
 static FOREST_PATH: OnceLock<RwLock<PathBuf>> = OnceLock::new();
@@ -42,34 +43,34 @@ pub fn settings_path() -> PathBuf {
         .join("settings.json")
 }
 
-/// Load settings, falling back to defaults for a missing or unreadable file.
-pub fn load_settings() -> Settings {
-    load_settings_from(&settings_path())
+/// How older settings files become current ones; see [`config_file`].
+pub const MIGRATIONS: &[Migration] = &[
+    // 0 → 1: the version itself.
+    |_| {},
+];
+
+/// Load the user's settings, defaults where there are none.
+pub fn load_settings() -> Loaded<Settings> {
+    config_file::load(settings_path(), MIGRATIONS)
 }
 
-pub fn load_settings_from(path: &Path) -> Settings {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Settings::default();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
-}
-
-pub fn save_settings(settings: &Settings) -> std::io::Result<()> {
-    save_settings_to(&settings_path(), settings)
-}
-
-pub fn save_settings_to(path: &Path, settings: &Settings) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(settings)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    crate::util::write_atomically(path, &json)
+/// The settings file, not read.
+pub fn settings_file() -> ConfigFile {
+    ConfigFile::new(settings_path(), MIGRATIONS)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    fn load_settings_from(path: &Path) -> Settings {
+        config_file::load(path.to_path_buf(), MIGRATIONS).data
+    }
+
+    fn save_settings_to(path: &Path, settings: &Settings) -> std::io::Result<()> {
+        ConfigFile::new(path.to_path_buf(), MIGRATIONS).save(settings)
+    }
 
     #[test]
     fn missing_file_yields_defaults() {

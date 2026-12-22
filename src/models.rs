@@ -1,9 +1,10 @@
 //! Data models for forestui.
 //!
-//! The on-disk JSON has to load in the release before this one and the release
-//! after it — forestui updates itself, so users run the newest release or the
-//! one before, and both may touch the same files. New fields are additive and
-//! defaulted; an older build ignores keys it does not know.
+//! [`Settings`] and [`AppStateData`] are what the two config files hold.
+//! **Changing a saved shape means bumping the version, adding a migration and
+//! adding a sample**: `services/config_file.rs` says how, and its tests fail
+//! until it is done. Every field also has a default, so a file missing one
+//! loads.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -93,8 +94,7 @@ pub fn validate_claude_command(command: &str) -> Option<String> {
 /// A user-configured custom Claude command button.
 ///
 /// `label` is shown on the button. `prefix` is the tab tag its windows carry
-/// (`"yolodisc"` draws `yolodisc|<name>`; the key keeps its old name so
-/// settings files load in both directions). `command` runs as-is.
+/// (`"yolodisc"` draws `yolodisc|<name>`). `command` runs as-is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomClaudeButton {
     pub label: String,

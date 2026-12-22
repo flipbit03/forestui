@@ -77,6 +77,9 @@ unprompted:
 - A tick must earn its repaint. Anything animated marks the frame dirty itself;
   anything unchanged must not.
 
+- Changing what a config file holds means adding a migration (which bumps its
+  version) and a sample file: `services/config_file.rs`.
+
 **Screen**
 
 - The detail pane has one content walk (`app/detail.rs`), used for both drawing

@@ -4,6 +4,7 @@
 //! is what makes multiple independent forests possible.
 
 use crate::models::{AppStateData, Repository, Selection, Workspace, Worktree};
+use crate::services::config_file::{self, ConfigFile, Migration};
 use crate::services::git::WorktreeInfo;
 use crate::services::settings::get_forest_path;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,12 @@ pub(crate) fn resolve(path: &str) -> PathBuf {
     expanded
 }
 
+/// How older forest configs become current ones; see [`config_file`].
+pub const MIGRATIONS: &[Migration] = &[
+    // 0 → 1: the version itself.
+    |_| {},
+];
+
 pub struct AppState {
     repositories: Vec<Repository>,
     workspaces: Vec<Workspace>,
@@ -75,12 +82,14 @@ pub struct AppState {
     pinned_sessions: std::collections::HashMap<String, Vec<String>>,
     pub selection: Selection,
     pub show_archived: bool,
-    config_path: PathBuf,
+    file: ConfigFile,
+    /// What loading has to tell the user, until there is a UI to say it.
+    load_notice: Option<String>,
     /// Why the last [`AppState::save`] failed, if it did.
     ///
     /// A failed write used to be discarded outright, so the app went on to
     /// announce "Created worktree 'x'" for a worktree that never reached the
-    /// config — the loudest possible lie, because a corrupt or missing file
+    /// config — the loudest possible lie, because a file that was never written
     /// loads as *empty* state and the entry is simply gone on the next launch.
     /// Callers that announce success drain this first.
     save_error: Option<String>,
@@ -94,13 +103,11 @@ impl AppState {
         Self::load_from(forest_dir.join(".forestui-config.json"))
     }
 
-    /// Load state from an explicit config path. Corrupt files are ignored,
-    /// so a bad file never blocks startup.
+    /// Load state from an explicit config path. A bad file never blocks
+    /// startup; see [`config_file`].
     pub fn load_from(config_path: PathBuf) -> Self {
-        let data = std::fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<AppStateData>(&raw).ok())
-            .unwrap_or_default();
+        let loaded = config_file::load::<AppStateData>(config_path, MIGRATIONS);
+        let data = loaded.data;
 
         Self {
             repositories: data.repositories,
@@ -110,26 +117,24 @@ impl AppState {
             pinned_sessions: data.pinned_sessions,
             selection: Selection::default(),
             show_archived: false,
-            config_path,
+            file: loaded.file,
+            load_notice: loaded.notice,
             save_error: None,
         }
     }
 
     fn save(&mut self) {
-        if let Some(parent) = self.config_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let data = AppStateData {
             repositories: self.repositories.clone(),
             pinned_sessions: self.pinned_sessions.clone(),
             workspaces: self.workspaces.clone(),
         };
-        self.save_error = match serde_json::to_string_pretty(&data) {
-            Ok(json) => crate::util::write_atomically(&self.config_path, &json)
-                .err()
-                .map(|error| error.to_string()),
-            Err(error) => Some(error.to_string()),
-        };
+        self.save_error = self.file.save(&data).err().map(|error| error.to_string());
+    }
+
+    /// Take what loading had to say, to show it once.
+    pub fn take_load_notice(&mut self) -> Option<String> {
+        self.load_notice.take()
     }
 
     /// Take the last save failure, if the most recent write did not land.
