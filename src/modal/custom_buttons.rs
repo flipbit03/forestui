@@ -29,6 +29,19 @@ impl CustomButtonsModal {
         }
     }
 
+    /// The saved buttons changed from `was` to `now` under this list. It follows
+    /// unless it has been edited, or one of its buttons is being.
+    pub(super) fn buttons_changed(
+        &mut self,
+        was: &[CustomClaudeButton],
+        now: &[CustomClaudeButton],
+    ) {
+        if self.buttons == was && self.editing.is_none() {
+            self.buttons = now.to_vec();
+            self.selected = self.selected.min(now.len().saturating_sub(1));
+        }
+    }
+
     fn swap(&mut self, index: usize, delta: isize) {
         let target = index as isize + delta;
         if target < 0 || target as usize >= self.buttons.len() {

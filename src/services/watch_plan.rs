@@ -17,6 +17,8 @@ pub struct Targets {
     /// Claude Code's own registry of running sessions (`<config>/sessions`).
     pub claude_sessions_dir: Option<PathBuf>,
     pub projects_dir: Option<PathBuf>,
+    /// The settings file, and each file on the way where it is a link.
+    pub settings: Vec<PathBuf>,
     /// The selected pane's session folders (inside the projects dir).
     pub session_dirs: Vec<PathBuf>,
     /// Folder names a new project folder must match to belong to the
@@ -35,6 +37,7 @@ pub struct Targets {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Refresh {
     LiveSessions,
+    Settings,
     Sessions,
     Worktrees(Uuid),
     Workspace(Uuid),
@@ -67,6 +70,12 @@ pub fn classify(path: &Path, targets: &Targets) -> Vec<Refresh> {
         && !out.contains(&Refresh::LiveSessions)
     {
         out.push(Refresh::LiveSessions);
+    }
+
+    if targets.settings.iter().any(|file| path == file) {
+        out.push(Refresh::Settings);
+        // It may be a link now, or lead elsewhere.
+        out.push(Refresh::Rewatch);
     }
 
     if let Some(projects) = &targets.projects_dir {
@@ -160,6 +169,7 @@ fn real_via_parent(path: &Path) -> PathBuf {
 /// without touching the filesystem, turned into a [`Plan`] off it.
 #[derive(Debug, Clone, Default)]
 pub struct WatchInputs {
+    pub settings: Option<PathBuf>,
     /// The sessions the selected pane lists.
     pub selected: Option<SessionScope>,
     /// Worktree folders outside the selected workspace whose sessions its
@@ -195,6 +205,16 @@ pub fn plan(inputs: &WatchInputs) -> Plan {
         projects_dir: Some(real(&claude_session::claude_projects_dir())),
         ..Targets::default()
     };
+    if let Some(file) = &inputs.settings {
+        // Every link on the way: any of them can be made to lead elsewhere.
+        targets.settings = crate::util::link_chain(file)
+            .iter()
+            .map(|at| match (at.parent(), at.file_name()) {
+                (Some(folder), Some(name)) => real(folder).join(name),
+                _ => at.clone(),
+            })
+            .collect();
+    }
     if let Some(scope) = &inputs.selected {
         targets.session_dirs = claude_session::session_dirs(scope);
         targets.session_names = Some(claude_session::session_folder_names(scope));
@@ -244,6 +264,8 @@ pub fn plan(inputs: &WatchInputs) -> Plan {
     wanted.extend(targets.claude_sessions_dir.clone());
     wanted.extend(targets.projects_dir.clone());
     wanted.extend(targets.session_dirs.iter().cloned());
+    let settings = targets.settings.iter().filter_map(|file| file.parent());
+    wanted.extend(settings.map(Path::to_path_buf));
     for (_, common) in &targets.repos {
         wanted.insert(common.clone());
         let worktrees = common.join("worktrees");
@@ -282,6 +304,7 @@ mod tests {
             live_dir: Some("/h/.config/forestui/live".into()),
             claude_sessions_dir: Some("/h/.claude/sessions".into()),
             projects_dir: Some("/h/.claude/projects".into()),
+            settings: vec!["/h/.config/forestui/settings.json".into()],
             session_dirs: vec![
                 "/h/.claude/projects/-w-acme".into(),
                 "/h/.claude/projects/-w-acme-api".into(),
@@ -298,6 +321,45 @@ mod tests {
         classify(Path::new(path), &targets().0)
     }
 
+    #[test]
+    fn only_the_settings_file_itself_is_a_settings_change() {
+        assert_eq!(
+            c("/h/.config/forestui/settings.json"),
+            [Refresh::Settings, Refresh::Rewatch]
+        );
+        // The half-written file beside it, the copies, and the rest of the folder.
+        for other in [
+            "settings.json.tmp-12",
+            "settings.json.v0.bak",
+            "latest_version_check.json",
+        ] {
+            assert_eq!(c(&format!("/h/.config/forestui/{other}")), []);
+        }
+    }
+
+    /// A linked settings file is watched at every step: where the link is and
+    /// where the data is, there already or not.
+    #[test]
+    fn a_linked_settings_file_is_watched_at_both_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for folder in ["config", "dotfiles", "elsewhere"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        let (link, hop) = (root.join("config/s.json"), root.join("elsewhere/hop"));
+        std::os::unix::fs::symlink("../elsewhere/hop", &link).unwrap();
+        std::os::unix::fs::symlink(root.join("dotfiles/s.json"), &hop).unwrap();
+        let planned = plan(&WatchInputs {
+            settings: Some(link.clone()),
+            ..WatchInputs::default()
+        });
+        for file in [link, hop, root.join("dotfiles/s.json")] {
+            assert!(planned.wanted.contains(file.parent().unwrap()));
+            let asks = classify(&file, &planned.targets);
+            assert!(asks.contains(&Refresh::Settings), "{}", file.display());
+        }
+    }
+
     /// The plan watches a workspace, its parent and its subfolders, a
     /// repository's admin folders — and only folders that exist.
     #[test]
@@ -311,6 +373,7 @@ mod tests {
         std::fs::create_dir_all(common.join("worktrees/feat")).unwrap();
         let (repo, w) = (Uuid::new_v4(), Uuid::new_v4());
         let planned = plan(&WatchInputs {
+            settings: None,
             selected: None,
             selected_worktrees: Vec::new(),
             repos: vec![(repo, common.clone())],
@@ -352,6 +415,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("data/acme"), root.join("ws/acme")).unwrap();
         let id = Uuid::new_v4();
         let planned = plan(&WatchInputs {
+            settings: None,
             selected: None,
             selected_worktrees: Vec::new(),
             repos: Vec::new(),

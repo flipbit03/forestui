@@ -49,14 +49,48 @@ pub const MIGRATIONS: &[Migration] = &[
     |_| {},
 ];
 
-/// Load the user's settings, defaults where there are none.
-pub fn load_settings() -> Loaded<Settings> {
-    config_file::load(settings_path(), MIGRATIONS)
+/// The settings file, which every running forestui reads and writes.
+#[derive(Debug)]
+pub struct SettingsFile {
+    file: ConfigFile,
+    /// What it said when it was last read or written, to tell what others
+    /// changed since from what this run holds and could not save.
+    seen: Settings,
 }
 
-/// The settings file, not read.
-pub fn settings_file() -> ConfigFile {
-    ConfigFile::new(settings_path(), MIGRATIONS)
+/// Load the user's settings, defaults where there are none, with anything the
+/// user should be told about it.
+pub fn load_settings() -> (SettingsFile, Settings, Option<String>) {
+    load_from(settings_path())
+}
+
+pub fn load_from(path: PathBuf) -> (SettingsFile, Settings, Option<String>) {
+    let Loaded { file, data, notice } = config_file::load::<Settings>(path, MIGRATIONS);
+    let seen = data.clone();
+    (SettingsFile { file, seen }, data, notice)
+}
+
+impl SettingsFile {
+    pub fn path(&self) -> &std::path::Path {
+        self.file.path()
+    }
+
+    /// `current` with what the file has gained since it was last looked at. A
+    /// file that is missing, broken or half-written changes nothing.
+    pub fn catch_up(&mut self, current: &Settings) -> Settings {
+        let Some(now) = self.file.reread::<Settings>() else {
+            return current.clone();
+        };
+        let caught_up = current.with_change(&self.seen, &now);
+        self.seen = now;
+        caught_up
+    }
+
+    pub fn save(&mut self, settings: &Settings) -> std::io::Result<()> {
+        self.file.save(settings)?;
+        self.seen = settings.clone();
+        Ok(())
+    }
 }
 
 #[cfg(test)]

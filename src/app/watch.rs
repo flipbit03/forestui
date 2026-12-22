@@ -9,6 +9,8 @@
 //! - the heartbeat directory and Claude's own `sessions/` registry (agent
 //!   status, live sessions — a Claude's *exit* is watched per process, in
 //!   `services/pid_watch.rs`);
+//! - the folder of `settings.json`, and of the file it links to: another
+//!   forestui's save applies here at once;
 //! - Claude's projects directory, and the selected pane's own session
 //!   folders (a workspace's include every folder below it);
 //! - each repository's git common dir, its `worktrees/` and each
@@ -236,6 +238,7 @@ impl App {
     /// What the current state asks to be watched, as plain data.
     pub(super) fn watch_inputs(&self) -> WatchInputs {
         WatchInputs {
+            settings: self.settings_file.as_ref().map(|f| f.path().to_path_buf()),
             selected: self
                 .state
                 .selected_path()
@@ -502,6 +505,7 @@ impl App {
         for refresh in refreshes {
             match refresh {
                 Refresh::LiveSessions => self.request_live_scan(),
+                Refresh::Settings => self.reread_settings(),
                 Refresh::Sessions => self.transcript_changed(),
                 Refresh::Worktrees(repo) => self.scan_worktrees(repo),
                 Refresh::Workspace(id) => self.scan_workspace(id),
@@ -559,6 +563,7 @@ impl App {
     /// missed event could have left stale, and every watch re-registered.
     pub(super) fn reconcile_all(&mut self) {
         self.watch.last_reconcile = Some(std::time::Instant::now());
+        self.reread_settings();
         // A session folder that came back (or went) since the list landed.
         self.note_missing_homes();
         self.refresh_visible_sessions();

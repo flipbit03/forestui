@@ -187,6 +187,47 @@ pub fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     write_bytes_atomically(path, contents.as_bytes(), None)
 }
 
+/// A path, then whatever each link at its end points at in turn. The last one
+/// is where the data is, or would be: it need not exist.
+pub fn link_chain(path: &Path) -> Vec<PathBuf> {
+    let mut chain = vec![path.to_path_buf()];
+    // As many as the kernel follows; past that it is a loop.
+    while chain.len() <= 40
+        && let Some(at) = chain.last()
+        && let Ok(to) = std::fs::read_link(at)
+    {
+        let next = at.parent().map_or_else(|| to.clone(), |dir| dir.join(&to));
+        chain.push(next);
+    }
+    chain
+}
+
+/// Where a write to `path` has to land so that no link on the way is replaced.
+/// A link to a file that is not there yet is followed all the same; one into a
+/// folder that is not there is an error naming the folder.
+fn write_target(path: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Ok(real);
+    }
+    if !path.is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    let target = link_chain(path).pop().unwrap_or_else(|| path.to_path_buf());
+    let problem = if target.is_symlink() {
+        format!("{} is a link that leads nowhere", path.display())
+    } else {
+        match target.parent() {
+            Some(folder) if !folder.is_dir() => format!(
+                "{} links into {}, which does not exist",
+                path.display(),
+                folder.display()
+            ),
+            _ => return Ok(target),
+        }
+    };
+    Err(std::io::Error::other(problem))
+}
+
 /// [`write_atomically`] for binary content, with an optional mode floor.
 ///
 /// `executable_mode` is applied when the target does not exist or is not
@@ -200,7 +241,7 @@ pub fn write_bytes_atomically(
 ) -> std::io::Result<()> {
     // Resolve the link before choosing a sibling, so both the temp file and the
     // rename land in the directory that actually holds the data.
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = write_target(path)?;
 
     let mut temp = target.clone();
     let mut name = target
@@ -591,6 +632,36 @@ mod tests {
         // dotfiles copy on the old contents forever.
         assert!(link.is_symlink(), "the symlink was replaced by a real file");
         assert_eq!(std::fs::read_to_string(&data).unwrap(), "new");
+    }
+
+    #[test]
+    fn atomic_write_creates_the_file_a_link_points_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        std::fs::create_dir(&dotfiles).unwrap();
+        let (link, hop) = (dir.path().join("config.json"), dir.path().join("hop"));
+        std::os::unix::fs::symlink("hop", &link).unwrap();
+        std::os::unix::fs::symlink("dotfiles/real.json", &hop).unwrap();
+
+        write_atomically(&link, "new").unwrap();
+        assert!(link.is_symlink() && hop.is_symlink());
+        let data = dotfiles.join("real.json");
+        assert_eq!(std::fs::read_to_string(&data).unwrap(), "new");
+
+        // Without its folder nothing is written, and the error says which.
+        std::fs::remove_dir_all(&dotfiles).unwrap();
+        let error = write_atomically(&link, "new").unwrap_err().to_string();
+        assert!(
+            error.contains(&*dotfiles.to_string_lossy()) && error.contains("does not exist"),
+            "{error}"
+        );
+        assert!(link.is_symlink() && !dotfiles.exists());
+
+        // Nor is a link that goes round in circles replaced.
+        std::fs::remove_file(&hop).unwrap();
+        std::os::unix::fs::symlink("config.json", &hop).unwrap();
+        assert!(write_atomically(&link, "new").is_err());
+        assert!(link.is_symlink() && hop.is_symlink());
     }
 
     #[test]

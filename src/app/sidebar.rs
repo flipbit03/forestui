@@ -194,6 +194,38 @@ impl App {
         }
     }
 
+    /// The archived section closed over the selected worktree: its repository
+    /// is selected instead, or the workspace that one is folded away in.
+    /// Otherwise the pane would describe a row that is not there.
+    pub(super) fn leave_hidden_row(&mut self) {
+        use crate::models::Selection;
+        let shown = |app: &Self, selection| {
+            app.rows
+                .iter()
+                .any(|row| row.selection() == Some(selection))
+        };
+        if !self.state.selection.is_worktree() || shown(self, self.state.selection) {
+            return;
+        }
+        let Some(repo) = self
+            .state
+            .selection
+            .repository_id()
+            .and_then(|id| self.state.find_repository(id))
+        else {
+            return;
+        };
+        let repo_id = repo.id;
+        let workspace = self.state.workspace_of(repo).map(|w| w.id);
+        match workspace {
+            Some(id) if !shown(self, Selection::Repository(repo_id)) => {
+                self.state.select_workspace(id)
+            }
+            _ => self.state.select_repository(repo_id),
+        }
+        self.refresh_sidebar_and_detail();
+    }
+
     /// The rows changed: rebuild them and put the cursor back on the
     /// selection. The detail pane is left alone, its scroll with it.
     pub(super) fn refresh_sidebar(&mut self) {
@@ -269,6 +301,33 @@ mod tests {
         assert_eq!(app.rows.len(), 5, "plus the archived header and entry");
         assert!(matches!(app.rows[3], SidebarRow::ArchivedHeader));
         assert!(matches!(app.rows[4], SidebarRow::ArchivedWorktree { .. }));
+    }
+
+    /// The highlight and the pane name the same thing, whatever `A` hides.
+    #[tokio::test]
+    async fn hiding_the_archived_section_never_strands_the_pane() {
+        let (_dir, mut app) = app_with_fixture();
+        let highlighted = |app: &App| app.rows[app.sidebar_index].selection();
+        app.handle_key(key(KeyCode::Char('A')));
+        for _ in 0..5 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        assert!(matches!(
+            app.rows[app.sidebar_index],
+            SidebarRow::ArchivedWorktree { .. }
+        ));
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(app.state.selection.is_repository());
+        assert_eq!(highlighted(&app), Some(app.state.selection));
+
+        // Anything else stays selected, through showing and hiding.
+        app.handle_key(key(KeyCode::Down));
+        let selected = app.state.selection;
+        for _ in 0..2 {
+            app.handle_key(key(KeyCode::Char('A')));
+            assert_eq!(app.state.selection, selected);
+            assert_eq!(highlighted(&app), Some(selected));
+        }
     }
 
     #[tokio::test]

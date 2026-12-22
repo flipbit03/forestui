@@ -176,28 +176,13 @@ impl App {
                 pull_first,
                 base_branch,
             } => self.create_worktree(repo_id, name, branch, true, base_branch, pull_first),
-            ModalResult::SettingsSaved(settings) => {
-                self.settings = *settings;
-                // On every path that reaches Save the picker has already made
-                // active == theme_name (commit applies, Esc reverts), so this
-                // is not correction but ownership: the fold applies the state
-                // it was handed, rather than trusting a dialog to have left
-                // the global in the right place.
-                crate::theme::set_active(&self.settings.theme_name);
-                if let Err(error) = self.save_settings() {
+            ModalResult::SettingsSaved { from, to } => {
+                if let Err(error) = self.change_settings(&from, &to) {
                     self.notify(format!("Could not save settings: {error}"), Severity::Error);
                 } else {
                     self.notify("Settings saved", Severity::Information);
                 }
                 self.pane.index = 0;
-                // The sidebar derives each row's branch suffix from
-                // `branch_prefix`, so a changed prefix has to rebuild the rows
-                // or they keep showing the old elision until something else does.
-                // The same rows in the same order: the cursor stays put.
-                self.rebuild_rows();
-                // The spinner style or the tab look may have changed; the
-                // sync re-sends exactly the tab values that differ.
-                self.agents_sync();
             }
             // The picker already applied the theme live and `receive_child`
             // carried the slug into the Settings dialog; persisting waits for

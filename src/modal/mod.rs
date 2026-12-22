@@ -31,7 +31,7 @@ pub use edit_button::EditButtonModal;
 #[cfg(test)]
 pub use rename_session::MAX_SESSION_NAME_LENGTH;
 pub use rename_session::RenameSessionModal;
-pub use settings::{EDITORS, SettingsModal, SettingsTab};
+pub use settings::{SettingsModal, SettingsTab};
 pub use tab_picker::{TabPickerKind, TabPickerModal};
 pub use theme_picker::ThemePickerModal;
 
@@ -171,7 +171,12 @@ pub enum ModalResult {
         pull_first: bool,
         base_branch: Option<String>,
     },
-    SettingsSaved(Box<Settings>),
+    /// The dialog opened on `from` and was saved as `to`: what differs is what
+    /// the user changed.
+    SettingsSaved {
+        from: Box<Settings>,
+        to: Box<Settings>,
+    },
     CustomButtonsSaved(Vec<CustomClaudeButton>),
     CustomButtonSaved(Box<CustomClaudeButton>),
     /// The theme picker committed a slug; the Settings modal underneath
@@ -417,10 +422,40 @@ pub(super) mod test_support {
     /// The settings a dialog's key saved.
     pub fn saved(outcome: ModalOutcome) -> Settings {
         match outcome {
-            ModalOutcome::Submit(ModalResult::SettingsSaved(settings)) => *settings,
+            ModalOutcome::Submit(ModalResult::SettingsSaved { to, .. }) => *to,
             other => panic!("not saved: {other:?}"),
         }
     }
+}
+
+/// The settings changed under the open dialogs. What the user is editing in them
+/// stays, the rest follows, and nothing they put back on closing is old. Returns
+/// the theme to show, unless a picker is previewing one.
+pub fn settings_changed(open: &mut [Modal], now: &Settings) -> Option<&'static str> {
+    let mut theme = settings::theme_slug(now);
+    let mut previewing = false;
+    let mut buttons = None;
+    for modal in open {
+        match modal {
+            Modal::Settings(dialog) => {
+                let was = dialog.custom_buttons.clone();
+                dialog.settings_changed(now);
+                theme = dialog.theme_slug;
+                buttons = Some((was, dialog.custom_buttons.clone()));
+            }
+            Modal::CustomButtons(list) => {
+                if let Some((was, now)) = &buttons {
+                    list.buttons_changed(was, now);
+                }
+            }
+            Modal::ThemePicker(picker) => {
+                picker.opened_with = theme;
+                previewing = true;
+            }
+            _ => {}
+        }
+    }
+    (!previewing).then_some(theme)
 }
 
 #[cfg(test)]
