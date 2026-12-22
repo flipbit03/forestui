@@ -1,8 +1,7 @@
 # forestui acceptance playbook
 
 What forestui must do, as numbered cases driven in a real terminal with `tu`.
-Case numbers are stable: the sweep, the source and the committed frames refer to
-them. Retired numbers are never reused.
+Case numbers are stable: the sweep and the committed frames refer to them. Retired numbers are never reused.
 
 - **P0**: must pass before a change that touches the area is merged.
 - **P1**: should pass; an exception is written down in the PR.
@@ -75,7 +74,8 @@ Launch outside tmux. The header reads `forestui v<version>`; the window list
 shows `0:forestui-dev-<HHMM>*` for a source build; the footer lists the keys; the
 sidebar box says what `gh` answered (`unauth'd` in an isolated `HOME`).
 **Fails if** there is no status bar, or the session is not
-`forestui-<slug of the forest folder>`.
+`forestui-<slug of the forest folder>`. The bar cuts the session's name to ten
+columns by default, so read it from the outer title or `tmux ls` under `tu`.
 
 ### UC-02: A release build's window is plain `forestui` (P1)
 Any version but `0.0.0`: the window is `0:forestui`, with no `-dev-` suffix.
@@ -181,8 +181,7 @@ No second tab, even after the first was renamed (UC-100).
 The other tabs, their processes and the tmux session stay.
 
 ### UC-28: Nothing selected, nothing happens (P1)
-In an empty forest `t`, `e`, `o`, `n` and `y` do nothing. `w` says
-`Select a repository first`.
+In an empty forest `t`, `e`, `o`, `n`, `y` and `w` do nothing.
 
 ## F. Dialogs
 
@@ -244,10 +243,12 @@ The other terminal lists it but does not move to it.
 
 ### UC-42: A worktree folder deleted by hand (P0)
 Its entry is dropped when git no longer lists it; until then its page shows
-`MISSING` and disables what needs the folder. Nothing crashes.
+`MISSING` and Git Pull is disabled. Opening anything else there answers
+`Directory no longer exists: <path>`. Nothing crashes.
 
 ### UC-43: Opening a tab for a missing folder (P1)
-Never a crash.
+`Directory no longer exists: <path>`, and no tab: tmux would open one in the
+home folder without a word.
 
 ### UC-44: Deleting a worktree (P0)
 Gone from the disk, from `git worktree list`, from the config and from the

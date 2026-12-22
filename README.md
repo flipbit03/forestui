@@ -194,9 +194,10 @@ braille, dots, line, pulse, arrows or a static dot) and its speed (100, 200,
 300, 500, 1000 or 1500 ms; 500 by default). Every glyph is plain single-width Unicode; no Nerd Font is
 needed.
 
-forestui only changes tmux options on the windows it opened for Claude and on
-its own session (`window-status-format` copies of yours with the icon added, `set-titles`), and hands every one of them back when it
-exits. If you reload `.tmux.conf`, the copies follow within a second.
+forestui only changes tmux options on the windows it opened and on its own
+session (`window-status-format` copies of yours with the tag and icon added,
+`set-titles`). When it exits it hands them back, except that the tabs it opened
+keep their tags. If you reload `.tmux.conf`, the copies follow within a second.
 
 ### Remote Control
 

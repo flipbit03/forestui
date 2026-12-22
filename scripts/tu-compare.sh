@@ -40,7 +40,7 @@ def window_list(text):
     if not found:
         return {}
     line = re.sub(r"forestui-dev-<hhmm>", "forestui", found[-1].strip())
-    entries = re.findall(r"\b(\d+):([\w:.\-/]+?)(\*?)(?=\s|$)", line)
+    entries = re.findall(r"(?<!\S)(\d+):(\S+?)-?(\*?)(?=\s|$)", line)
     # tmux cuts the status bar with a trailing `>`, leaving the last entry a
     # fragment. Comparing a fragment against a whole name is a false alarm.
     if line.endswith(">") and entries:

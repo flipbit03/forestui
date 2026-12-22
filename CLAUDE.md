@@ -89,7 +89,7 @@ unprompted:
 - A control without a recorded hit area is dead to the mouse.
 - Colors come from `theme.rs`.
 - The footer is the only list of keys. A key missing from it does not exist for
-  the user.
+  the user (`K`/`J` on a pinned card are the one exception).
 
 **Claude and tmux**
 
