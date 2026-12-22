@@ -498,7 +498,11 @@ fn new_window(
     let born = std::sync::Arc::new(born);
     let born_late = born.clone();
     let id = tmux_control::ask_or_later(&args, move |reply| {
-        let id = reply.map(|id| id.trim().to_string());
+        // Without an id nobody can say which window it is: to tmux an empty
+        // target is the current one.
+        let id = reply
+            .map(|id| id.trim().to_string())
+            .and_then(|id| (!id.is_empty()).then_some(id).ok_or(Failure::NoAnswer));
         if let Ok(id) = &id {
             born_late(id);
         }

@@ -153,9 +153,13 @@ impl WindowRequest {
         // (Not under test: the check reads this machine's real sessions.)
         if !cfg!(test)
             && let Some(id) = self.resumes()
-            && let Some(Some(_)) = live::session_place_while_held(id, scans)
         {
-            return WindowOutcome::AlreadyRunning;
+            match live::session_place_while_held(id, scans) {
+                Some(None) => {}
+                Some(Some(_)) => return WindowOutcome::AlreadyRunning,
+                // It could not be told, so nothing is started.
+                None => return self.unanswered(false),
+            }
         }
         let opened = |result: Result<(String, String), NotOpened>| match result {
             Ok((window_id, name)) => WindowOutcome::Opened {
