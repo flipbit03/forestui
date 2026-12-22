@@ -2,20 +2,20 @@
 #
 # tu-compare.sh — compare two sweeps captured by tu-sweep.sh.
 #
-#   usage: scripts/tu-compare.sh [<label-a>] [<label-b>]   (default: rust python)
+#   usage: scripts/tu-compare.sh [<label-a>] [<label-b>]   (default: mine main)
 #
 # Reports, per use case, whether the tmux window list matches and which
 # meaningful phrases each build shows that the other does not. Box-drawing
-# chrome is stripped, because the two builds draw different chrome by design —
-# what has to agree is the text.
+# chrome is stripped: what is compared is the text. For the exact difference,
+# `git diff --no-index` the two folders.
 
 set -uo pipefail
 
-A="${1:-rust}"
-B="${2:-python}"
+A="${1:-mine}"
+B="${2:-main}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-A="$A" B="$B" BASE="$REPO/doc/rust-rewrite/baseline" python3 - <<'PY'
+A="$A" B="$B" BASE="$REPO/doc/acceptance/baseline" python3 - <<'PY'
 import os, pathlib, re, sys
 
 base = pathlib.Path(os.environ["BASE"])
@@ -63,20 +63,12 @@ def phrases(text):
                 out.add(phrase)
     return out
 
-# Cases retired from the sweep whose frozen frames may survive on one side
-# only (the python baselines are read-only history). One-sided by design,
-# never a failure — in either argument order.
-RETIRED = {"UC-59-help-notification"}
-
 fail = 0
 print(f"{'case':36} {'windows':>8} {f'only-{a}':>14} {f'only-{b}':>14}")
 print("-" * 76)
 names = sorted({p.name for p in da.glob("UC-*.txt")} | {p.name for p in db.glob("UC-*.txt")})
 for name in names:
     fa, fb = da / name, db / name
-    if fa.stem in RETIRED:
-        print(f"{fa.stem:36} {'RETIRED':>8}")
-        continue
     if not fa.exists() or not fb.exists():
         print(f"{fa.stem:36} {'MISSING':>8}")
         fail += 1

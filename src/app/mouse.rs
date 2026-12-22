@@ -482,9 +482,8 @@ impl App {
 
     /// Route the wheel to the pane the pointer is over, not the focused one.
     ///
-    /// The pointer is the thing the user is aiming with; Textual scrolled the
-    /// widget under it, and scrolling a pane the mouse is nowhere near is the
-    /// behaviour this replaces.
+    /// The pointer is the thing the user is aiming with, so a pane the
+    /// mouse is nowhere near must not move.
     fn scroll_at(&mut self, column: u16, row: u16, delta: isize) {
         if contains(self.sidebar_rect, column, row) {
             self.scroll_sidebar(delta);

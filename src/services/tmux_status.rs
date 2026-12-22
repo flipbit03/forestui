@@ -20,6 +20,10 @@
 //!   then only ever changes those four window options. On the active tab the
 //!   separator and the icon are drawn plain, in the tab's own colour — user
 //!   colours on the active tab's background are often unreadable.
+//!
+//! There is deliberately no pane title line: under tmux, Claude's pane title is
+//! only its session name, which is the window's name again, so the line repeated
+//! the tab and cost a row.
 //! - **Outer tab.** A session option `@forestui_outer` carries the prefix the
 //!   outer terminal's title shows, through `set-titles-string`.
 //!
@@ -561,6 +565,12 @@ pub fn unseen_from_value(value: &str) -> Option<(Indicator, &str)> {
 /// indicator the ring is on (`agent_status::ring_shown`): indeterminate for
 /// working, the paused / warning look while something waits on the user,
 /// error on an error, and cleared otherwise. `(state, progress)`.
+///
+/// Waiting (4) and error (2) are sent as themselves even though Windows
+/// Terminal draws both as the same filled ring: other terminals and the
+/// taskbar may not. Rotating the ring once a second was tried by hand in
+/// Windows Terminal: no stutter, and re-sending a state does not restart the
+/// spin.
 pub fn progress(shown: Option<Indicator>) -> (u8, u8) {
     match shown {
         Some(Indicator::Permission | Indicator::Question) => (4, 100),

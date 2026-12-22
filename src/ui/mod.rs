@@ -92,7 +92,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     if !app.modals.is_empty() {
-        // Textual's `ModalScreen` painted over the app rather than tinting it —
+        // Painted over the app rather than tinting it:
         // nothing behind a dialog is visible. A translucent backdrop leaves the
         // pane competing with the dialog for the eye. The theme picker is the
         // one exception: the panes behind it ARE its preview — moving the
@@ -113,12 +113,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
-    // Textual's stock `Header` also drew a `⭘` hard left. There it was a live
-    // control that opened the app menu; nothing here is behind it, and a button
-    // that cannot be pressed is worse than no button. Deliberately dropped, so
-    // this bar is one of the few places the Rust build does not match the
-    // Textual frame — the committed `baseline/python` frames still show it.
-    // The title is centred on the whole bar either way.
+    // The title is centred on the whole bar.
     //
     // A pending update rides along until the process exits, and the title
     // and notice are centred together as one piece. The notice falls back to
@@ -168,12 +163,11 @@ fn draw_footer(frame: &mut Frame, app: &mut App, area: Rect) {
     for (key, label) in crate::app::bindings_for(app.state.selection_kind()) {
         let hovered = app.hovered == Some(HitTarget::FooterKey(key));
         let badge = format!(" {key} ");
-        // `{label} `, matching Textual exactly: the badge already carries a
+        // `{label} `, not ` {label}  `: the badge already carries a
         // space inside its own background on each side, so the key sits one
         // column from its label and the single trailing space here plus the next
-        // badge's leading one put two between entries. The original
-        // ` {label}  ` spent two columns in each place, which pushed the last
-        // entries off a 150-column terminal that Textual fitted. The footer is
+        // badge's leading one put two between entries. Any more
+        // pushes the last entries off a 150-column terminal. The footer is
         // the complete key surface, so entries that do not fit simply clip —
         // a narrow terminal shows a prefix, never a different set.
         let text = format!("{label} ");

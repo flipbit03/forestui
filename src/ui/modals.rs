@@ -22,21 +22,20 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-/// Width of a normal modal — Textual's `.modal-container { width: 80 }`.
+/// Width of a normal modal.
 const WIDTH: u16 = 80;
-/// Width of the two wide modals — Textual's `.modal-wide { width: 140 }`.
+/// Width of the two wide modals.
 const WIDE: u16 = 140;
-/// Branch-dropdown rows kept on screen — Textual's `OptionList { max-height: 10 }`.
+/// Branch-dropdown rows kept on screen.
 const DROPDOWN_ROWS: usize = 10;
 /// Rows the custom-button list may occupy before it starts scrolling.
 const BUTTON_LIST_ROWS: usize = 15;
 /// Rows one custom-button block takes: label, prefix, command.
 const BUTTON_BLOCK: usize = 3;
-/// Space between two controls sharing a row. Textual gave every button
-/// `margin: 0 1` and then collapsed the pair, so neighbours sit one cell apart.
+/// Space between two controls sharing a row.
 const GAP: u16 = 1;
 /// Rows the box spends on chrome before any content: two borders, the two
-/// `padding: 1 2` rows, the title, and `.modal-title { margin-bottom: 1 }`.
+/// padding rows, the title, and the blank row under it.
 const CHROME: u16 = 6;
 
 /// Where the controls of one modal landed: a rectangle and the focus index a
@@ -173,8 +172,8 @@ impl Column {
     }
 
     /// Draw a row of controls left to right, recording where each one landed.
-    /// `centre` groups them in the middle of the box, the way Textual's
-    /// `.modal-buttons { align: center middle }` did with the dialog's buttons.
+    /// `centre` groups them in the middle of the box, for the dialog's
+    /// own buttons.
     fn controls(
         &mut self,
         frame: &mut Frame,
@@ -252,13 +251,10 @@ impl Column {
 
 /// Draw the dialog box and return a column over its content.
 ///
-/// Textual gave `.modal-container` `padding: 1 2` and put the title in a label
-/// on the first content row — never in the border — followed by the blank row
-/// `.modal-title { margin-bottom: 1 }` left behind. The leading space is the
-/// one the Python labels carried literally (`Label(" Add Repository")`).
+/// The title goes on the first content row — never in the border — followed by
+/// a blank row.
 fn dialog(frame: &mut Frame, rect: Rect, title: &str, style: Style) -> Column {
-    // `.modal-container { background: $bg-elevated; border: solid $border }` —
-    // the box is raised off the page and its border is the resting colour, not
+    // The box is raised off the page and its border is the resting colour, not
     // the focus accent. A dialog is always the focused thing, so an accent
     // border says nothing and competes with the button that does have one.
     let inner = widgets::framed(frame, rect, "").inner(Margin::new(2, 1));
@@ -275,12 +271,12 @@ fn dialog(frame: &mut Frame, rect: Rect, title: &str, style: Style) -> Column {
 /// the same height so a row of them lines up.
 type Control = ([Vec<Span<'static>>; 3], u16, usize, ModalClick);
 
-/// A button, drawn as the bordered box Textual drew.
+/// A button, drawn as a bordered box.
 fn control(label: &str, focused: bool, variant: theme::Variant, index: usize) -> Control {
     boxed(label, focused, variant, true, index)
 }
 
-/// The greyed-out form of [`control`], for a button Textual would `disable`.
+/// The greyed-out form of [`control`], for a button that cannot be used yet.
 /// Built from the same box so neither the layout nor the click region moves
 /// when the button becomes enabled.
 fn disabled(label: &str, index: usize) -> Control {
@@ -339,7 +335,7 @@ fn checkbox(label: &str, checked: bool, focused: bool, index: usize) -> Control 
     )
 }
 
-/// A value Left/Right cycles through — the stand-in for Textual's `Select`.
+/// A value Left/Right cycles through.
 fn cycle(value: &str, focused: bool, index: usize) -> Control {
     let (spans, width, index, _) = control(
         &format!("◂ {value} ▸"),
@@ -657,7 +653,7 @@ fn create_from_issue(frame: &mut Frame, modal: &CreateFromIssueModal, area: Rect
         modal.focus,
         CreateFromIssueModal::FOCUS_BASE,
     );
-    // The completion the Textual suggester used to ghost inside the input.
+    // The completion for what is typed so far.
     // Right accepts it, so say so; the row is always reserved to stop the
     // controls below jumping as the user types.
     let hint = match modal.base_suggestion() {
@@ -1931,7 +1927,7 @@ fn confirm(frame: &mut Frame, modal: &ConfirmModal, area: Rect, hits: &mut Hits)
     let message: Vec<&str> = modal.message.split('\n').collect();
     // The message, gap, buttons, gap, key hints.
     let rect = widgets::centered_rect(WIDTH, CHROME + message.len() as u16 + 6, area);
-    // Python gave this one title `label-destructive`, so it reads as a warning.
+    // The one destructive-coloured title, so it reads as a warning.
     let mut column = dialog(frame, rect, &modal.title, theme::destructive());
 
     for line in message {
@@ -2830,7 +2826,7 @@ mod tests {
             let settings = Modal::Settings(Box::new(modal));
             (screen, hits) = render_with_hits(&settings, 160, 40);
             let mut all = needles;
-            // Short labels are padded out to Textual's `min-width: 10`.
+            // Short labels are padded out to the minimum button width.
             all.push(("│  Save  │", SettingsModal::FOCUS_SAVE));
             all.push(("│ Cancel │", SettingsModal::FOCUS_CANCEL));
             for (needle, index) in all {

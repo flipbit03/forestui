@@ -1,7 +1,7 @@
 //! Git operations, executed by shelling out to the `git` binary.
 //!
-//! Shelling out keeps the argv identical to the Textual build, so behaviour
-//! (including how `git` resolves config, hooks and credentials) is unchanged.
+//! Shelling out rather than using bindings means config, hooks and credentials
+//! resolve exactly as they do when the user runs `git` by hand.
 
 use chrono::{DateTime, TimeZone, Utc};
 use std::fmt;

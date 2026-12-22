@@ -83,8 +83,7 @@ async fn run_gh(args: &[&str], cwd: Option<&Path>) -> (i32, String, String) {
     }
 }
 
-/// Authentication status and username. Cached for the lifetime of the process,
-/// matching the Textual build.
+/// Authentication status and username. Cached for the lifetime of the process.
 pub async fn get_auth_status() -> (AuthStatus, Option<String>) {
     if let Ok(guard) = state().lock()
         && let Some(cached) = &guard.auth

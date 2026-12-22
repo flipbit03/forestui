@@ -15,8 +15,8 @@ use crate::models::Speaker;
 use crate::theme;
 use ratatui::style::Style;
 
-/// An actionable control in the detail pane — the immediate-mode stand-in for
-/// Textual's buttons.
+/// An actionable control in the detail pane — what a button
+/// would be if immediate mode had widgets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Sync,
@@ -104,8 +104,7 @@ pub const ISSUES_HEADER: &str = "MY OPEN GITHUB ISSUES";
 /// One piece of the pane, in rendering order.
 #[derive(Debug, Clone)]
 pub enum DetailNode {
-    /// Section header, with the unconditional blank row above it that
-    /// Textual's `.section-header { margin: 1 0 0 0 }` produced.
+    /// Section header, with an unconditional blank row above it.
     Section(&'static str),
     Text {
         text: String,
@@ -260,7 +259,6 @@ fn repository(nodes: &mut Vec<DetailNode>, app: &App) {
 
     nodes.push(DetailNode::Rule);
     open_in(nodes);
-    // Textual ran CLAUDE straight into RECENT SESSIONS with no rule between them.
     nodes.push(DetailNode::Rule);
     claude(nodes, app);
     sessions(nodes, app);
@@ -438,7 +436,7 @@ fn commit_line(nodes: &mut Vec<DetailNode>, app: &App) {
 /// The `↓ Git Pull` control. Disabled when there is no remote to pull from, or
 /// — for worktrees — when the directory is gone.
 ///
-/// The Textual build used `⟳` (U+27F3). It is a poor choice for a terminal: no
+/// Not `⟳` (U+27F3), the obvious glyph: it is a poor choice for a terminal. No
 /// monospace font checked here carries it — not DejaVu Sans Mono, Liberation
 /// Mono, Noto Mono, Ubuntu Mono, nor the JetBrains Mono the screenshot tooling
 /// embeds — so it lands as a `.notdef` box wherever the terminal has no font
@@ -511,8 +509,7 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
         return;
     }
     let path = app.state.selected_path().unwrap_or_default();
-    // Every card is spaced away from what precedes it — the header included,
-    // which is Textual's `.session-item { margin: 0 2 1 0 }` seen from above.
+    // Every card is spaced away from what precedes it — the header included.
     for (index, session) in list.iter().enumerate() {
         let live = app.live_sessions.get(&session.id);
         let pinned = app.state.is_pinned(&path, &session.id);
@@ -793,7 +790,7 @@ fn live_controls(live: &crate::services::live::LiveSession, index: usize) -> Vec
 
 fn issues(nodes: &mut Vec<DetailNode>, app: &App) {
     // The refresh control rides the header line and doubles as the loading
-    // spinner — Textual's `.refresh-btn` was flat, `height: 1; border: none`.
+    // spinner, so it is flat: one row, no border.
     nodes.push(DetailNode::Blank);
     nodes.push(DetailNode::IssuesHeader {
         glyph: match app.issues {

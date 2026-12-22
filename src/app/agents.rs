@@ -4,9 +4,9 @@
 //! It is the only place that decides anything. The plugin reports, tmux
 //! displays, and this folds both into one picture each time something moves:
 //!
-//! - **Reports** arrive through the live scan (heartbeat files). A `stat` of
-//!   the heartbeat directory on every tick notices a write within ~100ms and
-//!   asks for a scan.
+//! - **Reports** arrive through the live scan (heartbeat files). The heartbeat
+//!   directory is watched (`app/watch.rs`), and a change asks for a scan; only
+//!   when that watch is unavailable is the folder `stat`ed on every tick.
 //! - **tmux events** arrive over the control connection: a window switch
 //!   clears a tick the instant it happens; window and client changes ask for
 //!   a fresh scan or a fresh view of who is looking at what.

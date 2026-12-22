@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
 
-/// Severity of a transient notification, mirroring Textual's `notify()`.
+/// Severity of a transient notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     Information,

@@ -5,9 +5,8 @@ use crate::modal::{AddRepositoryModal, Modal, SettingsModal};
 use crate::models::SelectionKind;
 use crate::ui::widgets::{TextInput, is_plain_press};
 
-/// Every key binding, in the order the footer renders them: `q` is declared
-/// first in the Python bindings but carried `priority=True`, which sorted it
-/// after `a`. The footer is the complete key surface — there is no help
+/// Every key binding, in the order the footer renders them: `q` comes
+/// right after `a`, where a clipped footer still shows it. The footer is the complete key surface — there is no help
 /// screen, so a binding missing from this table is undiscoverable by design
 /// review, not by accident. `handle_key` below must handle every character
 /// listed here.
@@ -125,8 +124,8 @@ impl App {
                 }
                 return;
             }
-            // Textual bound these to the viewport rather than the focus ring, so
-            // in the detail pane they page without moving the cursor.
+            // Bound to the viewport rather than the focus ring: in the detail
+            // pane they page without moving the cursor.
             KeyCode::PageUp => {
                 match self.focus {
                     Focus::Sidebar => self.move_sidebar(-PAGE_STEP),

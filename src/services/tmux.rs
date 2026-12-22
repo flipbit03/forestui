@@ -359,7 +359,9 @@ fn find_editor(out: &str, path: &str, worktree_name: &str) -> Option<FoundEditor
 /// Record what forestui opened a window as: its kind, its tag and its path.
 /// Set by window id right after `new-window` returns, before the agent
 /// engine hears of the window; the engine draws the tag, the editor button
-/// and the name uniqueness read the kind and the path back.
+/// and the name uniqueness read the kind and the path back. Under tmux older
+/// than 3.2 the tag is stamped but never drawn: drawing needs the control
+/// connection.
 fn stamp_window(window_id: &str, kind: WindowKind, tag: &str, path: &str) {
     for (option, value) in [(ts::KIND, kind.as_str()), (ts::TAG, tag), (ts::PATH, path)] {
         tmux(&["set-option", "-w", "-t", window_id, option, value]);
@@ -388,9 +390,10 @@ pub fn stamp_birth_name(window_id: &str, window_name: &str) -> bool {
 /// Record which Claude session a window holds.
 ///
 /// Written for every Claude window forestui opens — fresh sessions carry the
-/// pre-minted `--session-id`, resumed ones the id being resumed — so window ↔
-/// session becomes a recorded fact instead of a guess from mtimes. Everything
-/// the live badge, the duplicate-open guard and the pane peek know starts here.
+/// pre-minted `--session-id`, resumed ones the id being resumed. It says
+/// nothing about whether the session is live: it is the last resort for *which*
+/// session a claude process found in the window runs, when no record names one
+/// (`services/live.rs`).
 pub fn stamp_session_id(window_id: &str, session_id: &str) -> bool {
     tmux(&[
         "set-option",
@@ -859,7 +862,10 @@ fn prepare_startup(
 
 /// Type a line into a window's shell and run it.
 ///
-/// The fallback for a shell with no startup hook of its own. Two calls, because
+/// The fallback for a shell with no startup hook of its own, and only that:
+/// keystrokes sent before the shell is ready wait in the terminal for it, and a
+/// startup that consumes input (zsh-newuser-install in a bare HOME) eats them.
+/// `line` must be one line — a newline in it would be an Enter. Two calls, because
 /// `-l` sends its arguments as literal characters — the only way to keep a
 /// command line from being read as key names — and `Enter` is precisely a key
 /// name.

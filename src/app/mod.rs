@@ -27,7 +27,7 @@ use crate::ui::widgets::TextInput;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// Textual's `App.NOTIFICATION_TIMEOUT`, which every `notify()` here inherited.
+/// How long a notification stays on screen.
 pub const NOTIFICATION_TTL: Duration = Duration::from_secs(5);
 pub const ISSUE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// The longest a session's Resume shuts out a second one; see
@@ -39,8 +39,7 @@ pub const RESUME_GAP: Duration = Duration::from_secs(30);
 pub const LEGACY_LIVE_SCAN: Duration = Duration::from_secs(10);
 pub const SESSION_LIMIT: usize = 5;
 pub const ISSUE_LIMIT: usize = 10;
-/// Lines the detail pane moves per wheel notch, matching Textual's
-/// `scroll_sensitivity_y` of 3.
+/// Lines the detail pane moves per wheel notch.
 pub(super) const SCROLL_STEP: isize = 3;
 /// Rows `PageUp` / `PageDown` move.
 pub(super) const PAGE_STEP: isize = 10;
@@ -904,7 +903,7 @@ impl App {
         }
     }
 
-    /// Keep the binary current, the way the Python build did on every launch.
+    /// Keep the binary current: checked on every launch.
     ///
     /// Deliberately fire-and-forget on a background task: the UI is already up
     /// by the time this runs, so a slow or unreachable GitHub costs nothing but
@@ -921,8 +920,8 @@ impl App {
     }
 
     /// Fold the update check's verdict. A failure is a toast; a newer version
-    /// marks the title bar for the rest of the run, the way the Python build
-    /// (and Claude Code) did — a toast times out while the user is looking at
+    /// marks the title bar for the rest of the run rather than
+    /// raising a toast: a toast times out while the user is looking at
     /// something else, and "restart to update" stays true until they do.
     fn apply_update_status(&mut self, status: crate::version_check::UpdateStatus) {
         if let Some((message, severity)) = status.notification() {
@@ -1074,8 +1073,7 @@ impl App {
         self.select_current_row();
     }
 
-    /// Selecting follows the cursor, matching the Textual tree's highlight
-    /// behaviour where moving the cursor loads the detail pane.
+    /// Selecting follows the cursor: moving it loads the detail pane.
     fn select_current_row(&mut self) {
         let Some(row) = self.rows.get(self.sidebar_index).cloned() else {
             return;
@@ -1371,9 +1369,9 @@ impl App {
         // repaint some other event in the same drain already earned. The tick
         // decides for itself in `on_tick`: at ten a second, repainting an idle
         // frame on every one keeps the terminal permanently busy for nothing.
-        // Scan results opt out for the same reason as the tick — the periodic
-        // sweep almost always finds nothing, and its fold claims a repaint
-        // itself when it changes something.
+        // Scan results opt out for the same reason as the tick — a scan
+        // almost always finds nothing, and its fold claims a repaint itself
+        // when it changes something.
         if !mouse::is_pointer_motion(&event)
             && !matches!(
                 event,
@@ -2667,8 +2665,6 @@ mod tests {
         );
     }
 
-    /// Focus return and the periodic tick are the standing triggers — the
-    /// promise that an agent's worktree appears without being asked for.
     /// A minimal session card for the refresh tests.
     fn a_session(id: &str) -> ClaudeSession {
         ClaudeSession {

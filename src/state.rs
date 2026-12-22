@@ -94,8 +94,8 @@ impl AppState {
         Self::load_from(forest_dir.join(".forestui-config.json"))
     }
 
-    /// Load state from an explicit config path. Corrupt files are ignored, the
-    /// same as the Textual build, so a bad file never blocks startup.
+    /// Load state from an explicit config path. Corrupt files are ignored,
+    /// so a bad file never blocks startup.
     pub fn load_from(config_path: PathBuf) -> Self {
         let data = std::fs::read_to_string(&config_path)
             .ok()
@@ -385,8 +385,13 @@ impl AppState {
     /// running `git worktree add`, a manual `git worktree remove`) all
     /// converge into the sidebar this way.
     ///
-    /// Returns `None` — and does not save — when nothing changed, so the
-    /// periodic scan is free while reality already matches.
+    /// Git knows nothing about forests: the same repository tracked in two
+    /// forests shows the same worktrees in both, and removing one removes it
+    /// for both. Forests separate which repositories you look at, not who owns
+    /// a worktree.
+    ///
+    /// Returns `None` — and does not save — when nothing changed, so a scan
+    /// is free while reality already matches.
     ///
     /// `protected` names worktrees with a removal or rename still in flight:
     /// the listing cannot be trusted about them (it may predate the mutation

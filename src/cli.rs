@@ -25,11 +25,11 @@ pub struct Args {
     pub forest_path: Option<String>,
 
     /// Skip the startup update check. forestui otherwise keeps itself current
-    /// the way the Python build did, in the background once the UI is up.
+    /// in the background once the UI is up.
     #[arg(long = "no-self-update")]
     pub no_self_update: bool,
 
-    /// Reserved for parity with the Textual build; currently a no-op
+    /// Accepted and ignored: currently a no-op
     #[arg(long = "debug")]
     pub debug_mode: bool,
 
@@ -49,7 +49,8 @@ pub struct Args {
     /// Stop asking for focus reporting, and leave tmux's `focus-events` alone.
     ///
     /// forestui no longer refreshes sessions and worktrees the moment you
-    /// come back to its window — the 30s sweep and `r` still do. `focus-events`
+    /// come back to its window — folder changes, switching back to its tmux
+    /// window and `r` still do. `focus-events`
     /// is a *server* option, so turning it on reaches every window on that
     /// tmux server, where each focus change becomes an input event that can
     /// cancel a pending prefix (issue #51).
@@ -124,6 +125,10 @@ pub fn session_name(forest_path: Option<&str>) -> String {
 }
 
 /// Rebuild this invocation as a command line tmux can run.
+///
+/// Every flag that affects the UI must be carried here, or the tmux re-exec
+/// silently drops it. One-shot actions (`--claude-plugin`) must not be, or the
+/// re-exec would run them again.
 ///
 /// Uses the real executable path rather than the bare name `forestui`, so a
 /// binary that is not on `PATH` — a `cargo run` build, a checked-out release —

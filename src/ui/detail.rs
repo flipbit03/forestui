@@ -22,25 +22,22 @@ use ratatui::widgets::{Block, Paragraph};
 const FIELD_LABEL_WIDTH: usize = 14;
 
 /// Cells a card's border and padding take up on the left of its content, and
-/// again on the right. Textual's cards were `border: solid` plus `padding: 1`.
+/// again on the right.
 const CARD_INSET: u16 = 2;
 
-/// Cells left clear on the right of a card or a rule, from the `margin: 0 2 1 0`
-/// Textual gave `.session-item` and `.issue-row` and the `margin: 1 2 1 0` it
-/// gave `Rule.-horizontal`. Without it they run into the edge of the pane.
-/// Columns kept clear to the right of every card. Three rather than two so a
+/// Columns kept clear to the right of every card and rule. Without them they
+/// run into the edge of the pane. Three rather than two so a
 /// card stops short of the scrollbar instead of running into it.
 const RIGHT_MARGIN: u16 = 3;
 
-/// Rows a control occupies, from Textual's `Button { border: solid; height: 3 }`:
+/// Rows a control occupies:
 /// its top border, its label, and its bottom border.
 const CONTROL_HEIGHT: u16 = 3;
 
-/// Columns the scrollbar occupies on the right of the pane, matching the two
-/// Textual's scrollbar used.
+/// Columns the scrollbar occupies on the right of the pane.
 const SCROLLBAR_WIDTH: u16 = 2;
 
-/// `#detail-pane { padding: 1 2 }` — the pane's own inset from the divider.
+/// The pane's own inset from the divider.
 const PANE_PAD_X: u16 = 2;
 const PANE_PAD_Y: u16 = 1;
 
@@ -49,7 +46,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    // `#detail-pane { padding: 1 2 }` — two columns each side and a blank row
+    // Two columns each side and a blank row
     // at the top. The sidebar already draws the divider.
     let inner = Rect {
         x: area.x + PANE_PAD_X,
@@ -187,7 +184,7 @@ fn render_node(pane: &mut Pane, app: &App, node: DetailNode) {
 
 /// The issues header with its inline refresh control.
 fn issues_header(pane: &mut Pane, glyph: char) {
-    // `.refresh-btn { min-width: 3; width: 3 }` — the glyph is narrower than
+    // The control is three cells wide: the glyph is narrower than
     // the control, and it is the control that takes the click.
     let (focused, hovered) = pane.claim(as_u16(ISSUES_HEADER.chars().count() + 1), 3, 1);
     pane.row(vec![
@@ -215,13 +212,12 @@ struct Item {
 }
 
 /// Styles for a control's box: its border, then its label. The border carries
-/// the state Textual gave it — accent under the cursor, the destructive shade
-/// on a dangerous action — and the fill runs under the border cells too, which
-/// is what `border: solid` did there.
+/// the state — accent under the cursor, the destructive shade
+/// on a dangerous action — and the fill runs under the border cells too.
 fn control_styles(control: &ControlSpec, focused: bool, hovered: bool) -> (Style, Style) {
     // A control that cannot run must not light up under the pointer either:
     // an affordance that promises a click it will not honour is worse than
-    // none. Textual disabled buttons the same way.
+    // none.
     let hovered = hovered && control.enabled;
     let fill = theme::action_bg(control.variant, hovered);
     let border = theme::action_border(focused, control.variant, hovered);
@@ -250,14 +246,13 @@ fn control_box(control: &ControlSpec, focused: bool, hovered: bool) -> [Vec<Span
     crate::ui::widgets::boxed_rows(&control.label, border, label, 0)
 }
 
-/// A card under construction — the bordered, elevated box Textual gave
-/// `.session-item`, `.issue-row` and `.path-display`.
+/// A card under construction — the bordered, elevated box behind
+/// session cards, issue rows and paths.
 #[derive(Clone, Copy)]
 struct Card {
     width: u16,
-    /// Whether the card pads its content vertically. `.session-item` and
-    /// `.issue-row` had `padding: 1`; `.path-display` padded only horizontally,
-    /// so its box hugs the path.
+    /// Whether the card pads its content vertically. A path box does
+    /// not, so it hugs the path.
     padded: bool,
 }
 
@@ -298,7 +293,7 @@ impl Pane {
         self.push_line(Vec::new());
     }
 
-    /// A section header. `.section-header { margin: 1 0 0 0 }` — the blank row
+    /// A section header. The blank row
     /// above is unconditional, so the very first header is inset from the top of
     /// the pane exactly like every one after it.
     fn section(&mut self, title: &str) {
@@ -306,8 +301,8 @@ impl Pane {
         self.text(title.to_string(), theme::section_header());
     }
 
-    /// The horizontal `Rule()` Textual drew between the major sections, with the
-    /// blank line above it that its `margin` produced. The blank below is left to
+    /// The horizontal rule between the major sections, with a blank line
+    /// above it. The blank below is left to
     /// [`Pane::section`], which already spaces a header away from what precedes it.
     fn rule(&mut self) {
         self.blank();
@@ -396,8 +391,8 @@ impl Pane {
     /// The row costs three lines, since every control is a box: `lead` sits on
     /// the middle one, level with the labels.
     fn controls(&mut self, lead: Vec<Span<'static>>, controls: &[ControlSpec]) {
-        // `.action-row { margin: 1 0 }` — a blank line above every row of
-        // buttons. Inside a card the `padding: 1` already supplies it.
+        // A blank line above every row of buttons. Inside a card the card's
+        // own padding already supplies it.
         let inset = match self.card {
             Some(_) => CARD_INSET,
             None => {
@@ -407,9 +402,8 @@ impl Pane {
         };
         let lead_width = as_u16(lead.iter().map(Span::width).sum());
 
-        // `.session-buttons { align: right middle }` and `.issue-info { width:
-        // 1fr }` both push a card's buttons against its right edge, one cell
-        // clear of the border. Outside a card they stay left-aligned.
+        // A card's buttons sit against its right edge, one cell clear of the
+        // border. Outside a card they stay left-aligned.
         let row_width = controls
             .iter()
             .map(|control| control_width(&control.label))
@@ -599,8 +593,7 @@ fn clip_spans(line: Option<&Vec<(String, Style)>>, avail: usize) -> Vec<Span<'st
 /// the pane. Without one nothing on screen says the pane continues below the
 /// fold.
 ///
-/// Painted the way Textual painted it — two columns of background colour on
-/// blank cells, rather than a glyph per row. A column of `│` would read as a
+/// Painted as two columns of background colour on blank cells, rather than a glyph per row. A column of `│` would read as a
 /// pane border, and it would also put a character on every row of the captured
 /// text frames, burying real changes in the sweep diffs.
 fn draw_scrollbar(frame: &mut Frame, geom: Option<ScrollbarGeom>, offset: u16) {
@@ -641,8 +634,7 @@ fn card_edge(width: u16, left: char, right: char) -> Line<'static> {
     ))
 }
 
-/// A path in the boxed, elevated `.path-display` Textual used. The box hugs the
-/// path rather than filling the pane, which is how it laid out there.
+/// A path in an elevated box, which hugs the path rather than filling the pane.
 fn path_box(pane: &mut Pane, path: String, style: Style) {
     // A forest path routinely outruns the pane. Cutting it here rather than
     // letting the paragraph clip it keeps the box's right edge on screen; the
@@ -691,8 +683,7 @@ fn rename_field(pane: &mut Pane, label: &str, input: &TextInput) {
     pane.row(spans);
 }
 
-/// Nothing selected. The Textual version put this inside a zero-height
-/// container, so it never appeared; centring it is what that build intended.
+/// Nothing selected: a centred welcome.
 fn empty_state(frame: &mut Frame, area: Rect) {
     let lines = vec![
         Line::from(Span::styled(" forestui", theme::accent())),
@@ -846,8 +837,8 @@ mod tests {
             .join("\n")
     }
 
-    /// Textual put a `Rule()` between the major sections, and the pane read as
-    /// one flat list without them.
+    /// Without a rule between the major sections the pane reads as one flat
+    /// list.
     #[tokio::test]
     async fn sections_are_separated_by_rules() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -901,8 +892,7 @@ mod tests {
         assert!(rule_between(&screen, "Branch name", "MANAGE"), "{screen}");
     }
 
-    /// Sessions and issues were `.session-item` / `.issue-row` boxes, not bare
-    /// lines: a border in the border colour over an elevated background.
+    /// Sessions and issues are boxes, not bare lines: a border in the border colour over an elevated background.
     #[tokio::test]
     async fn session_and_issue_items_render_as_cards() {
         // This test compares rendered colours against the active theme, so it
@@ -1244,7 +1234,6 @@ mod tests {
         let mut app = test_app(&dir);
         let screen = render(&mut app);
 
-        // The Textual build laid this out into zero height and showed nothing.
         assert!(screen.contains("forestui"), "{screen}");
         assert!(screen.contains("Git Worktree Manager"), "{screen}");
         assert!(
@@ -1488,7 +1477,7 @@ mod tests {
         }
     }
 
-    /// Textual drew every `Button` as a bordered box three rows tall, and its
+    /// A control is a bordered box three rows tall, and its
     /// border is part of the button: clicking the top edge has to fire the same
     /// action as clicking the label under it.
     #[tokio::test]

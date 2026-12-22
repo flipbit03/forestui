@@ -30,7 +30,7 @@ fn main() -> anyhow::Result<()> {
     // Re-executes into tmux and never returns when we are outside one.
     cli::ensure_tmux(&args)?;
 
-    // Running from source always behaves as dev mode, as the Textual build did.
+    // Running from source always behaves as dev mode.
     // The rename itself waits for the app's tmux connection (`App::on_start`).
     let dev_mode = args.dev_mode || cli::VERSION == "0.0.0";
     let own_window_name = cli::window_name(dev_mode);
@@ -203,8 +203,8 @@ async fn run(
     outcome
 }
 
-/// Mirror the Textual build's crash handling: write a log, print it, and pause
-/// so the message is readable before the tmux window closes.
+/// Report a fatal error: write a log, print it, and pause so the
+/// message is readable before the tmux window closes.
 fn report_crash(error: &anyhow::Error) {
     let log_path = util::home_dir().join(".forestui-error.log");
     let report = format!("{error:?}\n");

@@ -688,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn button_validation_matches_python_rules() {
+    fn button_labels_and_prefixes_are_validated() {
         assert!(validate_button_label("").is_some());
         assert!(validate_button_label(&"x".repeat(21)).is_some());
         assert!(validate_button_label("ok\nno").is_some());

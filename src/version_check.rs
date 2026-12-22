@@ -1,8 +1,7 @@
 //! Startup self-update.
 //!
-//! The Python build shelled out to `uv tool upgrade forestui` on every launch.
-//! There is no sane Cargo equivalent — `cargo install` would recompile the crate
-//! at startup — so the binary path replaces it: download the release asset for
+//! `cargo install` would recompile the crate at startup, so a release binary
+//! updates itself instead: download the release asset for
 //! this platform and swap it over the running executable.
 //!
 //! Two things make that safe to do automatically rather than behind a

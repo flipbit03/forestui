@@ -41,6 +41,8 @@ const EXECUTABLES: &[&str] = &["hooks/tmux-title.sh", "hooks/heartbeat.sh"];
 
 /// Bumped whenever a shipped file changes, so an install by an older forestui
 /// is recognised as old rather than reported as the user having edited it.
+/// Skipping the bump also makes two builds with different bytes overwrite each
+/// other's install on every start: each sees the other's files as drifted.
 const SHIPPED_VERSION: &str = "7";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +57,8 @@ pub enum Status {
         installed: String,
     },
     /// Installed at this build's version, but these files differ from what it
-    /// ships. That is a hand edit, and it is never overwritten unasked.
+    /// ships: a hand edit, or a source build's copy. `auto_action` puts the
+    /// shipped files back at startup; keeping an edit means uninstalling.
     Drifted(Vec<String>),
     /// A *newer* forestui installed this — the user is running two builds,
     /// say a branch beside a release. Not outdated: "upgrading" from here

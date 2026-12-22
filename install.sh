@@ -92,11 +92,3 @@ case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *) echo "Add ${INSTALL_DIR} to your PATH:"; echo "  export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
 esac
-
-# The Python build installed itself as a uv tool, and ~/.local/bin usually
-# precedes ~/.cargo/bin, so a leftover install would keep winning.
-if command -v uv >/dev/null 2>&1 && uv tool list 2>/dev/null | grep -q '^forestui'; then
-  echo ""
-  echo "Note: an older Python forestui is still installed via uv. Remove it with:"
-  echo "  uv tool uninstall forestui"
-fi

@@ -1,9 +1,8 @@
 //! Colour palettes and shared styles.
 //!
 //! Every colour the UI paints lives on a [`Theme`], and exactly one theme is
-//! active at a time. The default, Forest Dark, carries the hex values of the
-//! Textual stylesheet unchanged, so the Rust build looks the way the Python
-//! one did until the user picks something else in Settings.
+//! active at a time. The default is Forest Dark, until the user picks
+//! something else in Settings.
 //!
 //! The active theme sits behind a `OnceLock<RwLock<..>>` (the same shape as
 //! the runtime forest path in `services::settings`) rather than being threaded
@@ -23,13 +22,13 @@ pub struct Theme {
     pub slug: &'static str,
 
     pub accent: Color,
-    /// Fill of the selected row and of resting `-primary` buttons; must keep
+    /// Fill of the selected row and of resting primary buttons; must keep
     /// `text_primary` readable on top of it.
     pub accent_dark: Color,
     pub bg: Color,
     pub bg_elevated: Color,
     pub bg_selected: Color,
-    /// Textual's `$bg-hover`, the fill every `:hover` rule used.
+    /// The fill of whatever the pointer is over.
     pub bg_hover: Color,
     /// Unfilled part of a scrollbar, darker than the pane so the thumb reads.
     pub scrollbar_trough: Color,
@@ -40,7 +39,7 @@ pub struct Theme {
     pub destructive: Color,
     pub success: Color,
     pub warning: Color,
-    /// `Button.-destructive` fill / border / hover fill.
+    /// Fill / border / hover fill of a destructive button.
     pub destructive_bg: Color,
     pub destructive_border: Color,
     pub destructive_bg_hover: Color,
@@ -107,8 +106,8 @@ const fn build(
     }
 }
 
-/// The palette the Textual build shipped, verbatim — including its hand-picked
-/// blends, which is why it does not go through [`build`].
+/// The default palette. Its blends are hand-picked, which is why it does not
+/// go through [`build`].
 const FOREST_DARK: Theme = Theme {
     name: "Forest Dark",
     slug: "forest-dark",
@@ -280,9 +279,9 @@ pub fn cursor_unfocused() -> Style {
         .fg(active().text_primary)
 }
 
-/// Which of Textual's button variants a control carries.
+/// Which look a control carries.
 ///
-/// `Primary` is `Button.-primary` — the filled accent pair, kept for modal
+/// `Primary` is the filled accent pair, kept for modal
 /// affirmatives (Save, Install and friends). `Destructive` marks what
 /// destroys: Delete, Remove Repository.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -294,7 +293,7 @@ pub enum Variant {
     /// A quiet button whose label carries the theme accent — the colour the
     /// pane gives branch names. Every Claude *launch* button wears it, in the
     /// CLAUDE section and on the session cards alike, YOLO-style or not: one
-    /// standardized vocabulary, instead of a wall of `-destructive` red
+    /// standardized vocabulary, instead of a wall of destructive red
     /// repeating a warning on every card.
     Accent,
 }
@@ -308,21 +307,18 @@ impl Variant {
 /// Background of a control ("button"), from its variant and whether the pointer
 /// is over it.
 ///
-/// Textual's `Button:focus` changed the *border* and nothing else, so focus must
-/// not touch the fill here: tinting a focused plain button with the accent would
-/// make it indistinguishable from a resting `-primary` one, which is the
+/// Focus changes the *border* and nothing else; it must
+/// not touch the fill: tinting a focused plain button with the accent would
+/// make it indistinguishable from a resting primary one, which is the
 /// difference between "the cursor is here" and "this is the safe action". Hover
-/// does change the fill, because that is what `Button:hover` did.
+/// does change the fill.
 pub fn action_bg(variant: Variant, hovered: bool) -> Color {
     let theme = active();
     match (variant, hovered) {
-        // `Button:hover { background: $bg-hover }`
         (Variant::Normal, true) => theme.bg_hover,
         (Variant::Normal, false) => theme.bg_elevated,
-        // `Button.-primary:hover { background: $accent }`
         (Variant::Primary, true) => theme.accent,
         (Variant::Primary, false) => theme.accent_dark,
-        // `Button.-destructive:hover { background: #4d2828 }`
         (Variant::Destructive, true) => theme.destructive_bg_hover,
         (Variant::Destructive, false) => theme.destructive_bg,
         // Accent keeps Normal's quiet fill; only the label carries colour.
@@ -337,8 +333,8 @@ pub fn action(focused: bool, variant: Variant, hovered: bool) -> Style {
     let style = Style::default()
         .bg(action_bg(variant, hovered))
         .fg(match (variant, hovered) {
-            // On `$accent` the light label would be near-invisible; Textual's
-            // `-primary` text colour flips with the fill.
+            // On the accent fill the light label would be near-invisible, so
+            // the text colour flips with it.
             (Variant::Primary, true) => theme.bg,
             (v, _) if v.is_destructive() => theme.destructive,
             // The same colour the pane gives branch names.
@@ -352,9 +348,9 @@ pub fn action(focused: bool, variant: Variant, hovered: bool) -> Style {
     }
 }
 
-/// Border of a control's box. `Button:focus { border: solid $accent }` wins over
-/// the variant's own colour, which is the only thing that marks the cursor.
-/// `Button:hover` also sets an accent border, so a hovered control reads as
+/// Border of a control's box. Focus wins over the variant's own colour, because
+/// the border is the only thing that marks the cursor. Hover also sets an accent
+/// border, so a hovered control reads as
 /// reachable even when the keyboard cursor is elsewhere.
 pub fn action_border(focused: bool, variant: Variant, hovered: bool) -> Style {
     let theme = active();
@@ -362,7 +358,6 @@ pub fn action_border(focused: bool, variant: Variant, hovered: bool) -> Style {
         return Style::default().fg(theme.accent);
     }
     if hovered {
-        // `Button.-destructive:hover { border: solid $destructive }`
         return Style::default().fg(if variant.is_destructive() {
             theme.destructive
         } else {
@@ -468,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_theme_keeps_the_textual_palette() {
+    fn the_default_theme_keeps_its_palette() {
         assert_eq!(THEMES[0].slug, "forest-dark");
         assert_eq!(THEMES[0].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
         assert_eq!(THEMES[0].accent, Color::Rgb(0x52, 0xB7, 0x88));
@@ -514,7 +509,7 @@ mod tests {
     }
 }
 
-/// Agent icon colours in the tmux status bar and pane title lines. These are
+/// Agent icon colours in the tmux status bar. These are
 /// tmux colour names, not palette entries: the bar is drawn on the user's
 /// tmux background, not on forestui's theme, so the colours are chosen to
 /// read on the dark bars tmux themes overwhelmingly use and are the same

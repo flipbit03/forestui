@@ -210,8 +210,8 @@ impl TextInput {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        // The placeholder stays visible while the field is focused and empty,
-        // the way Textual's Input behaved — it is the only hint of what the
+        // The placeholder stays visible while the field is focused and empty:
+        // it is the only hint of what the
         // field wants.
         let line = if self.value.is_empty() {
             Line::from(Span::styled(self.placeholder.clone(), theme::muted()))
@@ -234,8 +234,7 @@ pub fn section(title: &str) -> Line<'static> {
 
 /// Render a modal's box, returning the inner area to draw into.
 ///
-/// `.modal-container { background: $bg-elevated; border: solid $border }` — the
-/// dialog is raised off the page and keeps the resting border colour. It never
+/// The dialog is raised off the page and keeps the resting border colour. It never
 /// takes the focus accent: a dialog is always the focused thing, so an accent
 /// border there would say nothing and compete with the button that has one.
 pub fn framed(frame: &mut Frame, area: Rect, title: &str) -> Rect {
@@ -265,13 +264,13 @@ fn boxed(frame: &mut Frame, area: Rect, title: &str, border_style: Style, bg: Co
     inner
 }
 
-/// Rows a [`button_box`] occupies — Textual's `Button { height: 3 }`.
+/// Rows a [`button_box`] occupies.
 pub const BUTTON_HEIGHT: u16 = 3;
-/// Narrowest a button may render — Textual's `Button { min-width: 10 }`.
+/// Narrowest a button may render.
 const BUTTON_MIN_WIDTH: u16 = 10;
 
 /// Rendered width of a [`button_box`]: the label padded a cell either side plus
-/// the two border cells, never under Textual's minimum. Measured rather than
+/// the two border cells, never under the minimum. Measured rather than
 /// counted, because a label can hold a glyph that is not one cell wide.
 pub fn button_box_width(label: &str) -> u16 {
     boxed_width(label, BUTTON_MIN_WIDTH)
@@ -286,8 +285,8 @@ pub fn boxed_width(label: &str, min_width: u16) -> u16 {
 }
 
 /// The three rows of a bordered button, in the order they are drawn. The fill
-/// runs under the border cells too, which is what Textual's `border: solid` did.
-/// A label the minimum width has padded out is centred, as Textual centred it.
+/// runs under the border cells too. A label the minimum width has padded out is
+/// centred.
 pub fn button_box(label: &str, border: Style, text: Style) -> [Vec<Span<'static>>; 3] {
     boxed_rows(label, border, text, BUTTON_MIN_WIDTH)
 }
@@ -324,8 +323,8 @@ pub fn boxed_rows(
 
 /// Centre a fixed-size rect inside `area`, clamped to the available space.
 ///
-/// The clamp leaves a margin rather than running to the very edge — Textual's
-/// modals capped at `max-width: 95%`, and a dialog flush against both sides
+/// The clamp leaves a margin rather than running to the very edge:
+/// a dialog flush against both sides
 /// stops reading as a dialog.
 pub fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     let w = width

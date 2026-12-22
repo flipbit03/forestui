@@ -1,6 +1,6 @@
 //! Modal dialogs: their state, focus model, and key handling.
 //!
-//! Textual pushed modal *screens* and awaited their result. Here modals live on
+//! Modals live on
 //! an explicit stack (`Vec<Modal>`), because the settings flow genuinely nests
 //! three deep: Settings → Custom Buttons → Edit Button. A child that closes with
 //! a value hands it to its parent through [`Modal::receive_child`].

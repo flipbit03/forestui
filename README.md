@@ -27,7 +27,7 @@ forestui brings Git worktree management to the terminal with a TUI built on
 - **GitHub Issues**: Create a worktree straight from an issue assigned to you
 - **Multi-Forest Support**: Manage multiple forest directories via CLI argument
 - **tmux Native**: Runs inside tmux for a cohesive terminal experience
-- **Single Binary**: No runtime, no virtualenv — one static executable
+- **Single Binary**: One static executable, nothing else to install
 
 ## Requirements
 
@@ -288,7 +288,7 @@ can be turned off:
 | Flag | You lose | The prefix stops being eaten by |
 |------|----------|---------------------------------|
 | `--no-hover` | controls no longer light up under the pointer; clicks, wheel and drag still work | pointer movement (`?1003h`), while forestui's pane is active |
-| `--no-focus-events` | no refresh the moment you return to the window — `r` and the 30-second sweep still do it | focus changes, in every window on that tmux server |
+| `--no-focus-events` | no refresh the moment you return to the window — folder changes, switching back to its tmux window and `r` still do it | focus changes, in every window on that tmux server |
 
 `focus-events` is a tmux *server* option, and forestui turns it on. It hands it
 back on exit, including after a run that was killed before it could — but if
@@ -442,8 +442,8 @@ scripts/sandbox.sh
 ```
 
 See [CLAUDE.md](CLAUDE.md) for AI-assisted development guidelines, and
-[doc/rust-rewrite/](doc/rust-rewrite/) for the specification, architecture,
-migration plan, and the `tu`-driven acceptance playbook.
+[doc/acceptance/PLAYBOOK.md](doc/acceptance/PLAYBOOK.md) for the `tu`-driven
+acceptance playbook.
 
 ## Compatibility with forest (macOS)
 
