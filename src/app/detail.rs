@@ -55,6 +55,39 @@ pub enum Action {
     Delete,
 }
 
+impl Action {
+    /// Which session card the action belongs to, if any.
+    pub fn session(&self) -> Option<usize> {
+        match self {
+            Self::ResumeSession(index)
+            | Self::ResumeYolo(index)
+            | Self::ResumeCustom { session: index, .. }
+            | Self::GoToTab { session: index, .. }
+            | Self::LiveElsewhere(index)
+            | Self::RenameSession(index)
+            | Self::TogglePinSession(index)
+            | Self::DeleteSession(index) => Some(*index),
+            _ => None,
+        }
+    }
+
+    /// The same action on another session card.
+    pub fn with_session(mut self, card: usize) -> Self {
+        match &mut self {
+            Self::ResumeSession(index)
+            | Self::ResumeYolo(index)
+            | Self::ResumeCustom { session: index, .. }
+            | Self::GoToTab { session: index, .. }
+            | Self::LiveElsewhere(index)
+            | Self::RenameSession(index)
+            | Self::TogglePinSession(index)
+            | Self::DeleteSession(index) => *index = card,
+            _ => {}
+        }
+        self
+    }
+}
+
 /// An editable field in the detail pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {

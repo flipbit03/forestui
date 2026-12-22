@@ -1,7 +1,7 @@
 //! The sessions on screen and the live map: scans, the per-card refresh, pins,
 //! and the exit watch on every running Claude.
 
-use super::{Action, App, DetailItem, SESSION_LIMIT};
+use super::{App, DetailItem, SESSION_LIMIT, detail};
 use crate::event::{AppEvent, Severity};
 use crate::models::ClaudeSession;
 use crate::services::claude_session::{self, SessionScope};
@@ -198,19 +198,7 @@ impl App {
     /// Read from the drawn snapshot, like every other act on the focus.
     fn focused_session_index(&self) -> Option<usize> {
         match self.pane.drawn.get(self.pane.index)? {
-            (
-                DetailItem::Action(
-                    Action::ResumeSession(index)
-                    | Action::ResumeYolo(index)
-                    | Action::RenameSession(index)
-                    | Action::TogglePinSession(index)
-                    | Action::DeleteSession(index)
-                    | Action::LiveElsewhere(index)
-                    | Action::GoToTab { session: index, .. }
-                    | Action::ResumeCustom { session: index, .. },
-                ),
-                _,
-            ) => Some(*index),
+            (DetailItem::Action(action), _) => action.session(),
             _ => None,
         }
     }
@@ -243,17 +231,47 @@ impl App {
             return true;
         }
         self.sort_visible_sessions();
-        // Every card carries the same controls, so the moved card's slots sit
-        // exactly one card-width away and the cursor can ride along.
-        let per_card = 5 + self.settings.custom_buttons.len();
-        let target = self.pane.index as isize + delta * per_card as isize;
-        if target >= 0 {
-            self.pane.index = target as usize;
-            self.pane.follow_focus = true;
-        }
+        self.follow_moved_card(&id);
         self.report_save_error();
         self.redraw = true;
         true
+    }
+
+    /// The focused card moved: put the cursor back on the control it was on.
+    /// Found in the pane as it will be drawn, not computed: cards differ in how
+    /// many controls they carry, so what passed decides how far this one moved.
+    fn follow_moved_card(&mut self, session_id: &str) {
+        let Some((DetailItem::Action(action), _)) = self.pane.drawn.get(self.pane.index) else {
+            return;
+        };
+        let action = action.clone();
+        let Some(card) = self
+            .sessions
+            .as_ref()
+            .and_then(|list| list.iter().position(|s| s.id == session_id))
+        else {
+            return;
+        };
+        let items = detail::drawn(&detail::content(self));
+        let mine = |item: &DetailItem| match item {
+            DetailItem::Action(a) => a.session() == Some(card),
+            DetailItem::Field(_) => false,
+        };
+        let same = DetailItem::Action(action.with_session(card));
+        // The card's first control stands in for one that went meanwhile (the
+        // session started or stopped since the last frame).
+        let target = items
+            .iter()
+            .position(|(item, _)| *item == same)
+            .or_else(|| items.iter().position(|(item, _)| mine(item)));
+        if let Some(target) = target {
+            self.pane.index = target;
+            self.pane.follow_focus = true;
+        }
+        // The next key may come before the next frame and must act on the cards
+        // as they stand now. A click cannot: it was aimed at the old frame.
+        self.pane.drawn = items;
+        self.frame.hits.clear();
     }
 
     /// Re-sort the visible session list around the current pin order.
@@ -473,10 +491,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Action;
     use crate::app::Focus;
     use crate::app::detail;
     use crate::app::test_support::{
-        a_live_elsewhere, a_live_window, a_session, app_with_fixture, key,
+        a_live_elsewhere, a_live_window, a_session, app_with_fixture, app_with_settings, key,
+        snapshot_drawn,
     };
     use ratatui::crossterm::event::KeyCode;
 
@@ -663,6 +683,167 @@ mod tests {
         app.pane.index = loose_control;
         app.handle_key(key(KeyCode::Char('J')));
         assert_eq!(app.state.pinned_for(&path), vec!["new", "old"]);
+    }
+
+    /// Cards differ in how many controls they carry: a stopped session has its
+    /// launchers, a live one a tab to go to (one per tab when it runs twice) or
+    /// nothing to go to at all. Whatever passes whatever, the cursor stays on
+    /// the same control of the same card.
+    #[tokio::test]
+    async fn the_cursor_stays_on_its_control_when_a_pin_moves() {
+        let button = |label: &str| crate::models::CustomClaudeButton {
+            label: label.into(),
+            prefix: label.into(),
+            command: "claude".into(),
+        };
+        let kinds = ["stopped", "live", "two-tabs", "elsewhere"];
+        for buttons in [vec![], vec![button("a"), button("b")]] {
+            let settings = crate::models::Settings {
+                custom_buttons: buttons,
+                ..Default::default()
+            };
+            for (first, second) in kinds
+                .iter()
+                .flat_map(|a| kinds.iter().map(move |b| (*a, *b)))
+            {
+                let (_dir, mut app) = app_with_settings(settings.clone());
+                let path = app.state.selected_path().expect("a selection");
+                app.meta.path = path.clone();
+                app.focus = Focus::Detail;
+                // The kind is the id's first word. A third pinned card and an
+                // unpinned one stand below.
+                let ids = [
+                    format!("{first} 0"),
+                    format!("{second} 1"),
+                    "stopped 2".to_string(),
+                    "live 3".to_string(),
+                ];
+                for id in &ids {
+                    let mut live = match id.split(' ').next() {
+                        Some("live" | "two-tabs") => a_live_window(id),
+                        Some("elsewhere") => a_live_elsewhere(id, 99),
+                        _ => continue,
+                    };
+                    if id.starts_with("two-tabs") {
+                        live.others.push(crate::services::live::LiveCopy {
+                            place: crate::services::live::LivePlace::Window {
+                                window_id: "@9".into(),
+                                window_name: "x".into(),
+                            },
+                            pid: 5,
+                            window_index: "4".into(),
+                            pane: String::new(),
+                            suspended: false,
+                        });
+                    }
+                    app.live.sessions.insert(id.clone(), live);
+                }
+                app.sessions = Some(ids.iter().map(|id| a_session(id)).collect());
+                for id in &ids[..3] {
+                    app.state.toggle_pin(&path, id);
+                }
+                app.sort_visible_sessions();
+                snapshot_drawn(&mut app);
+
+                let label = |app: &App| -> (String, String) {
+                    let (DetailItem::Action(action), _) = &app.pane.drawn[app.pane.index] else {
+                        panic!("a control has the cursor");
+                    };
+                    let card = action.session().expect("one of a card's");
+                    (
+                        app.sessions.as_ref().unwrap()[card].id.clone(),
+                        format!("{:?}", action.clone().with_session(0)),
+                    )
+                };
+                let order = |app: &App| -> Vec<String> { app.state.pinned_for(&path) };
+                let cards: Vec<usize> = (0..app.pane.drawn.len())
+                    .filter(|i| {
+                        matches!(&app.pane.drawn[*i].0, DetailItem::Action(a)
+                            if a.session().is_some_and(|card| card < 2))
+                    })
+                    .collect();
+                for index in cards {
+                    let before = order(&app);
+                    app.pane.index = index;
+                    let control = label(&app);
+                    let at = |app: &App| order(app).iter().position(|id| *id == control.0);
+                    // To the top and past it, to the bottom and past it, and
+                    // back: with a frame in between, or two keys in one batch.
+                    for (press, step) in "KKJJJK".chars().zip(0..) {
+                        let was = at(&app).unwrap();
+                        app.pane.follow_focus = false;
+                        app.handle_key(key(KeyCode::Char(press)));
+                        let want = if press == 'K' {
+                            was.saturating_sub(1)
+                        } else {
+                            (was + 1).min(2)
+                        };
+                        assert_eq!(at(&app), Some(want), "{control:?} {press}");
+                        if step % 2 == 0 {
+                            snapshot_drawn(&mut app);
+                        }
+                        assert_eq!(label(&app), control, "{first} and {second}, {press}");
+                        assert_eq!(app.pane.follow_focus, want != was, "the view follows");
+                    }
+                    while order(&app) != before {
+                        let from = order(&app);
+                        let wrong = (0..3).find(|i| from[*i] != before[*i]).unwrap();
+                        let back = from.iter().position(|id| *id == before[wrong]).unwrap();
+                        app.state
+                            .move_pin(&path, &before[wrong], wrong as isize - back as isize);
+                    }
+                    app.sort_visible_sessions();
+                    snapshot_drawn(&mut app);
+                }
+            }
+        }
+    }
+
+    /// The view goes along when the card leaves it, and a click that was
+    /// already under way when the cards moved hits nothing.
+    #[tokio::test]
+    async fn the_view_follows_a_moved_pin() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (_dir, mut app) = app_with_fixture();
+        let path = app.state.selected_path().expect("a selection");
+        app.meta.path = path.clone();
+        app.focus = Focus::Detail;
+        let ids = ["a", "b", "c", "d"];
+        app.sessions = Some(ids.iter().map(|id| a_session(id)).collect());
+        for id in ids {
+            app.state.toggle_pin(&path, id);
+        }
+        app.live.sessions.insert("b".into(), a_live_window("b"));
+        app.sort_visible_sessions();
+        let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        let mut draw = |app: &mut App| {
+            app.clear_hits();
+            terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        };
+        draw(&mut app);
+        app.pane.index = app
+            .pane
+            .drawn
+            .iter()
+            .position(|(item, _)| *item == DetailItem::Action(Action::DeleteSession(3)))
+            .unwrap();
+        app.pane.follow_focus = true;
+        draw(&mut app);
+        let scroll = app.pane.scroll;
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Char('K')));
+            assert!(app.frame.hits.is_empty());
+            draw(&mut app);
+            assert!(
+                app.frame
+                    .hits
+                    .iter()
+                    .any(|hit| hit.target == crate::app::HitTarget::DetailItem(app.pane.index)),
+                "the focused control is on screen"
+            );
+        }
+        assert_eq!(app.sessions.as_ref().unwrap()[0].id, "d");
+        assert!(app.pane.scroll < scroll, "scrolled up along with the card");
     }
 
     /// The live scan's fold replaces the map and repaints only on change.
