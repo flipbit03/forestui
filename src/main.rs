@@ -8,10 +8,13 @@ mod modal;
 mod models;
 mod services;
 mod state;
+mod tab_look;
 mod terminal;
+mod text_input;
 mod theme;
 mod ui;
 mod util;
+mod version;
 mod version_check;
 
 use app::App;
@@ -32,7 +35,7 @@ fn main() -> anyhow::Result<()> {
 
     // Running from source always behaves as dev mode.
     // The rename itself waits for the app's tmux connection (`App::on_start`).
-    let dev_mode = args.dev_mode || cli::VERSION == "0.0.0";
+    let dev_mode = args.dev_mode || version::is_source_build();
     let own_window_name = cli::window_name(dev_mode);
 
     services::settings::set_forest_path(args.forest_path.as_deref());
@@ -150,7 +153,7 @@ async fn run(
     own_window_name: String,
 ) -> anyhow::Result<()> {
     let (tx, mut rx) = event::start();
-    let mut app = App::new(tx, cli::VERSION.to_string());
+    let mut app = App::new(tx, version::VERSION.to_string());
     app.self_update = self_update;
     app.input_modes = modes;
     app.own_window_name = Some(own_window_name);

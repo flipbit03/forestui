@@ -13,6 +13,20 @@ use std::time::Instant;
 /// Two presses on the divider this close together are a double-click.
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// The narrowest the divider can be dragged to (issue #74 R12).
+pub const SIDEBAR_MIN_WIDTH: u16 = 20;
+
+/// The sidebar width actually drawn for a chosen `width` in a body `body`
+/// columns wide: at least [`SIDEBAR_MIN_WIDTH`], at most half the body, and
+/// always leaving the detail pane ten columns — a terminal too narrow for the
+/// chosen width draws it narrower, without changing the choice.
+pub fn sidebar_width_for(width: u16, body: u16) -> u16 {
+    let half = (body / 2).max(SIDEBAR_MIN_WIDTH);
+    width
+        .clamp(SIDEBAR_MIN_WIDTH, half)
+        .min(body.saturating_sub(10).max(1))
+}
+
 /// The sidebar's right border, and a drag of it under way.
 #[derive(Debug)]
 pub struct Divider {
@@ -456,7 +470,7 @@ impl App {
     /// pointer's return.
     fn drag_divider(&mut self, column: u16) {
         let wanted = column.saturating_sub(self.frame.body.x).saturating_add(1);
-        let width = crate::ui::sidebar_width_for(wanted, self.frame.body.width);
+        let width = sidebar_width_for(wanted, self.frame.body.width);
         if self.divider.drag_to(width, self.frame.sidebar.width) {
             self.redraw = true;
         }

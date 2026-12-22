@@ -36,9 +36,14 @@ pub use tab_picker::{TabPickerKind, TabPickerModal};
 pub use theme_picker::ThemePickerModal;
 
 use crate::models::{CustomClaudeButton, Settings};
-use crate::ui::widgets::{TextInput, is_plain_press, text_input_claims};
+use crate::text_input::{TextInput, is_plain_press, text_input_claims};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use uuid::Uuid;
+
+/// Rows a bordered button takes. Drawing decides it, but it lives here: the
+/// Settings dialog works out from it whether its page has room for a control
+/// the focus could go to.
+pub const BUTTON_HEIGHT: u16 = 3;
 
 /// What the app must do after a modal handled a key.
 #[derive(Debug)]
@@ -218,7 +223,7 @@ impl Modal {
         // Every modal below matches letter shortcuts on `KeyCode::Char` alone,
         // so without this `Ctrl+D` deleted a custom button and `Ctrl+Y`
         // answered a confirmation. Only the combinations a focused text field
-        // claims get through — see `widgets::is_plain_press`.
+        // claims get through — see [`is_plain_press`].
         if matches!(key.code, KeyCode::Char(_)) && !is_plain_press(key) && !text_input_claims(key) {
             return ModalOutcome::None;
         }

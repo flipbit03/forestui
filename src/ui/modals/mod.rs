@@ -22,9 +22,10 @@ mod theme_picker;
 
 use crate::app::{App, Direction, HitTarget, ModalClick};
 use crate::modal::Modal;
+use crate::text_input::TextInput;
 use crate::theme;
 use crate::ui::widgets;
-use crate::ui::widgets::{BUTTON_HEIGHT, TextInput};
+use crate::ui::widgets::BUTTON_HEIGHT;
 use ratatui::Frame;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::Style;
@@ -168,7 +169,7 @@ impl Column {
         index: usize,
     ) {
         if let Some(rect) = self.take(3) {
-            input.render(frame, rect, focus == index);
+            widgets::text_input(frame, input, rect, focus == index);
             // Focus only: activating here would submit the whole dialog.
             hits.push((rect, index, ModalClick::Focus));
         }

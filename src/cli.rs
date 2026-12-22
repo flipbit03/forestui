@@ -3,13 +3,9 @@
 //! forestui runs inside tmux. When started outside one it re-executes itself
 //! through `tmux`, creating or joining a session named after the forest folder.
 
+use crate::version::VERSION;
 use clap::{Parser, ValueEnum};
 use std::path::{Path, PathBuf};
-
-/// Taken from `Cargo.toml`, which the release workflow stamps from the git tag.
-/// It stays `0.0.0` in the repository, which is what auto-enables dev mode when
-/// running from source.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser, Debug)]
 #[command(

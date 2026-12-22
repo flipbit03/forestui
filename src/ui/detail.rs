@@ -10,8 +10,9 @@
 
 use crate::app::detail::{ControlSpec, DetailNode, Field, ISSUES_HEADER};
 use crate::app::{App, Focus, HitTarget, ScrollbarGeom};
+use crate::text_input::TextInput;
 use crate::theme;
-use crate::ui::widgets::{TextInput, centered_rect};
+use crate::ui::widgets::centered_rect;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;

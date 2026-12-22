@@ -7,7 +7,7 @@ use crate::models::{
     MAX_CLAUDE_COMMAND_LENGTH, derive_prefix, validate_button_label, validate_button_prefix,
     validate_claude_command,
 };
-use crate::ui::widgets::TextInput;
+use crate::text_input::TextInput;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 #[derive(Debug)]

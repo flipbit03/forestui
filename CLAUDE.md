@@ -109,3 +109,6 @@ unprompted:
   the user is a notification, not a panic, and nothing in a config file may stop
   forestui from starting.
 - Comments say why, not what.
+- Modules depend one way: base types and `models`, then `services`, `state`,
+  `event`, `modal`, `app`, `ui`, `cli`. `tests/module_layers.rs` holds the exact
+  order and fails when it is broken.

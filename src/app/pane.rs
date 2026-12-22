@@ -7,7 +7,7 @@ use super::{App, DetailItem, ISSUE_LIMIT, SESSION_LIMIT, ScrollbarGeom};
 use crate::event::{AppEvent, DetailMeta};
 use crate::models::{GitHubIssue, Worktree};
 use crate::services::{claude_session, git, github};
-use crate::ui::widgets::TextInput;
+use crate::text_input::TextInput;
 use uuid::Uuid;
 
 /// The detail pane as it is on screen: the cursor, the scroll position and

@@ -15,20 +15,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-/// The narrowest the divider can be dragged to (issue #74 R12).
-pub const SIDEBAR_MIN_WIDTH: u16 = 20;
-
-/// The sidebar width actually drawn for a chosen `width` in a body `body`
-/// columns wide: at least [`SIDEBAR_MIN_WIDTH`], at most half the body, and
-/// always leaving the detail pane ten columns — a terminal too narrow for the
-/// chosen width draws it narrower, without changing the choice.
-pub fn sidebar_width_for(width: u16, body: u16) -> u16 {
-    let half = (body / 2).max(SIDEBAR_MIN_WIDTH);
-    width
-        .clamp(SIDEBAR_MIN_WIDTH, half)
-        .min(body.saturating_sub(10).max(1))
-}
-
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     // Clickable regions are rebuilt every frame; nothing persists between them.
@@ -47,7 +33,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     draw_header(frame, app, header_area);
 
-    let sidebar_width = sidebar_width_for(app.divider.width, body_area.width);
+    let sidebar_width = crate::app::sidebar_width_for(app.divider.width, body_area.width);
     let [sidebar_area, detail_area] =
         Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(0)])
             .areas(body_area);

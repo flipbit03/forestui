@@ -23,7 +23,9 @@ mod worktrees;
 
 pub use detail::{Action, DetailItem, Field};
 pub use keys::bindings_for;
-pub use mouse::{Direction, Divider, Frame, HitTarget, ModalClick, ScrollbarGeom};
+pub use mouse::{
+    Direction, Divider, Frame, HitTarget, ModalClick, ScrollbarGeom, sidebar_width_for,
+};
 pub use pane::{Pane, RenameFields};
 use resume::Resumes;
 use scan_queue::ScanQueue;
@@ -200,7 +202,7 @@ impl App {
         // System/Dark/Light key older files still carry, which once silently
         // reset every launch to the default palette.
         crate::theme::set_active(&settings.theme_name);
-        let version = crate::cli::VERSION.to_string();
+        let version = crate::version::VERSION.to_string();
         let mut app = Self {
             state,
             settings,

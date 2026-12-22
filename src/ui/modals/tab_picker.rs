@@ -82,7 +82,7 @@ pub(super) fn draw(frame: &mut Frame, modal: &TabPickerModal, area: Rect, hits: 
         hits.push((line_rect, row, click));
     }
     if let Some(input_rect) = column.take(3) {
-        modal.custom.render(frame, input_rect, on_custom);
+        widgets::text_input(frame, &modal.custom, input_rect, on_custom);
         hits.push((input_rect, modal.custom_row(), ModalClick::Focus));
     }
     column.text(frame, modal.error.clone(), theme::destructive());
@@ -99,7 +99,6 @@ mod tests {
     use super::*;
     use crate::modal::{Modal, SettingsModal};
     use crate::models::Settings;
-    use crate::services::tmux_status as ts;
     use crate::ui::modals::test_support::{
         cell_of, index_at, index_click, render, render_with_hits,
     };
@@ -116,7 +115,7 @@ mod tests {
         picker.error = "must be one character".into();
         let wrapped = Modal::TabPicker(Box::new(picker));
         let (screen, hits) = render_with_hits(&wrapped, 100, 40);
-        for (label, _) in ts::SEPARATORS {
+        for (label, _) in crate::tab_look::SEPARATORS {
             assert!(screen.contains(label), "{label}:\n{screen}");
         }
         assert!(screen.contains("must be one character"), "{screen}");
@@ -131,7 +130,7 @@ mod tests {
             &settings,
         )));
         let screen = render(&colours, 100, 40);
-        for (label, _) in ts::SEPARATOR_COLOURS {
+        for (label, _) in crate::tab_look::SEPARATOR_COLOURS {
             assert!(screen.contains(label), "{label}:\n{screen}");
         }
     }

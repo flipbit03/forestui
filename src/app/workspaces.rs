@@ -1068,7 +1068,7 @@ mod tests {
     /// the body, and leaves the detail pane ten columns on a tiny terminal.
     #[test]
     fn the_sidebar_width_is_clamped_where_it_is_drawn() {
-        use crate::ui::sidebar_width_for;
+        use crate::app::sidebar_width_for;
         assert_eq!(sidebar_width_for(35, 200), 35);
         assert_eq!(sidebar_width_for(5, 200), 20, "the minimum");
         assert_eq!(sidebar_width_for(150, 200), 100, "half the body");
@@ -1576,9 +1576,12 @@ mod tests {
     #[tokio::test]
     async fn a_failed_plan_owes_its_resync() {
         let (_dir, mut app, _, _) = with_workspace();
-        app.fold_watch_plan(crate::app::watch::Plan::default(), true);
+        app.fold_watch_plan(crate::services::watch_plan::Plan::default(), true);
         assert!(app.watch_resync_owed());
-        app.fold_watch_plan(crate::app::watch::plan(&app.watch_inputs()), false);
+        app.fold_watch_plan(
+            crate::services::watch_plan::plan(&app.watch_inputs()),
+            false,
+        );
         assert!(!app.watch_resync_owed(), "the next plan paid it");
     }
 

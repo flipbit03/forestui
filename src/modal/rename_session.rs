@@ -2,7 +2,7 @@
 
 use super::{cycle_focus, edit_input, is_escape};
 use crate::modal::{ModalOutcome, ModalResult};
-use crate::ui::widgets::TextInput;
+use crate::text_input::TextInput;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 /// The longest name worth having: it becomes a tmux tab and a prompt-box

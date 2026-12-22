@@ -3,7 +3,7 @@
 use super::{cycle_focus, edit_input, is_escape};
 use crate::modal::{ModalOutcome, ModalResult};
 use crate::models::Repository;
-use crate::ui::widgets::TextInput;
+use crate::text_input::TextInput;
 use crate::util;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use std::path::PathBuf;

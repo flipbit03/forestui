@@ -2,7 +2,7 @@
 
 use super::{edit_input, is_escape, wrap_dec};
 use crate::modal::{ModalOutcome, ModalResult, SettingsModal};
-use crate::ui::widgets::TextInput;
+use crate::text_input::TextInput;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 /// What a [`TabPickerModal`] chooses.
@@ -16,16 +16,16 @@ impl TabPickerKind {
     /// The presets, `(label, value)`.
     pub fn presets(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Separator => crate::services::tmux_status::SEPARATORS,
-            Self::Colour => crate::services::tmux_status::SEPARATOR_COLOURS,
+            Self::Separator => crate::tab_look::SEPARATORS,
+            Self::Colour => crate::tab_look::SEPARATOR_COLOURS,
         }
     }
 
     /// Why `value` cannot be chosen, or `None`.
     pub fn error(self, value: &str) -> Option<&'static str> {
         match self {
-            Self::Separator => crate::services::tmux_status::separator_error(value),
-            Self::Colour => crate::services::tmux_status::colour_error(value),
+            Self::Separator => crate::tab_look::separator_error(value),
+            Self::Colour => crate::tab_look::colour_error(value),
         }
     }
 }

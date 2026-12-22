@@ -6,7 +6,7 @@ use crate::modal::{
     TabPickerKind, TabPickerModal, ThemePickerModal,
 };
 use crate::models::{CustomClaudeButton, Settings};
-use crate::ui::widgets::TextInput;
+use crate::text_input::TextInput;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 pub const EDITORS: [(&str, &str); 10] = [
@@ -112,7 +112,7 @@ pub struct SettingsModal {
     /// Appearance page is drawn by forestui itself, so Cancel has nothing
     /// to undo.
     pub tab_tag_dim: bool,
-    pub tab_icon_position: crate::services::tmux_status::IconPosition,
+    pub tab_icon_position: crate::tab_look::IconPosition,
     /// Always a valid separator and colour: the settings file's values are
     /// checked on load, and the pickers only return valid ones.
     pub tab_separator: String,
@@ -228,7 +228,7 @@ impl SettingsModal {
     }
 
     /// The fewest rows that show any section: its header and its control.
-    pub const MIN_PAGE_ROWS: u16 = 1 + crate::ui::widgets::BUTTON_HEIGHT;
+    pub const MIN_PAGE_ROWS: u16 = 1 + crate::modal::BUTTON_HEIGHT;
 
     /// Whether the page has room to show the focused section — any section.
     pub fn page_reachable(&self) -> bool {

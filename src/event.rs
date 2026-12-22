@@ -5,20 +5,51 @@
 //! Everything lands in one `mpsc::UnboundedReceiver<AppEvent>`, so the main loop
 //! stays a plain `while let Some(event) = rx.recv().await`.
 
+use crate::agent_status::{Indicator, Screen};
+pub use crate::models::Severity;
 use crate::models::{ClaudeSession, GitHubIssue, Worktree};
 use crate::services::github::AuthStatus;
+use crate::services::tmux_control::Notice;
+use crate::services::tmux_view::TmuxView;
 use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{self, Event, MouseEventKind};
-use std::time::Duration;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
 
-/// Severity of a transient notification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Severity {
-    Information,
-    Warning,
-    Error,
+/// Background results and tmux events for the agent status engine
+/// (`app/agents.rs`).
+#[derive(Debug)]
+pub enum AgentEvent {
+    /// The engine's own 50ms clock (see [`start`]).
+    Tick,
+    /// Something tmux pushed over the control connection.
+    Tmux(Notice),
+    /// Who is looking at what, freshly read — on the connection with this
+    /// generation (a read that outlived its connection is dropped).
+    View(Box<TmuxView>, u64),
+    /// What a previous run left on this session's windows: windows carrying
+    /// forestui's formats, the tags of the windows forestui opened, and
+    /// unseen flags to restore.
+    Seed {
+        managed: Vec<String>,
+        tags: Vec<(String, String)>,
+        unseen: Vec<(String, Indicator)>,
+        generation: u64,
+    },
+    /// The windows that exist on forestui's session, read after a close
+    /// notice, as of `asked` — `None` when the read failed, which is not
+    /// "nothing exists".
+    Windows {
+        existing: Option<HashSet<String>>,
+        asked: Instant,
+        generation: u64,
+    },
+    /// Screen checks: per session, what its pane shows (`None` when the pane
+    /// did not look like Claude's) and a digest of the pane's text, to tell a
+    /// pane still being written to from one that went still.
+    Screens(Vec<(String, Option<Screen>, u64)>, u64),
 }
 
 /// Where a freshly loaded branch list should go.
@@ -134,7 +165,7 @@ pub enum AppEvent {
     FsLost(Option<String>),
     /// The folders to watch were worked out off the loop; the bool asks for
     /// every watch to be dropped and re-added (a reconcile).
-    WatchPlan(Box<crate::app::watch::Plan>, bool),
+    WatchPlan(Box<crate::services::watch_plan::Plan>, bool),
     /// A repository's git common dir was resolved, for its watches.
     GitCommonDir {
         repo_id: Uuid,
@@ -219,7 +250,7 @@ pub enum AppEvent {
     /// Reload the detail pane only.
     ReloadDetail,
     /// The agent status engine's background results and tmux's own events.
-    Agents(crate::app::agents::AgentEvent),
+    Agents(AgentEvent),
 }
 
 impl AppEvent {
@@ -355,10 +386,7 @@ pub fn start() -> (EventTx, UnboundedReceiver<AppEvent>) {
         let mut beat = false;
         loop {
             interval.tick().await;
-            if tick_tx
-                .send(AppEvent::Agents(crate::app::agents::AgentEvent::Tick))
-                .is_err()
-            {
+            if tick_tx.send(AppEvent::Agents(AgentEvent::Tick)).is_err() {
                 break;
             }
             beat = !beat;

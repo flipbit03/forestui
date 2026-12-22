@@ -537,7 +537,10 @@ fn settings_page(
 /// A separator as Settings names it: the preset's label and the character,
 /// or the custom character alone.
 fn separator_label(separator: &str) -> String {
-    match ts::SEPARATORS.iter().find(|(_, value)| *value == separator) {
+    match crate::tab_look::SEPARATORS
+        .iter()
+        .find(|(_, value)| *value == separator)
+    {
         Some((label, " ")) => label.to_string(),
         Some((label, value)) => format!("{label} {value}"),
         None => format!("custom {separator}"),
@@ -546,7 +549,7 @@ fn separator_label(separator: &str) -> String {
 
 /// A separator colour as Settings names it.
 fn colour_label(colour: &str) -> String {
-    match ts::SEPARATOR_COLOURS
+    match crate::tab_look::SEPARATOR_COLOURS
         .iter()
         .find(|(_, value)| *value == colour)
     {
@@ -908,15 +911,15 @@ mod tests {
                 .collect::<String>()
         };
         assert_eq!(
-            text(ts::IconPosition::Middle),
+            text(crate::tab_look::IconPosition::Middle),
             "7:yolo|myrepo:feature   7:yolo◓myrepo:feature   7:yolo✓myrepo:feature   7:yolo◓myrepo:feature*"
         );
         assert_eq!(
-            text(ts::IconPosition::Start),
+            text(crate::tab_look::IconPosition::Start),
             "7:yolo|myrepo:feature   7:◓yolo|myrepo:feature   7:✓yolo|myrepo:feature   7:◓yolo|myrepo:feature*"
         );
         assert_eq!(
-            text(ts::IconPosition::End),
+            text(crate::tab_look::IconPosition::End),
             "7:yolo|myrepo:feature   7:yolo|myrepo:feature◓   7:yolo|myrepo:feature✓   7:yolo|myrepo:feature◓*"
         );
 

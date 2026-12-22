@@ -3,7 +3,7 @@
 use super::{Action, App, DetailItem, Field, Focus, PAGE_STEP};
 use crate::modal::{AddRepositoryModal, Modal, SettingsModal};
 use crate::models::SelectionKind;
-use crate::ui::widgets::{TextInput, is_plain_press};
+use crate::text_input::{TextInput, is_plain_press};
 
 /// Every key binding, in the order the footer renders them: `q` comes
 /// right after `a`, where a clipped footer still shows it. The footer is the complete key surface — there is no help

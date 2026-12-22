@@ -433,17 +433,15 @@ fn default_sidebar_width() -> u16 {
 }
 
 fn default_tab_icon_position() -> String {
-    crate::services::tmux_status::IconPosition::default()
-        .slug()
-        .into()
+    crate::tab_look::IconPosition::default().slug().into()
 }
 
 fn default_tab_separator() -> String {
-    crate::services::tmux_status::DEFAULT_SEPARATOR.into()
+    crate::tab_look::DEFAULT_SEPARATOR.into()
 }
 
 fn default_tab_separator_colour() -> String {
-    crate::services::tmux_status::DEFAULT_SEPARATOR_COLOUR.into()
+    crate::tab_look::DEFAULT_SEPARATOR_COLOUR.into()
 }
 
 /// Any JSON value, so a wrong type is a value to fall back from rather than
@@ -477,7 +475,7 @@ fn lenient_tab_icon_position<'de, D: serde::Deserializer<'de>>(
 ) -> Result<String, D::Error> {
     lenient_string(
         deserializer,
-        |v| crate::services::tmux_status::IconPosition::from_slug(v).is_some(),
+        |v| crate::tab_look::IconPosition::from_slug(v).is_some(),
         default_tab_icon_position,
     )
 }
@@ -487,7 +485,7 @@ fn lenient_tab_separator<'de, D: serde::Deserializer<'de>>(
 ) -> Result<String, D::Error> {
     lenient_string(
         deserializer,
-        |v| crate::services::tmux_status::separator_error(v).is_none(),
+        |v| crate::tab_look::separator_error(v).is_none(),
         default_tab_separator,
     )
 }
@@ -497,7 +495,7 @@ fn lenient_tab_separator_colour<'de, D: serde::Deserializer<'de>>(
 ) -> Result<String, D::Error> {
     lenient_string(
         deserializer,
-        |v| crate::services::tmux_status::colour_error(v).is_none(),
+        |v| crate::tab_look::colour_error(v).is_none(),
         default_tab_separator_colour,
     )
 }
@@ -672,6 +670,14 @@ pub struct AppStateData {
     /// D4): it is a list of paths that takes seconds to re-add.
     #[serde(default)]
     pub workspaces: Vec<Workspace>,
+}
+
+/// Severity of a transient notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Information,
+    Warning,
+    Error,
 }
 
 #[cfg(test)]

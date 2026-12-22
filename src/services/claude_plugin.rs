@@ -176,7 +176,7 @@ pub fn set_opted_out_at(path: &Path, opted_out: bool) -> Result<(), String> {
 
 /// Whether this build installs the integration by itself.
 fn auto_install_enabled() -> bool {
-    crate::cli::VERSION != "0.0.0" || std::env::var(AUTO_INSTALL_ENV).is_ok_and(|v| v == "1")
+    !crate::version::is_source_build() || std::env::var(AUTO_INSTALL_ENV).is_ok_and(|v| v == "1")
 }
 
 /// One line saying whether the integration installs itself here, for the
@@ -211,7 +211,7 @@ pub fn auto_install() -> Result<Option<String>, String> {
     let status = status();
     let opted_out = opted_out();
     let env_opt_in = std::env::var(AUTO_INSTALL_ENV).is_ok_and(|v| v == "1");
-    let source_build = crate::cli::VERSION == "0.0.0";
+    let source_build = crate::version::is_source_build();
     let message = match auto_action(
         &status,
         opted_out,
