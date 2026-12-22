@@ -23,6 +23,7 @@
 
 use super::App;
 use crate::event::{AppEvent, EventTx, Severity};
+use crate::services::claude_session::{self, SessionScope};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -225,8 +226,8 @@ fn real_via_parent(path: &Path) -> PathBuf {
 /// without touching the filesystem, turned into a [`Plan`] off it.
 #[derive(Debug, Clone, Default)]
 pub struct WatchInputs {
-    /// The selected pane's path, and whether it lists everything below it.
-    pub selected: Option<(String, bool)>,
+    /// The sessions the selected pane lists.
+    pub selected: Option<SessionScope>,
     /// Worktree folders outside the selected workspace whose sessions its
     /// list also shows (issue #74 R7).
     pub selected_worktrees: Vec<String>,
@@ -257,24 +258,21 @@ pub fn plan(inputs: &WatchInputs) -> Plan {
     let mut targets = Targets {
         live_dir: Some(real(&crate::services::live::live_dir())),
         claude_sessions_dir: Some(real(&crate::services::live::claude_sessions_dir())),
-        projects_dir: Some(real(&crate::services::claude_session::claude_projects_dir())),
+        projects_dir: Some(real(&claude_session::claude_projects_dir())),
         ..Targets::default()
     };
-    if let Some((path, under)) = &inputs.selected {
-        targets.session_dirs = crate::services::claude_session::session_dirs(path, *under);
-        targets.session_names = Some(crate::services::claude_session::session_folder_names(
-            path, *under,
-        ));
+    if let Some(scope) = &inputs.selected {
+        targets.session_dirs = claude_session::session_dirs(scope);
+        targets.session_names = Some(claude_session::session_folder_names(scope));
     }
     for worktree in &inputs.selected_worktrees {
+        let scope = SessionScope::Exact(worktree.clone());
         targets
             .session_dirs
-            .extend(crate::services::claude_session::session_dirs(
-                worktree, false,
-            ));
+            .extend(claude_session::session_dirs(&scope));
         targets
             .session_extra_names
-            .push(crate::services::claude_session::session_folder_names(worktree, false).0);
+            .push(claude_session::session_folder_names(&scope).0);
     }
     targets.repos = inputs
         .repos
@@ -452,7 +450,7 @@ impl App {
         // first session would go unnoticed until a reconcile. Both are
         // created empty, which is what the plugin and Claude would do anyway.
         let _ = std::fs::create_dir_all(crate::services::live::live_dir());
-        let _ = std::fs::create_dir_all(crate::services::claude_session::claude_projects_dir());
+        let _ = std::fs::create_dir_all(claude_session::claude_projects_dir());
         // Claude's own registry of running sessions too: a Claude started
         // before it existed would otherwise go unnoticed until a reconcile.
         let _ = std::fs::create_dir_all(crate::services::live::claude_sessions_dir());
@@ -503,7 +501,7 @@ impl App {
             selected: self
                 .state
                 .selected_path()
-                .map(|path| (path.clone(), self.is_workspace_path(&path))),
+                .map(|path| self.pane_scope(&path)),
             selected_worktrees: self
                 .state
                 .selection

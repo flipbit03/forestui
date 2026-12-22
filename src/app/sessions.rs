@@ -4,7 +4,7 @@
 use super::{Action, App, DetailItem, SESSION_LIMIT};
 use crate::event::{AppEvent, Severity};
 use crate::models::ClaudeSession;
-use crate::services::claude_session;
+use crate::services::claude_session::{self, SessionScope};
 use crate::services::live::LiveSession;
 
 impl App {
@@ -246,14 +246,11 @@ impl App {
         // below it, so a transcript not filed under its own cwd's folder is
         // not dropped by the refresh and re-added by the next scan — and a
         // card from a repository's worktree at that worktree.
-        let scopes: Vec<(String, String, bool)> = sessions
+        let scopes: Vec<(String, SessionScope)> = sessions
             .iter()
-            .map(|s| {
-                let (scope, under) = self.session_scope(&path, s);
-                (s.id.clone(), scope, under)
-            })
+            .map(|s| (s.id.clone(), self.session_scope(&path, s)))
             .collect();
-        for (id, read_path, under) in scopes {
+        for (id, scope) in scopes {
             if !self.sessions_refreshing.insert(id.clone()) {
                 continue;
             }
@@ -262,11 +259,7 @@ impl App {
             let event_path = path.clone();
             tokio::spawn(async move {
                 let session = tokio::task::spawn_blocking(move || {
-                    if under {
-                        claude_session::refresh_one_under(&read_path, &read_id)
-                    } else {
-                        claude_session::refresh_one(&read_path, &read_id)
-                    }
+                    claude_session::refresh_one(&scope, &read_id)
                 })
                 .await
                 .ok()

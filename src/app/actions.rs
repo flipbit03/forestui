@@ -266,27 +266,19 @@ impl App {
                 // On a workspace pane the transcript is found the way the list
                 // found it: in any folder below the workspace, or at the
                 // repository worktree it ran in.
-                let (scope, under) = self.scope_of(&path, &session_id);
+                let scope = self.scope_of(&path, &session_id);
                 tokio::spawn(async move {
-                    let (read_path, read_id, rename_name) =
+                    let (read_scope, read_id, rename_name) =
                         (scope.clone(), session_id.clone(), name.clone());
                     let result = tokio::task::spawn_blocking(move || {
-                        if under {
-                            claude_session::rename_session_under(&read_path, &read_id, &rename_name)
-                        } else {
-                            claude_session::rename_session(&read_path, &read_id, &rename_name)
-                        }
+                        claude_session::rename_session(&read_scope, &read_id, &rename_name)
                     })
                     .await
                     .unwrap_or_else(|_| Err("the rename task panicked".to_string()));
                     let session = if result.is_ok() {
-                        let (p, id) = (scope, session_id.clone());
+                        let id = session_id.clone();
                         tokio::task::spawn_blocking(move || {
-                            if under {
-                                claude_session::refresh_one_under(&p, &id)
-                            } else {
-                                claude_session::refresh_one(&p, &id)
-                            }
+                            claude_session::refresh_one(&scope, &id)
                         })
                         .await
                         .ok()
@@ -330,7 +322,7 @@ impl App {
                 title,
             } => {
                 let tx = self.tx.clone();
-                let (task_path, under) = self.scope_of(&path, &session_id);
+                let scope = self.scope_of(&path, &session_id);
                 let task_id = session_id.clone();
                 tokio::spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
@@ -356,11 +348,7 @@ impl App {
                             }
                             Some(None) => {}
                         }
-                        if under {
-                            claude_session::delete_session_under(&task_path, &task_id)
-                        } else {
-                            claude_session::delete_session(&task_path, &task_id)
-                        }
+                        claude_session::delete_session(&scope, &task_id)
                     })
                     .await
                     .unwrap_or_else(|_| Err("the delete task panicked".to_string()));

@@ -9,6 +9,7 @@
 use super::App;
 use crate::event::AppEvent;
 use crate::models::{ClaudeSession, Repository, Selection, Workspace};
+use crate::services::claude_session::SessionScope;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -450,21 +451,30 @@ impl App {
             .collect()
     }
 
-    /// [`Self::session_scope`] for a session listed on the pane by id; one no
-    /// longer listed is looked up as the pane's own.
-    pub(super) fn scope_of(&self, pane_path: &str, session_id: &str) -> (String, bool) {
-        match self.sessions.iter().flatten().find(|s| s.id == session_id) {
-            Some(session) => self.session_scope(pane_path, session),
-            None => (pane_path.to_string(), self.is_workspace_path(pane_path)),
+    /// The sessions a pane lists: everything below a workspace, a repository's
+    /// or a worktree's own otherwise.
+    pub(super) fn pane_scope(&self, pane_path: &str) -> SessionScope {
+        if self.is_workspace_path(pane_path) {
+            SessionScope::Under(pane_path.to_string())
+        } else {
+            SessionScope::Exact(pane_path.to_string())
         }
     }
 
-    /// Which path and lookup a session's own operations (refresh, rename,
-    /// delete) use. On a workspace pane, a session inside the workspace's
-    /// folder is found across the workspace the way the list found it (the
-    /// `_under` lookups, `true`); one in a repository's worktree is found at
-    /// that worktree. Elsewhere it is the pane's own path.
-    pub fn session_scope(&self, pane_path: &str, session: &ClaudeSession) -> (String, bool) {
+    /// [`Self::session_scope`] for a session listed on the pane by id; one no
+    /// longer listed is looked up as the pane's own.
+    pub(super) fn scope_of(&self, pane_path: &str, session_id: &str) -> SessionScope {
+        match self.sessions.iter().flatten().find(|s| s.id == session_id) {
+            Some(session) => self.session_scope(pane_path, session),
+            None => self.pane_scope(pane_path),
+        }
+    }
+
+    /// Where a session's own operations (refresh, rename, delete) look for it.
+    /// On a workspace pane, a session inside the workspace's folder is found
+    /// across the workspace the way the list found it; one in a repository's
+    /// worktree is found at that worktree. Elsewhere it is the pane's own path.
+    pub fn session_scope(&self, pane_path: &str, session: &ClaudeSession) -> SessionScope {
         if self.is_workspace_path(pane_path)
             && let Some(cwd) = session.cwd.as_deref()
         {
@@ -475,11 +485,11 @@ impl App {
                 .is_some_and(|r| Path::new(cwd).starts_with(r))
                 || Path::new(cwd).starts_with(&root);
             if !inside {
-                return (cwd.to_string(), false);
+                return SessionScope::Exact(cwd.to_string());
             }
-            return (pane_path.to_string(), true);
+            return SessionScope::Under(pane_path.to_string());
         }
-        (pane_path.to_string(), false)
+        SessionScope::Exact(pane_path.to_string())
     }
 }
 
@@ -978,11 +988,11 @@ mod tests {
         let pane = s(root.clone());
         assert_eq!(
             app.session_scope(&pane, &card("/f/acme/api/feat")),
-            ("/f/acme/api/feat".to_string(), false)
+            SessionScope::Exact("/f/acme/api/feat".to_string())
         );
         assert_eq!(
             app.session_scope(&pane, &card(&s(root.join("api")))),
-            (pane.clone(), true)
+            SessionScope::Under(pane.clone())
         );
         app.sessions = None;
     }
