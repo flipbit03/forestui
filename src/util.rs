@@ -51,8 +51,7 @@ pub fn slugify(text: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// Human-readable relative time, matching the phrasing of Python's
-/// `humanize.naturaltime` so screen text is unchanged from the Textual build.
+/// Human-readable relative time: "3 hours ago", "2 days from now".
 pub fn naturaltime(when: DateTime<Utc>) -> String {
     let delta = Utc::now().signed_duration_since(when);
     let future = delta.num_seconds() < 0;
@@ -71,12 +70,12 @@ pub fn naturaltime(when: DateTime<Utc>) -> String {
 
 /// The bare magnitude phrase used by [`naturaltime`].
 ///
-/// A port of `humanize.naturaldelta`, which the Textual build called directly.
+/// A transcription of the `humanize` library's `naturaldelta`.
 /// Its shape is not obvious and the boundaries are not round numbers — sub-day
 /// units are *rounded* rather than truncated, and anything from 16 days up is
 /// fuzzed into months at 30.5 days each — so it is transcribed rather than
-/// reinvented. Getting this wrong is quiet: every session and issue card grows
-/// a slightly different timestamp than the Python build showed.
+/// reinvented. Getting this wrong is quiet: every session and issue card just
+/// shows a slightly wrong time.
 pub fn naturaldelta(secs: u64) -> String {
     const MINUTE: u64 = 60;
     const HOUR: u64 = 60 * MINUTE;
@@ -124,7 +123,7 @@ pub fn naturaldelta(secs: u64) -> String {
     }
 }
 
-/// Divide and round half to even, the way Python's `round` does. The tie
+/// Divide and round half to even. The tie
 /// matters: 90 seconds is 2 minutes but 150 seconds is also 2, not 3.
 fn round_half_even(value: u64, unit: u64) -> u64 {
     let quotient = value / unit;
@@ -306,7 +305,7 @@ pub fn strip_remote_prefix<'a>(branch: &'a str, remotes: &[String]) -> &'a str {
 
 /// Score a branch against a query. Lower is better; `None` means no match.
 ///
-/// Scoring tiers (identical to the Textual implementation):
+/// Scoring tiers:
 /// `0.0` exact, `0.5` exact on local name, `1.0` prefix on full name,
 /// `1.5` prefix on local name, `2.0` substring at a word boundary,
 /// `3.0` substring anywhere, `4.0+` fuzzy (Levenshtein) on path segments.
@@ -457,7 +456,7 @@ mod tests {
     use chrono::Duration;
 
     #[test]
-    fn slugify_matches_python() {
+    fn slugify_keeps_lowercase_words_and_dashes() {
         assert_eq!(slugify("My Forest!"), "my-forest");
         assert_eq!(slugify("forest"), "forest");
         assert_eq!(slugify("--a--b--"), "a-b");

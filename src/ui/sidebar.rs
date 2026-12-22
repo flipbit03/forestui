@@ -17,19 +17,17 @@ pub struct HoverReveal {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) -> Option<HoverReveal> {
-    // `#sidebar-header-box { height: 3; padding: 1 0 0 0; border-bottom: solid }`
-    // — a blank row, the centred status, then the rule that closes the box.
+    // The header box: a blank row, the centred status, then the rule that closes the box.
     let [header_area, tree_area] =
         Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(area);
 
-    // `#sidebar { border-right: solid }` runs the sidebar's whole height, header
-    // box included, so it is drawn over `area` rather than just the tree.
-    // Always the resting border colour: `#sidebar { border-right: solid $border }`
-    // had no focus rule, and focus is already legible from the cursor row, which
+    // The divider runs the sidebar's whole height, header box
+    // included, so it is drawn over `area` rather than just the tree.
+    // Always the resting border colour: focus is already legible from the cursor row, which
     // is the thing that actually moves.
     // Lit while the pointer rests on it or drags it, so the divider reads
     // as something to grab (issue #74 R13.4).
-    let divider = if app.divider_drag || app.hovered == Some(HitTarget::Divider) {
+    let divider = if app.divider.dragging || app.frame.hovered == Some(HitTarget::Divider) {
         theme::accent()
     } else {
         theme::border()
@@ -55,7 +53,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) -> Option<HoverReveal>
         return None;
     }
 
-    let hovered = match app.hovered {
+    let hovered = match app.frame.hovered {
         Some(HitTarget::SidebarRow(index)) | Some(HitTarget::SidebarToggle(index)) => Some(index),
         _ => None,
     };
@@ -210,7 +208,7 @@ fn indent(depth: u8) -> String {
     " ".repeat(usize::from(depth) * usize::from(INDENT))
 }
 
-/// `▼`/`▶`, the glyphs the Textual tree used — not the smaller `▾`/`▸`,
+/// `▼`/`▶`, not the smaller `▾`/`▸`,
 /// which read as a different control beside them. A row with nothing to
 /// fold gets a blank of the same width, so every name still starts in the
 /// same column.
@@ -288,7 +286,7 @@ fn icon_spans(icon: Option<Icon>) -> Vec<Span<'static>> {
 
 fn row_to_item(row: &SidebarRow, icon: Option<Icon>, hovered: bool) -> ListItem<'static> {
     // `ListItem`'s own style paints the whole row, so hover reads as a band
-    // across the sidebar exactly as Textual's `ListItem:hover` did.
+    // across the sidebar.
     let item = ListItem::new(row_line(row, icon));
     if hovered {
         item.style(Style::default().bg(theme::active().bg_hover))
@@ -376,7 +374,6 @@ mod tests {
             depth: 0,
         };
         let rendered = format!("{:?}", row_to_item(&row, None, false));
-        // The Textual build lost this to console-markup parsing; assert it survives.
         assert!(rendered.contains("release-2"));
         assert!(rendered.contains("wt-two"));
     }

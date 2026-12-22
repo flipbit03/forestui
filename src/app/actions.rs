@@ -14,6 +14,7 @@ use crate::modal::{
 };
 use crate::modal::{IntegrationAction, ModalOutcome};
 use crate::models::{CustomClaudeButton, Repository, Worktree};
+use crate::services::windows::{ClaudeRequest, WindowRequest};
 use crate::services::{claude_session, git, github, settings as settings_service, tmux};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -39,6 +40,13 @@ async fn load_branches(tx: EventTx, path: String, repo_id: Uuid, target: BranchT
 }
 
 impl App {
+    pub(super) fn fold_fetch_failed(&mut self, error: String) {
+        if let Some(Modal::CreateFromIssue(modal)) = self.modals.last_mut() {
+            modal.fetch_failed();
+        }
+        self.notify(format!("Fetch failed: {error}"), Severity::Error);
+    }
+
     // ------------------------------------------------------------------- modals
 
     pub(super) fn handle_modal_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
@@ -180,15 +188,16 @@ impl App {
                 // it was handed, rather than trusting a dialog to have left
                 // the global in the right place.
                 crate::theme::set_active(&self.settings.theme_name);
-                if let Err(error) = settings_service::save_settings(&self.settings) {
+                if let Err(error) = self.save_settings() {
                     self.notify(format!("Could not save settings: {error}"), Severity::Error);
                 } else {
                     self.notify("Settings saved", Severity::Information);
                 }
-                self.detail_index = 0;
+                self.pane.index = 0;
                 // The sidebar derives each row's branch suffix from
                 // `branch_prefix`, so a changed prefix has to rebuild the rows
                 // or they keep showing the old elision until something else does.
+                // The same rows in the same order: the cursor stays put.
                 self.rebuild_rows();
                 // The spinner style or the tab look may have changed; the
                 // sync re-sends exactly the tab values that differ.
@@ -228,28 +237,7 @@ impl App {
             // tab rename takes, and the only safe one while Claude holds the
             // transcript open.
             Some(window_id) => {
-                let tx = self.tx.clone();
-                let shown = name.clone();
-                tokio::spawn(async move {
-                    let renamed = tokio::task::spawn_blocking(move || {
-                        let renamed = tmux::rename_window_by_id(&window_id, &name);
-                        // The badge on screen names the window; refresh it in
-                        // the same breath so it does not spend the next sweep
-                        // interval telling the user the name they just changed.
-                        (renamed, crate::services::live::snapshot_checked())
-                    })
-                    .await
-                    .ok();
-                    match renamed {
-                        Some((true, sessions)) => {
-                            tx.info(format!(
-                                "Window renamed to '{shown}' — the session follows on its next prompt"
-                            ));
-                            tx.send(AppEvent::LiveSessions { sessions });
-                        }
-                        _ => tx.error("Could not rename the window"),
-                    }
-                });
+                self.request_window(WindowRequest::Rename { window_id, name });
             }
             // Stopped: append the same record `/rename` writes, then re-read
             // the transcript so the card shows the new name in the same fold
@@ -259,27 +247,19 @@ impl App {
                 // On a workspace pane the transcript is found the way the list
                 // found it: in any folder below the workspace, or at the
                 // repository worktree it ran in.
-                let (scope, under) = self.scope_of(&path, &session_id);
+                let scope = self.scope_of(&path, &session_id);
                 tokio::spawn(async move {
-                    let (read_path, read_id, rename_name) =
+                    let (read_scope, read_id, rename_name) =
                         (scope.clone(), session_id.clone(), name.clone());
                     let result = tokio::task::spawn_blocking(move || {
-                        if under {
-                            claude_session::rename_session_under(&read_path, &read_id, &rename_name)
-                        } else {
-                            claude_session::rename_session(&read_path, &read_id, &rename_name)
-                        }
+                        claude_session::rename_session(&read_scope, &read_id, &rename_name)
                     })
                     .await
                     .unwrap_or_else(|_| Err("the rename task panicked".to_string()));
                     let session = if result.is_ok() {
-                        let (p, id) = (scope, session_id.clone());
+                        let id = session_id.clone();
                         tokio::task::spawn_blocking(move || {
-                            if under {
-                                claude_session::refresh_one_under(&p, &id)
-                            } else {
-                                claude_session::refresh_one(&p, &id)
-                            }
+                            claude_session::refresh_one(&scope, &id)
                         })
                         .await
                         .ok()
@@ -304,9 +284,7 @@ impl App {
             ConfirmAction::RemoveRepository(repo_id) => {
                 self.state.remove_repository(repo_id);
                 self.watch.git_common.remove(&repo_id);
-                self.rebuild_rows();
-                self.sync_sidebar_index();
-                self.reload_detail();
+                self.refresh_sidebar_and_detail();
                 // Its admin folders leave the watch (a selection of nothing
                 // skips the detail reload's own re-plan).
                 self.watch_sync();
@@ -322,8 +300,13 @@ impl App {
                 session_id,
                 title,
             } => {
+                if self.refuse_while_opening(&session_id) {
+                    return;
+                }
+                // Shut to a Resume until the file is gone or was kept.
+                self.resumes.begin_check(&session_id);
                 let tx = self.tx.clone();
-                let (task_path, under) = self.scope_of(&path, &session_id);
+                let scope = self.scope_of(&path, &session_id);
                 let task_id = session_id.clone();
                 tokio::spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
@@ -349,11 +332,7 @@ impl App {
                             }
                             Some(None) => {}
                         }
-                        if under {
-                            claude_session::delete_session_under(&task_path, &task_id)
-                        } else {
-                            claude_session::delete_session(&task_path, &task_id)
-                        }
+                        claude_session::delete_session(&scope, &task_id)
                     })
                     .await
                     .unwrap_or_else(|_| Err("the delete task panicked".to_string()));
@@ -369,14 +348,11 @@ impl App {
                 window_id,
                 window_name,
             } => {
-                if tmux::select_window(&window_id) {
-                    self.notify(format!("Switched to {window_name}"), Severity::Information);
-                } else {
-                    // The window closed between the scan and the click; the
-                    // next sweep drops its badge.
-                    self.notify(format!("Window {window_name} is gone"), Severity::Warning);
-                    self.request_live_scan();
-                }
+                self.request_window(WindowRequest::Select {
+                    window_id,
+                    name: window_name,
+                    announce: true,
+                });
             }
         }
     }
@@ -390,7 +366,7 @@ impl App {
         };
         // A second confirm on the same worktree while git is still running
         // would race a duplicate removal and stack a second destructive modal.
-        if !self.removals_in_flight.insert(worktree_id) {
+        if !self.worktrees.begin_removal(worktree_id) {
             return;
         }
         let repo_path = repo.source_path.clone();
@@ -504,9 +480,7 @@ impl App {
             .map(|(_, w)| w.is_archived)
             .unwrap_or(false);
         self.state.set_archived(worktree_id, !archived);
-        self.rebuild_rows();
-        self.sync_sidebar_index();
-        self.reload_detail();
+        self.refresh_sidebar_and_detail();
     }
 
     pub(super) fn action_delete(&mut self) {
@@ -521,7 +495,7 @@ impl App {
         } else if let Some((_repo, worktree)) = self.state.selected_worktree() {
             let name = worktree.name.clone();
             let id = worktree.id;
-            if self.removals_in_flight.contains(&id) {
+            if self.worktrees.is_removing(&id) {
                 return;
             }
             self.modals.push(Modal::Confirm(ConfirmModal::new(
@@ -600,16 +574,10 @@ impl App {
         // A resume of this session was just checked or started: a second
         // click must not start another Claude — whether or not the live map
         // has caught up yet (it may already have dropped the crashed one).
-        // Entries past the gap say nothing any more.
-        self.resumes_in_flight
-            .retain(|_, at| at.elapsed() < super::RESUME_GAP);
-        if self.session_id(index).is_some_and(|id| {
-            self.resumes_in_flight.contains_key(&id) || self.resume_checks.contains(&id)
-        }) {
-            self.notify(
-                "This session is already being opened",
-                Severity::Information,
-            );
+        if self
+            .session_id(index)
+            .is_some_and(|id| self.refuse_while_opening(&id))
+        {
             return true;
         }
         let Some(session) = self.session_at(index) else {
@@ -617,7 +585,7 @@ impl App {
         };
         // Unit tests have no runtime for the check: they decide from the map.
         if cfg!(test) {
-            let Some(place) = self.live_sessions.get(&session.id).map(|l| l.place.clone()) else {
+            let Some(place) = self.live.sessions.get(&session.id).map(|l| l.place.clone()) else {
                 return false;
             };
             self.refuse_or_offer(place);
@@ -637,21 +605,31 @@ impl App {
             custom_button,
             seed: self.session_window_name(index),
         };
-        self.resume_checks.insert(session.id.clone());
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let id = check.session_id.clone();
-            let found = tokio::task::spawn_blocking(move || {
+        self.resumes.begin_check(&check.session_id);
+        let id = check.session_id.clone();
+        self.tx.send_from_blocking(
+            move || {
                 crate::services::live::session_place(&id).map(|found| found.map(|live| live.place))
-            })
-            .await
-            .ok()
-            .flatten();
-            tx.send(AppEvent::ResumeChecked(Box::new(
-                crate::event::ResumeCheck { found, ..check },
-            )));
-        });
+            },
+            move |found| {
+                AppEvent::ResumeChecked(Box::new(crate::event::ResumeCheck {
+                    found: found.flatten(),
+                    ..check
+                }))
+            },
+        );
         true
+    }
+
+    fn refuse_while_opening(&mut self, session_id: &str) -> bool {
+        let opening = self.resumes.is_opening(session_id);
+        if opening {
+            self.notify(
+                "This session is already being opened",
+                Severity::Information,
+            );
+        }
+        opening
     }
 
     /// A session already running: an offer to switch to its window, or —
@@ -691,7 +669,12 @@ impl App {
     /// refused (elsewhere), wherever the check found it — not where the map
     /// last put it. A check that could not run starts nothing.
     pub(super) fn fold_resume_checked(&mut self, check: crate::event::ResumeCheck) {
-        self.resume_checks.remove(&check.session_id);
+        self.resumes.end_check(&check.session_id);
+        self.resume_checked(check);
+        self.quit_if_settled();
+    }
+
+    fn resume_checked(&mut self, check: crate::event::ResumeCheck) {
         // Nothing is started on these paths; the next click may check again.
         match check.found {
             None => {
@@ -710,7 +693,7 @@ impl App {
         }
         // Another resume of this session started while this check ran: one
         // Claude per conversation.
-        if self.resumes_in_flight.contains_key(&check.session_id) {
+        if self.resumes.is_held(&check.session_id) {
             self.notify(
                 "This session is already being opened",
                 Severity::Information,
@@ -739,9 +722,9 @@ impl App {
         // The live map may still show the session in the window of a Claude
         // that just exited, until the new one reports; that sighting must
         // not end the hold.
-        if let Some(live) = self.live_sessions.get(&check.session_id) {
-            self.resume_stale_windows
-                .insert(check.session_id.clone(), live.place.key());
+        if let Some(live) = self.live.sessions.get(&check.session_id) {
+            self.resumes
+                .note_stale_place(&check.session_id, live.place.key());
         }
         self.start_claude(
             &check.home,
@@ -854,24 +837,24 @@ impl App {
                 }
             }
             Action::GoToTab { window_id, .. } => {
-                if !tmux::select_window(&window_id) {
-                    // The window closed between the scan and the click; the
-                    // next scan redraws the card.
-                    let name = self
-                        .live_sessions
-                        .values()
-                        .flat_map(|live| live.copies())
-                        .find_map(|copy| match copy.place {
-                            crate::services::live::LivePlace::Window {
-                                window_id: id,
-                                window_name,
-                            } if id == window_id => Some(window_name),
-                            _ => None,
-                        })
-                        .unwrap_or(window_id);
-                    self.notify(format!("Window {name} is gone"), Severity::Warning);
-                    self.request_live_scan();
-                }
+                let name = self
+                    .live
+                    .sessions
+                    .values()
+                    .flat_map(|live| live.copies())
+                    .find_map(|copy| match copy.place {
+                        crate::services::live::LivePlace::Window {
+                            window_id: id,
+                            window_name,
+                        } if id == window_id => Some(window_name),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| window_id.clone());
+                self.request_window(WindowRequest::Select {
+                    window_id,
+                    name,
+                    announce: false,
+                });
             }
             // Drawn disabled, so never reached through a click or Enter.
             Action::LiveElsewhere(_) => {}
@@ -919,7 +902,7 @@ impl App {
         // A session running somewhere unreachable can be renamed by neither
         // mechanism: no window to rename, and its Claude is mid-write on the
         // transcript an append would race.
-        let live_window = match self.live_sessions.get(&id).map(|live| &live.place) {
+        let live_window = match self.live.sessions.get(&id).map(|live| &live.place) {
             Some(crate::services::live::LivePlace::Elsewhere { .. }) => {
                 self.notify(
                     "Session is running elsewhere — rename it there with /rename",
@@ -963,12 +946,19 @@ impl App {
     }
 
     fn action_delete_session(&mut self, index: usize, path: &str) {
+        // Its Claude is not in the live map yet, but on its way.
+        if self
+            .session_id(index)
+            .is_some_and(|id| self.refuse_while_opening(&id))
+        {
+            return;
+        }
         let Some(session) = self.session_at(index) else {
             return;
         };
         // The control is drawn disabled for a live session, but the drawn
         // snapshot can be a sweep older than the map — refuse here too.
-        if let Some(live) = self.live_sessions.get(&session.id) {
+        if let Some(live) = self.live.sessions.get(&session.id) {
             let place = match &live.place {
                 crate::services::live::LivePlace::Window { window_name, .. } => {
                     format!("open in window '{window_name}'")
@@ -1013,68 +1003,29 @@ impl App {
 
     fn open_in_editor(&mut self, path: &str) {
         let editor = self.settings.default_editor.clone();
-
         if tmux::is_inside_tmux() && tmux::is_tui_editor(&editor) {
-            let name = self.state.tmux_window_name(path);
-            match tmux::create_editor_window(&name, path, &editor) {
-                Some(tmux::EditorWindow::Opened(window_id, window_name)) => {
-                    self.agents_track_window(&window_id, tmux::WindowKind::Edit.as_str());
-                    self.notify(
-                        format!("Opened {editor} in {window_name}"),
-                        Severity::Information,
-                    );
-                    return;
-                }
-                Some(tmux::EditorWindow::Reused) => return,
-                // Starting the editor again, outside tmux, would put a
-                // second editor on the same files where nobody can see it.
-                Some(tmux::EditorWindow::Unreachable) => {
-                    self.notify("Could not switch to the editor window", Severity::Error);
-                    return;
-                }
-                None => {}
-            }
-        }
-
-        // GUI editor, or not inside tmux: spawn it detached.
-        let mut parts = editor.split_whitespace();
-        let Some(program) = parts.next() else {
-            return;
-        };
-        let args: Vec<&str> = parts.collect();
-        match std::process::Command::new(program)
-            .args(&args)
-            .arg(path)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(_) => self.notify(format!("Opened in {program}"), Severity::Information),
-            Err(_) => self.notify(format!("Editor '{editor}' not found"), Severity::Error),
+            self.request_window(WindowRequest::Editor {
+                name: self.state.tmux_window_name(path),
+                path: path.to_string(),
+                editor,
+            });
+        } else {
+            self.spawn_editor(&editor, path);
         }
     }
 
     fn open_in_terminal(&mut self, path: &str) {
-        let name = self.state.tmux_window_name(path);
-        if let Some((window_id, window_name)) = tmux::create_shell_window(&name, path) {
-            self.agents_track_window(&window_id, tmux::WindowKind::Term.as_str());
-            self.notify(
-                format!("Opened terminal in {window_name}"),
-                Severity::Information,
-            );
-        } else {
-            self.notify("Failed to create terminal window", Severity::Error);
-        }
+        self.request_window(WindowRequest::Terminal {
+            name: self.state.tmux_window_name(path),
+            path: path.to_string(),
+        });
     }
 
     fn open_in_file_manager(&mut self, path: &str) {
-        let name = self.state.tmux_window_name(path);
-        if let Some((window_id, window_name)) = tmux::create_mc_window(&name, path) {
-            self.agents_track_window(&window_id, tmux::WindowKind::Files.as_str());
-            self.notify(format!("Opened mc in {window_name}"), Severity::Information);
-        } else {
-            self.notify("Failed to create mc window", Severity::Error);
-        }
+        self.request_window(WindowRequest::Files {
+            name: self.state.tmux_window_name(path),
+            path: path.to_string(),
+        });
     }
 
     fn start_claude(
@@ -1089,50 +1040,20 @@ impl App {
         // live map had already dropped, too), holds off a second one of the
         // same session until the new Claude has had time to report.
         if let Some(id) = resume_session_id {
-            self.resumes_in_flight
-                .insert(id.to_string(), std::time::Instant::now());
+            self.resumes.begin_open(id);
         }
-        let opening_name =
-            tmux::opening_window_name(seed_name.as_deref(), &self.state.tmux_window_name(path));
-        let launch = tmux::ClaudeLaunch {
-            resume_session_id,
+        self.request_window(WindowRequest::Claude(ClaudeRequest {
+            name: tmux::opening_window_name(
+                seed_name.as_deref(),
+                &self.state.tmux_window_name(path),
+            ),
+            path: path.to_string(),
+            resume: resume_session_id.map(str::to_string),
             yolo,
-            custom_command: custom.as_ref().map(|b| b.command.as_str()),
-            custom_prefix: custom.as_ref().map(|b| b.prefix.as_str()),
+            custom,
             remote_control: self.settings.remote_control
                 && crate::services::claude_cli::remote_control_supported(),
-        };
-        let window = tmux::create_claude_window(&opening_name, path, launch);
-
-        match window {
-            Some((window_id, window_name)) => {
-                // Dress the window now, before the live scan can see Claude
-                // running in it: its tag and tab format are in place from
-                // the first frame.
-                self.agents_track_window(&window_id, launch.tag());
-                let verb = if resume_session_id.is_some() {
-                    "Resuming"
-                } else {
-                    "Started"
-                };
-                let label = match (&custom, yolo) {
-                    (Some(button), _) => format!(" ({})", button.label),
-                    (None, true) => " (YOLO)".to_string(),
-                    (None, false) => String::new(),
-                };
-                self.notify(
-                    format!("{verb} Claude{label} in {window_name}"),
-                    Severity::Information,
-                );
-            }
-            None => {
-                // Nothing started: a retry must not be told "already resuming".
-                if let Some(id) = resume_session_id {
-                    self.resumes_in_flight.remove(id);
-                }
-                self.notify("Failed to create Claude window", Severity::Error);
-            }
-        }
+        }));
     }
 
     pub(super) fn submit_rename(&mut self, field: Field) {
@@ -1147,7 +1068,7 @@ impl App {
 
         match field {
             Field::WorktreeName => {
-                let new_name = self.name_input.value().to_string();
+                let new_name = self.rename.name.value().to_string();
                 if new_name.is_empty() || new_name == old_name {
                     return;
                 }
@@ -1167,7 +1088,7 @@ impl App {
                 // the listing shows the new path while the config still holds
                 // the old one, which reads as "removed" to the reconcile.
                 // Every exit below releases the protection by event.
-                self.renames_in_flight.insert(worktree_id);
+                self.worktrees.begin_rename(worktree_id);
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     if tokio::fs::try_exists(&new_path).await.unwrap_or(false) {
@@ -1198,7 +1119,7 @@ impl App {
                 });
             }
             Field::BranchName => {
-                let new_branch = self.branch_input.value().to_string();
+                let new_branch = self.rename.branch.value().to_string();
                 if new_branch.is_empty() || new_branch == old_branch {
                     return;
                 }
@@ -1206,7 +1127,7 @@ impl App {
                 // Reconcile-protected like the directory rename: a listing
                 // captured mid-rename must not "correct" the branch either
                 // direction while git is still deciding.
-                self.renames_in_flight.insert(worktree_id);
+                self.worktrees.begin_rename(worktree_id);
                 let tx = self.tx.clone();
                 let requested = new_branch.clone();
                 tokio::spawn(async move {
@@ -1237,9 +1158,7 @@ impl App {
         let repo_id = repo.id;
         self.state.add_repository(repo);
         self.state.select_repository(repo_id);
-        self.rebuild_rows();
-        self.sync_sidebar_index();
-        self.reload_detail();
+        self.refresh_sidebar_and_detail();
         // Existing worktrees appear via the same reconcile scan that keeps
         // them fresh afterwards — there is no one-shot import to opt into.
         self.scan_worktrees(repo_id);
@@ -1271,7 +1190,7 @@ impl App {
         // writes `.git/worktrees/<name>` before the checkout finishes, and the
         // watch on it would otherwise let a scan adopt the half-made tree
         // under a name of its own, a moment before this flow's entry lands.
-        *self.creates_in_flight.entry(repo_id).or_insert(0) += 1;
+        self.worktrees.begin_create(repo_id);
 
         tokio::spawn(async move {
             // Released on every way out of this task — success, failure, or
@@ -1378,5 +1297,241 @@ impl Drop for CreateEnded {
         self.tx.send(AppEvent::WorktreeCreateEnded {
             repo_id: self.repo_id,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::{
+        a_live_elsewhere, a_live_window, a_session, app_with_fixture, key,
+    };
+    use ratatui::crossterm::event::KeyCode;
+
+    #[tokio::test]
+    async fn delete_asks_for_confirmation_first() {
+        let (_dir, mut app) = app_with_fixture();
+        app.handle_key(key(KeyCode::Down));
+        let worktree_id = app
+            .state
+            .selection
+            .worktree_id()
+            .expect("worktree selected");
+
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(matches!(app.modals.last(), Some(Modal::Confirm(_))));
+        // Still there: nothing is destroyed before the user says yes.
+        assert!(app.state.find_worktree(worktree_id).is_some());
+
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.modals.is_empty());
+        // Still there: the entry leaves state only when git reports success.
+        assert!(app.state.find_worktree(worktree_id).is_some());
+
+        app.handle_event(AppEvent::WorktreeRemoveResult {
+            worktree_id,
+            outcome: Ok(git::RemoveOutcome::Removed),
+        });
+        assert!(app.state.find_worktree(worktree_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn archive_toggle_moves_the_worktree_out_of_the_active_list() {
+        let (_dir, mut app) = app_with_fixture();
+        app.handle_key(key(KeyCode::Down));
+        let worktree_id = app
+            .state
+            .selection
+            .worktree_id()
+            .expect("worktree selected");
+
+        app.handle_key(key(KeyCode::Char('h')));
+        let (_repo, worktree) = app.state.find_worktree(worktree_id).expect("still tracked");
+        assert!(worktree.is_archived);
+        assert_eq!(
+            app.rows.len(),
+            2,
+            "one repo + one remaining active worktree"
+        );
+    }
+
+    /// Resuming a session that is *running* must guard: an offer to switch
+    /// when it sits in one of our windows, a refusal when it runs somewhere
+    /// forestui will not take the user. A session with no live entry resumes
+    /// freely here (outside tests it is checked first-hand on the way).
+    ///
+    /// Exercised through `guard_open_session` directly, never through
+    /// `run_action(Resume…)`: the resume path really launches windows, and a
+    /// test binary inherits the developer's own `TMUX_PANE` — an earlier
+    /// version of this test opened a real window in a real tmux session.
+    /// The `cfg!(test)` gate in `services::tmux` now makes that impossible,
+    /// and this test stays off the launch path anyway.
+    #[tokio::test]
+    async fn resuming_an_open_session_offers_its_window_instead() {
+        let (_dir, mut app) = app_with_fixture();
+        let path = app.state.selected_path().expect("a selection");
+        app.sessions = Some(vec![a_session("one")]);
+        app.handle_event(AppEvent::LiveSessions {
+            sessions: Some(vec![a_live_window("one")]),
+        });
+
+        assert!(app.guard_open_session(0, &path, false, None));
+
+        let Some(crate::modal::Modal::Confirm(confirm)) = app.modals.last() else {
+            panic!("the guard did not open a dialog: {:?}", app.modals.last());
+        };
+        assert!(matches!(
+            confirm.action,
+            crate::modal::ConfirmAction::SwitchToWindow { .. }
+        ));
+        assert!(confirm.message.contains("claude:demo:wt"));
+
+        // Live elsewhere: nothing to offer and nothing to confirm — the
+        // guard refuses, and no second Claude starts on the conversation.
+        app.modals.clear();
+        app.handle_event(AppEvent::LiveSessions {
+            sessions: Some(vec![a_live_elsewhere("one", 4242)]),
+        });
+        assert!(app.guard_open_session(0, &path, true, None));
+        assert!(app.modals.is_empty(), "no dialog: {:?}", app.modals.last());
+        assert!(
+            app.notifications
+                .iter()
+                .any(|n| n.text.contains("live elsewhere") && n.text.contains("4242")),
+            "the refusal is said"
+        );
+
+        // No live entry at all: the guard declines and the resume may run.
+        app.modals.clear();
+        app.handle_event(AppEvent::LiveSessions {
+            sessions: Some(Vec::new()),
+        });
+        assert!(!app.guard_open_session(0, &path, false, None));
+        assert!(app.modals.is_empty(), "a free session must not guard");
+    }
+
+    /// Deleting a session asks first and really deletes after — and refuses
+    /// outright while a window holds the transcript open.
+    #[tokio::test]
+    async fn deleting_a_session_confirms_then_folds_the_result() {
+        let (_dir, mut app) = app_with_fixture();
+        let path = app.state.selected_path().expect("a selection");
+        app.meta.path = path.clone();
+        app.sessions = Some(vec![a_session("one")]);
+        app.state.toggle_pin(&path, "one");
+
+        // Open in a window: refused with a warning, no dialog.
+        app.live.sessions.insert("one".into(), a_live_window("one"));
+        app.run_action(Action::DeleteSession(0));
+        assert!(app.modals.is_empty(), "a live session must not confirm");
+        assert!(
+            app.notifications
+                .iter()
+                .any(|n| n.text.contains("close it first"))
+        );
+
+        // Not open: the confirm carries the session, and the fold removes the
+        // card, drops the pin and announces.
+        app.live.sessions.clear();
+        app.run_action(Action::DeleteSession(0));
+        let Some(crate::modal::Modal::Confirm(confirm)) = app.modals.last() else {
+            panic!("no confirmation dialog");
+        };
+        assert!(matches!(
+            confirm.action,
+            crate::modal::ConfirmAction::DeleteClaudeSession { .. }
+        ));
+
+        app.handle_event(AppEvent::SessionDeleted {
+            path: path.clone(),
+            session_id: "one".into(),
+            title: "session one".into(),
+            result: Ok(()),
+        });
+        assert!(app.sessions.as_ref().is_some_and(Vec::is_empty));
+        assert!(!app.state.is_pinned(&path, "one"), "the pin outlived it");
+        assert!(
+            app.notifications
+                .iter()
+                .any(|n| n.text.contains("Deleted session"))
+        );
+
+        // A failed delete keeps the card and says why.
+        app.sessions = Some(vec![a_session("two")]);
+        app.handle_event(AppEvent::SessionDeleted {
+            path,
+            session_id: "two".into(),
+            title: "session two".into(),
+            result: Err("permission denied".into()),
+        });
+        assert_eq!(app.sessions.as_ref().map(Vec::len), Some(1));
+        assert!(
+            app.notifications
+                .iter()
+                .any(|n| n.text.contains("permission denied"))
+        );
+    }
+
+    /// The rename dialog continues the name that already exists, the way
+    /// tmux's own rename prompt does: the window's name for a live session,
+    /// the card's shown title otherwise — never an empty field on a session
+    /// that visibly has a name.
+    #[tokio::test]
+    async fn the_rename_dialog_seeds_with_the_current_name() {
+        let (_dir, mut app) = app_with_fixture();
+        let path = app.state.selected_path().expect("a selection");
+        app.meta.path = path.clone();
+
+        // Unnamed session: the shown title is its first prompt.
+        app.sessions = Some(vec![a_session("one")]);
+        app.run_action(Action::RenameSession(0));
+        let Some(crate::modal::Modal::RenameSession(modal)) = app.modals.last() else {
+            panic!("no rename dialog");
+        };
+        assert_eq!(modal.name.value(), "session one");
+        app.modals.clear();
+
+        // A chosen name outranks the fallback title.
+        app.sessions.as_mut().unwrap()[0].custom_title = Some("chosen name".into());
+        app.run_action(Action::RenameSession(0));
+        let Some(crate::modal::Modal::RenameSession(modal)) = app.modals.last() else {
+            panic!("no rename dialog");
+        };
+        assert_eq!(modal.name.value(), "chosen name");
+        app.modals.clear();
+
+        // Live: the window's name is the truest form of the current name.
+        app.live.sessions.insert("one".into(), a_live_window("one"));
+        app.run_action(Action::RenameSession(0));
+        let Some(crate::modal::Modal::RenameSession(modal)) = app.modals.last() else {
+            panic!("no rename dialog");
+        };
+        assert_eq!(modal.name.value(), "claude:demo:wt");
+        app.modals.clear();
+
+        // An over-long fallback title is clipped to what typing could produce.
+        app.live.sessions.clear();
+        app.sessions.as_mut().unwrap()[0].custom_title = None;
+        app.sessions.as_mut().unwrap()[0].title = "x".repeat(100);
+        app.run_action(Action::RenameSession(0));
+        let Some(crate::modal::Modal::RenameSession(modal)) = app.modals.last() else {
+            panic!("no rename dialog");
+        };
+        assert_eq!(
+            modal.name.value().chars().count(),
+            crate::modal::MAX_SESSION_NAME_LENGTH
+        );
+    }
+
+    #[tokio::test]
+    async fn actions_refuse_to_run_against_a_missing_directory() {
+        let (_dir, mut app) = app_with_fixture();
+        app.handle_key(key(KeyCode::Down));
+
+        // The fixture never creates the worktree directories on disk.
+        app.run_action(Action::Terminal);
+        assert_eq!(app.notifications.len(), 1);
+        assert!(app.notifications[0].text.contains("no longer exists"));
+        assert_eq!(app.notifications[0].severity, Severity::Error);
     }
 }

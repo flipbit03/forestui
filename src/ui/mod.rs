@@ -15,20 +15,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-/// The narrowest the divider can be dragged to (issue #74 R12).
-pub const SIDEBAR_MIN_WIDTH: u16 = 20;
-
-/// The sidebar width actually drawn for a chosen `width` in a body `body`
-/// columns wide: at least [`SIDEBAR_MIN_WIDTH`], at most half the body, and
-/// always leaving the detail pane ten columns — a terminal too narrow for the
-/// chosen width draws it narrower, without changing the choice.
-pub fn sidebar_width_for(width: u16, body: u16) -> u16 {
-    let half = (body / 2).max(SIDEBAR_MIN_WIDTH);
-    width
-        .clamp(SIDEBAR_MIN_WIDTH, half)
-        .min(body.saturating_sub(10).max(1))
-}
-
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     // Clickable regions are rebuilt every frame; nothing persists between them.
@@ -47,15 +33,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     draw_header(frame, app, header_area);
 
-    let sidebar_width = sidebar_width_for(app.sidebar_width, body_area.width);
+    let sidebar_width = crate::app::sidebar_width_for(app.divider.width, body_area.width);
     let [sidebar_area, detail_area] =
         Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(0)])
             .areas(body_area);
 
     // Remembered so the wheel can be routed to the pane under the pointer.
-    app.sidebar_rect = sidebar_area;
-    app.detail_rect = detail_area;
-    app.body_rect = body_area;
+    app.frame.sidebar = sidebar_area;
+    app.frame.detail = detail_area;
+    app.frame.body = body_area;
 
     let hover_reveal = sidebar::draw(frame, app, sidebar_area);
     // The divider is the sidebar's right border, the whole body tall: a
@@ -92,7 +78,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     if !app.modals.is_empty() {
-        // Textual's `ModalScreen` painted over the app rather than tinting it —
+        // Painted over the app rather than tinting it:
         // nothing behind a dialog is visible. A translucent backdrop leaves the
         // pane competing with the dialog for the eye. The theme picker is the
         // one exception: the panes behind it ARE its preview — moving the
@@ -113,12 +99,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
-    // Textual's stock `Header` also drew a `⭘` hard left. There it was a live
-    // control that opened the app menu; nothing here is behind it, and a button
-    // that cannot be pressed is worse than no button. Deliberately dropped, so
-    // this bar is one of the few places the Rust build does not match the
-    // Textual frame — the committed `baseline/python` frames still show it.
-    // The title is centred on the whole bar either way.
+    // The title is centred on the whole bar.
     //
     // A pending update rides along until the process exits, and the title
     // and notice are centred together as one piece. The notice falls back to
@@ -166,14 +147,13 @@ fn draw_footer(frame: &mut Frame, app: &mut App, area: Rect) {
     // the entries reflow, and the hit regions are recorded from this same
     // loop, so a click lands on what is drawn.
     for (key, label) in crate::app::bindings_for(app.state.selection_kind()) {
-        let hovered = app.hovered == Some(HitTarget::FooterKey(key));
+        let hovered = app.frame.hovered == Some(HitTarget::FooterKey(key));
         let badge = format!(" {key} ");
-        // `{label} `, matching Textual exactly: the badge already carries a
+        // `{label} `, not ` {label}  `: the badge already carries a
         // space inside its own background on each side, so the key sits one
         // column from its label and the single trailing space here plus the next
-        // badge's leading one put two between entries. The original
-        // ` {label}  ` spent two columns in each place, which pushed the last
-        // entries off a 150-column terminal that Textual fitted. The footer is
+        // badge's leading one put two between entries. Any more
+        // pushes the last entries off a 150-column terminal. The footer is
         // the complete key surface, so entries that do not fit simply clip —
         // a narrow terminal shows a prefix, never a different set.
         let text = format!("{label} ");
@@ -436,7 +416,8 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
 
         assert!(
-            app.hits
+            app.frame
+                .hits
                 .iter()
                 .any(|hit| hit.target == HitTarget::Notification),
             "the toast drew but claimed no cells"
@@ -510,7 +491,7 @@ mod tests {
             "an un-hovered overlong row must clip at the divider"
         );
 
-        app.hovered = Some(HitTarget::SidebarRow(1));
+        app.frame.hovered = Some(HitTarget::SidebarRow(1));
         terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
         let revealed = row_text(&terminal, worktree_row);
         let end = revealed

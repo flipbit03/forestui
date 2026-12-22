@@ -8,10 +8,13 @@ mod modal;
 mod models;
 mod services;
 mod state;
+mod tab_look;
 mod terminal;
+mod text_input;
 mod theme;
 mod ui;
 mod util;
+mod version;
 mod version_check;
 
 use app::App;
@@ -30,9 +33,9 @@ fn main() -> anyhow::Result<()> {
     // Re-executes into tmux and never returns when we are outside one.
     cli::ensure_tmux(&args)?;
 
-    // Running from source always behaves as dev mode, as the Textual build did.
+    // Running from source always behaves as dev mode.
     // The rename itself waits for the app's tmux connection (`App::on_start`).
-    let dev_mode = args.dev_mode || cli::VERSION == "0.0.0";
+    let dev_mode = args.dev_mode || version::is_source_build();
     let own_window_name = cli::window_name(dev_mode);
 
     services::settings::set_forest_path(args.forest_path.as_deref());
@@ -46,6 +49,11 @@ fn main() -> anyhow::Result<()> {
         args.input_modes(),
         own_window_name,
     ));
+    // Dropped, the runtime would wait for whatever its blocking tasks wait
+    // for — up to seconds, with a tmux that stopped answering. By now the loop
+    // is gone, and nobody could use what they bring. The moment they do get is
+    // for one that is writing a file.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
 
     if let Err(error) = &result {
         report_crash(error);
@@ -150,7 +158,7 @@ async fn run(
     own_window_name: String,
 ) -> anyhow::Result<()> {
     let (tx, mut rx) = event::start();
-    let mut app = App::new(tx, cli::VERSION.to_string());
+    let mut app = App::new(tx, version::VERSION.to_string());
     app.self_update = self_update;
     app.input_modes = modes;
     app.own_window_name = Some(own_window_name);
@@ -203,8 +211,8 @@ async fn run(
     outcome
 }
 
-/// Mirror the Textual build's crash handling: write a log, print it, and pause
-/// so the message is readable before the tmux window closes.
+/// Report a fatal error: write a log, print it, and pause so the
+/// message is readable before the tmux window closes.
 fn report_crash(error: &anyhow::Error) {
     let log_path = util::home_dir().join(".forestui-error.log");
     let report = format!("{error:?}\n");

@@ -3,11 +3,10 @@
 use super::{Action, App, DetailItem, Field, Focus, PAGE_STEP};
 use crate::modal::{AddRepositoryModal, Modal, SettingsModal};
 use crate::models::SelectionKind;
-use crate::ui::widgets::{TextInput, is_plain_press};
+use crate::text_input::{TextInput, is_plain_press};
 
-/// Every key binding, in the order the footer renders them: `q` is declared
-/// first in the Python bindings but carried `priority=True`, which sorted it
-/// after `a`. The footer is the complete key surface — there is no help
+/// Every key binding, in the order the footer renders them: `q` comes
+/// right after `a`, where a clipped footer still shows it. The footer is the complete key surface — there is no help
 /// screen, so a binding missing from this table is undiscoverable by design
 /// review, not by accident. `handle_key` below must handle every character
 /// listed here.
@@ -86,7 +85,7 @@ impl App {
         // keypress — the snapshot is also what Enter and the mouse act on.
         if self.focus == Focus::Detail
             && let Some((DetailItem::Field(field), _)) =
-                self.drawn_items.get(self.detail_index).cloned()
+                self.pane.drawn.get(self.pane.index).cloned()
             && self.handle_field_key(field, key)
         {
             return;
@@ -99,15 +98,15 @@ impl App {
                     Focus::Detail => Focus::Sidebar,
                 };
                 // Entering the pane should show where the cursor landed.
-                self.detail_follow_focus = true;
+                self.pane.follow_focus = true;
                 return;
             }
             KeyCode::Up => {
                 match self.focus {
                     Focus::Sidebar => self.move_sidebar(-1),
                     Focus::Detail => {
-                        self.detail_index = self.detail_index.saturating_sub(1);
-                        self.detail_follow_focus = true;
+                        self.pane.index = self.pane.index.saturating_sub(1);
+                        self.pane.follow_focus = true;
                     }
                 }
                 return;
@@ -116,17 +115,17 @@ impl App {
                 match self.focus {
                     Focus::Sidebar => self.move_sidebar(1),
                     Focus::Detail => {
-                        let len = self.drawn_items.len();
+                        let len = self.pane.drawn.len();
                         if len > 0 {
-                            self.detail_index = (self.detail_index + 1).min(len - 1);
+                            self.pane.index = (self.pane.index + 1).min(len - 1);
                         }
-                        self.detail_follow_focus = true;
+                        self.pane.follow_focus = true;
                     }
                 }
                 return;
             }
-            // Textual bound these to the viewport rather than the focus ring, so
-            // in the detail pane they page without moving the cursor.
+            // Bound to the viewport rather than the focus ring: in the detail
+            // pane they page without moving the cursor.
             KeyCode::PageUp => {
                 match self.focus {
                     Focus::Sidebar => self.move_sidebar(-PAGE_STEP),
@@ -149,7 +148,7 @@ impl App {
                         // path: act on what the user saw, and never fire a
                         // control the frame showed as disabled.
                         if let Some((DetailItem::Action(action), enabled)) =
-                            self.drawn_items.get(self.detail_index).cloned()
+                            self.pane.drawn.get(self.pane.index).cloned()
                             && enabled
                         {
                             self.run_action(action);
@@ -216,6 +215,8 @@ impl App {
                     &self.settings,
                 )))),
             KeyCode::Char('r') => {
+                // The cursor needs no moving: nothing in state changed yet,
+                // so the rows come out as they were.
                 self.rebuild_rows();
                 self.reload_detail();
                 // Refresh is the gesture for "I know something changed" — it
@@ -225,6 +226,9 @@ impl App {
             }
             KeyCode::Char('A') => {
                 self.state.show_archived = !self.state.show_archived;
+                // The section is the list's last, so no other row moves. (A
+                // cursor on a row it hides goes to the last one left, and the
+                // pane stays on the hidden worktree.)
                 self.rebuild_rows();
             }
             _ => {}
@@ -256,16 +260,16 @@ impl App {
         }
 
         let input = match field {
-            Field::WorktreeName => &mut self.name_input,
-            Field::BranchName => &mut self.branch_input,
+            Field::WorktreeName => &mut self.rename.name,
+            Field::BranchName => &mut self.rename.branch,
         };
         input.apply_edit_key(key)
     }
 
     fn reset_rename_fields(&mut self) {
         if let Some((_repo, worktree)) = self.state.selected_worktree() {
-            self.name_input = TextInput::new(worktree.name.clone());
-            self.branch_input = TextInput::new(worktree.branch.clone());
+            self.rename.name = TextInput::new(worktree.name.clone());
+            self.rename.branch = TextInput::new(worktree.branch.clone());
         }
     }
 }
@@ -330,5 +334,91 @@ mod binding_tests {
         assert_eq!(d(SelectionKind::Workspace), Some("Remove"));
         assert_eq!(d(SelectionKind::Repository), Some("Remove"));
         assert_eq!(d(SelectionKind::Worktree), Some("Delete"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::{app_with_fixture, ctrl, key, snapshot_drawn};
+    use ratatui::crossterm::event::KeyCode;
+
+    #[tokio::test]
+    async fn typing_in_a_rename_field_does_not_trigger_hotkeys() {
+        let (_dir, mut app) = app_with_fixture();
+        app.handle_key(key(KeyCode::Down));
+        app.sessions = Some(Vec::new());
+        snapshot_drawn(&mut app);
+
+        app.focus = Focus::Detail;
+        let index = app
+            .detail_items()
+            .iter()
+            .position(|item| *item == DetailItem::Field(Field::WorktreeName))
+            .expect("rename field present");
+        app.pane.index = index;
+        let original = app.rename.name.value().to_string();
+
+        // 'q' would otherwise quit.
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        assert!(app.rename.name.value().ends_with('q'));
+
+        // Escape undoes the edit and hands focus back, so hotkeys work again.
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.rename.name.value(), original);
+        assert_eq!(app.focus, Focus::Sidebar);
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(app.should_quit);
+    }
+
+    #[tokio::test]
+    async fn quit_hotkey_quits_and_unknown_keys_do_nothing() {
+        let (_dir, mut app) = app_with_fixture();
+        // `?` is deliberately unbound: the footer is the complete key surface.
+        app.handle_key(key(KeyCode::Char('?')));
+        assert!(app.notifications.is_empty());
+        assert!(app.modals.is_empty());
+
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(app.should_quit);
+    }
+
+    /// Defect B of issue #51: every binding fired on `Ctrl`+letter, so a
+    /// `Ctrl+A` that reached the pane — which is exactly what tmux's own
+    /// `bind C-a send-prefix` does — opened Add Repository, and `Ctrl+D`
+    /// started deleting a worktree. `Ctrl+C` stays quit.
+    #[tokio::test]
+    async fn control_modified_keys_never_fire_footer_bindings() {
+        let (_dir, mut app) = app_with_fixture();
+        let archived_before = app.state.show_archived;
+
+        for binding in ['a', 's', 'w', 'A', 'q'] {
+            app.handle_key(ctrl(KeyCode::Char(binding)));
+        }
+
+        assert!(app.modals.is_empty(), "a Ctrl combination opened a modal");
+        assert!(!app.should_quit, "Ctrl+Q quit the app");
+        assert_eq!(
+            app.state.show_archived, archived_before,
+            "Ctrl+A toggled the archived section"
+        );
+
+        app.handle_key(ctrl(KeyCode::Char('c')));
+        assert!(app.should_quit, "Ctrl+C no longer quits");
+    }
+
+    #[tokio::test]
+    async fn opening_a_modal_captures_keys() {
+        let (_dir, mut app) = app_with_fixture();
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.modals.len(), 1);
+
+        // 'q' now types into the modal instead of quitting.
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modals.is_empty());
     }
 }

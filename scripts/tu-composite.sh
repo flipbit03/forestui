@@ -2,22 +2,22 @@
 #
 # tu-composite.sh — pair the screenshots of two sweeps side by side.
 #
-#   usage: scripts/tu-composite.sh [<label-a>] [<label-b>]   (default: rust python)
+#   usage: scripts/tu-composite.sh [<label-a>] [<label-b>]   (default: mine main)
 #
-# tu-sweep.sh writes a PNG per use case under doc/rust-rewrite/screenshots/<label>/.
+# tu-sweep.sh writes a PNG per use case under doc/acceptance/screenshots/<label>/.
 # The committed text frames catch structural drift, but colour, focus rings and
 # selection highlights only exist in the pixels. This puts the two builds' frames
 # for the same case in one image so a difference is visible rather than inferred.
 #
-# Output lands in doc/rust-rewrite/screenshots/composite/ (gitignored with the
+# Output lands in doc/acceptance/screenshots/composite/ (gitignored with the
 # rest of the screenshots).
 
 set -uo pipefail
 
-A="${1:-rust}"
-B="${2:-python}"
+A="${1:-mine}"
+B="${2:-main}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SHOTS="$REPO/doc/rust-rewrite/screenshots"
+SHOTS="$REPO/doc/acceptance/screenshots"
 OUT="$SHOTS/composite"
 
 if [ ! -d "$SHOTS/$A" ] || [ ! -d "$SHOTS/$B" ]; then
@@ -27,9 +27,8 @@ fi
 
 mkdir -p "$OUT"
 
-# Pillow via uv: forestui is a terminal application and carries no Python
-# runtime of its own, so the dependency stays in the tool invocation rather than
-# becoming something a contributor has to install first.
+# Pillow via uv, so it stays in the tool invocation rather than becoming
+# something a contributor has to install first.
 A="$A" B="$B" SHOTS="$SHOTS" OUT="$OUT" uv run --quiet --with pillow python3 - <<'PY'
 import os
 import pathlib

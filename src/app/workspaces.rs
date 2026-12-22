@@ -9,6 +9,7 @@
 use super::App;
 use crate::event::AppEvent;
 use crate::models::{ClaudeSession, Repository, Selection, Workspace};
+use crate::services::claude_session::SessionScope;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -49,6 +50,13 @@ pub fn count_line(count: usize) -> String {
 }
 
 impl App {
+    pub(super) fn fold_workspace_scan_failed(&mut self, id: Uuid) {
+        // A change asked for since still gets its look.
+        if self.scans.workspaces.finish(&id) {
+            self.scan_workspace(id);
+        }
+    }
+
     /// Track a new workspace and select it.
     pub(super) fn add_workspace(&mut self, path: String, name: String) {
         let workspace = Workspace::new(name.trim().to_string(), path);
@@ -56,9 +64,7 @@ impl App {
         self.state.add_workspace(workspace);
         self.report_save_error();
         self.state.select_workspace(id);
-        self.rebuild_rows();
-        self.sync_sidebar_index();
-        self.reload_detail();
+        self.refresh_sidebar_and_detail();
         self.scan_workspace(id);
         self.watch_sync();
     }
@@ -115,21 +121,19 @@ impl App {
         let Some(workspace) = self.state.find_workspace(id) else {
             return;
         };
-        if !self.workspace_scans_in_flight.insert(id) {
-            self.workspace_rescan.insert(id);
+        if !self.scans.workspaces.request(&id) {
             return;
         }
         let path = crate::util::expanduser(&workspace.path);
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            match tokio::task::spawn_blocking(move || child_repositories(&path)).await {
-                Ok(Ok(children)) => tx.send(AppEvent::WorkspaceScanned { id, children }),
-                Ok(Err(_)) => tx.send(AppEvent::WorkspaceScanFailed { id }),
+        self.tx.send_from_blocking(
+            move || child_repositories(&path),
+            move |scanned| match scanned {
+                Some(Ok(children)) => AppEvent::WorkspaceScanned { id, children },
                 // "Could not check" must never read as "the folder is gone":
                 // that would hide a workspace whose folder is right there.
-                Err(_) => tx.send(AppEvent::WorkspaceScanFailed { id }),
-            }
-        });
+                Some(Err(_)) | None => AppEvent::WorkspaceScanFailed { id },
+            },
+        );
     }
 
     pub(super) fn scan_all_workspaces(&mut self) {
@@ -142,9 +146,8 @@ impl App {
     /// Fold a workspace scan: hide a workspace whose folder went away, show
     /// one that came back, and keep its child list current.
     pub(super) fn fold_workspace_scanned(&mut self, id: Uuid, children: Option<Vec<String>>) {
-        self.workspace_scans_in_flight.remove(&id);
+        let owed = self.scans.workspaces.finish(&id);
         if self.state.find_workspace(id).is_none() {
-            self.workspace_rescan.remove(&id);
             return;
         }
         // The folder changed again while this scan ran: look once more. A
@@ -153,7 +156,7 @@ impl App {
         // the selection — but a listing is: it is never worse than the one
         // on screen, and a workspace whose children keep changing must not
         // sit at "Scanning…" for ever.
-        if self.workspace_rescan.remove(&id) {
+        if owed {
             self.scan_workspace(id);
             if children.is_none() {
                 return;
@@ -445,21 +448,30 @@ impl App {
             .collect()
     }
 
-    /// [`Self::session_scope`] for a session listed on the pane by id; one no
-    /// longer listed is looked up as the pane's own.
-    pub(super) fn scope_of(&self, pane_path: &str, session_id: &str) -> (String, bool) {
-        match self.sessions.iter().flatten().find(|s| s.id == session_id) {
-            Some(session) => self.session_scope(pane_path, session),
-            None => (pane_path.to_string(), self.is_workspace_path(pane_path)),
+    /// The sessions a pane lists: everything below a workspace, a repository's
+    /// or a worktree's own otherwise.
+    pub(super) fn pane_scope(&self, pane_path: &str) -> SessionScope {
+        if self.is_workspace_path(pane_path) {
+            SessionScope::Under(pane_path.to_string())
+        } else {
+            SessionScope::Exact(pane_path.to_string())
         }
     }
 
-    /// Which path and lookup a session's own operations (refresh, rename,
-    /// delete) use. On a workspace pane, a session inside the workspace's
-    /// folder is found across the workspace the way the list found it (the
-    /// `_under` lookups, `true`); one in a repository's worktree is found at
-    /// that worktree. Elsewhere it is the pane's own path.
-    pub fn session_scope(&self, pane_path: &str, session: &ClaudeSession) -> (String, bool) {
+    /// [`Self::session_scope`] for a session listed on the pane by id; one no
+    /// longer listed is looked up as the pane's own.
+    pub(super) fn scope_of(&self, pane_path: &str, session_id: &str) -> SessionScope {
+        match self.sessions.iter().flatten().find(|s| s.id == session_id) {
+            Some(session) => self.session_scope(pane_path, session),
+            None => self.pane_scope(pane_path),
+        }
+    }
+
+    /// Where a session's own operations (refresh, rename, delete) look for it.
+    /// On a workspace pane, a session inside the workspace's folder is found
+    /// across the workspace the way the list found it; one in a repository's
+    /// worktree is found at that worktree. Elsewhere it is the pane's own path.
+    pub fn session_scope(&self, pane_path: &str, session: &ClaudeSession) -> SessionScope {
         if self.is_workspace_path(pane_path)
             && let Some(cwd) = session.cwd.as_deref()
         {
@@ -470,11 +482,11 @@ impl App {
                 .is_some_and(|r| Path::new(cwd).starts_with(r))
                 || Path::new(cwd).starts_with(&root);
             if !inside {
-                return (cwd.to_string(), false);
+                return SessionScope::Exact(cwd.to_string());
             }
-            return (pane_path.to_string(), true);
+            return SessionScope::Under(pane_path.to_string());
         }
-        (pane_path.to_string(), false)
+        SessionScope::Exact(pane_path.to_string())
     }
 }
 
@@ -875,12 +887,12 @@ mod tests {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         use ratatui::{Terminal, backend::TestBackend};
         let (_dir, mut app, _, _) = with_workspace();
-        app.sidebar_width = 60;
+        app.divider.width = 60;
         app.settings.sidebar_width = 60;
         let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
-        assert_eq!(app.sidebar_rect.width, 40, "drawn at half the body");
-        let divider = app.sidebar_rect.right() - 1;
+        assert_eq!(app.frame.sidebar.width, 40, "drawn at half the body");
+        let divider = app.frame.sidebar.right() - 1;
         let at = |kind| MouseEvent {
             kind,
             column: divider,
@@ -889,7 +901,7 @@ mod tests {
         };
         app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left)));
         app.handle_mouse(at(MouseEventKind::Up(MouseButton::Left)));
-        assert_eq!(app.sidebar_width, 60, "the choice is kept");
+        assert_eq!(app.divider.width, 60, "the choice is kept");
         assert_eq!(app.settings.sidebar_width, 60, "nothing saved");
     }
 
@@ -898,14 +910,14 @@ mod tests {
     async fn a_lost_release_never_leaves_the_divider_dragging() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         let (_dir, mut app, _, _) = with_workspace();
-        app.divider_drag = true;
+        app.divider.dragging = true;
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 80,
             row: 5,
             modifiers: KeyModifiers::NONE,
         });
-        assert!(!app.divider_drag);
+        assert!(!app.divider.dragging);
     }
 
     /// Where each card of a workspace says it ran (R7): a folder below the
@@ -973,11 +985,11 @@ mod tests {
         let pane = s(root.clone());
         assert_eq!(
             app.session_scope(&pane, &card("/f/acme/api/feat")),
-            ("/f/acme/api/feat".to_string(), false)
+            SessionScope::Exact("/f/acme/api/feat".to_string())
         );
         assert_eq!(
             app.session_scope(&pane, &card(&s(root.join("api")))),
-            (pane.clone(), true)
+            SessionScope::Under(pane.clone())
         );
         app.sessions = None;
     }
@@ -1056,7 +1068,7 @@ mod tests {
     /// the body, and leaves the detail pane ten columns on a tiny terminal.
     #[test]
     fn the_sidebar_width_is_clamped_where_it_is_drawn() {
-        use crate::ui::sidebar_width_for;
+        use crate::app::sidebar_width_for;
         assert_eq!(sidebar_width_for(35, 200), 35);
         assert_eq!(sidebar_width_for(5, 200), 20, "the minimum");
         assert_eq!(sidebar_width_for(150, 200), 100, "half the body");
@@ -1074,7 +1086,7 @@ mod tests {
         let (_dir, mut app, _, _) = with_workspace();
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
-        let divider = app.sidebar_rect.right() - 1;
+        let divider = app.frame.sidebar.right() - 1;
         let at = |kind, column| MouseEvent {
             kind,
             column,
@@ -1082,31 +1094,31 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left), divider));
-        assert!(app.divider_drag);
+        assert!(app.divider.dragging);
         app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 49));
-        assert_eq!(app.sidebar_width, 50);
+        assert_eq!(app.divider.width, 50);
         assert_eq!(app.settings.sidebar_width, 35, "not saved mid-drag");
         // Past the limits the divider holds at them.
         app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 2));
-        assert_eq!(app.sidebar_width, 20);
+        assert_eq!(app.divider.width, 20);
         app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 119));
-        assert_eq!(app.sidebar_width, 60);
+        assert_eq!(app.divider.width, 60);
         // Released anywhere — here over the detail pane — the drag ends.
         app.handle_mouse(at(MouseEventKind::Up(MouseButton::Left), 44));
-        assert!(!app.divider_drag);
-        assert_eq!(app.sidebar_width, 45);
+        assert!(!app.divider.dragging);
+        assert_eq!(app.divider.width, 45);
         assert_eq!(app.settings.sidebar_width, 45, "saved on release");
 
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
-        let divider = app.sidebar_rect.right() - 1;
+        let divider = app.frame.sidebar.right() - 1;
         assert_eq!(divider, 44);
-        app.divider_last_press = None;
+        app.divider.last_press = None;
         app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left), divider));
         app.handle_mouse(at(MouseEventKind::Up(MouseButton::Left), divider));
         app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left), divider));
-        assert_eq!(app.sidebar_width, 35, "a double-click resets");
+        assert_eq!(app.divider.width, 35, "a double-click resets");
         assert_eq!(app.settings.sidebar_width, 35);
-        assert!(!app.divider_drag);
+        assert!(!app.divider.dragging);
 
         let settings: crate::models::Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.sidebar_width, 35);
@@ -1176,7 +1188,7 @@ mod tests {
         ] {
             let mut live = LiveSession::new(id, LivePlace::Elsewhere { pid: 1 });
             live.cwd = cwd.to_string_lossy().to_string();
-            app.live_sessions.insert(id.into(), live);
+            app.live.sessions.insert(id.into(), live);
             app.agents
                 .tracker
                 .observe(id, crate::agent_status::AgentState::Working, 1, false);
@@ -1248,22 +1260,22 @@ mod tests {
     async fn transcript_changes_are_throttled() {
         let (_dir, mut app, _, _) = with_workspace();
         let path = app.state.selected_path().unwrap();
-        app.sessions_in_flight.clear();
+        app.scans.sessions.forget_running();
         app.transcript_changed();
         assert!(
-            app.sessions_in_flight.contains(&path),
+            app.scans.sessions.is_running(&path),
             "the first runs at once"
         );
-        app.sessions_in_flight.clear();
+        app.scans.sessions.forget_running();
         app.transcript_changed();
         app.transcript_changed();
-        assert!(app.sessions_in_flight.is_empty(), "inside the gap it waits");
+        assert!(app.scans.sessions.is_idle(), "inside the gap it waits");
         app.watch_tick();
-        assert!(app.sessions_in_flight.is_empty(), "not owed yet");
+        assert!(app.scans.sessions.is_idle(), "not owed yet");
         app.watch.sessions_due = Some(std::time::Instant::now());
         app.watch_tick();
         assert!(
-            app.sessions_in_flight.contains(&path),
+            app.scans.sessions.is_running(&path),
             "the trailing scan runs"
         );
         assert!(app.watch.sessions_due.is_none());
@@ -1307,8 +1319,8 @@ mod tests {
     #[tokio::test]
     async fn a_superseded_missing_result_hides_nothing() {
         let (_dir, mut app, id, _) = with_workspace();
-        app.workspace_scans_in_flight.insert(id);
-        app.workspace_rescan.insert(id);
+        assert!(app.scans.workspaces.request(&id));
+        app.scans.workspaces.defer(&id);
         app.fold_workspace_scanned(id, None);
         assert!(!app.state.hidden_workspaces.contains(&id));
         assert_eq!(
@@ -1316,10 +1328,7 @@ mod tests {
             Selection::Workspace(id),
             "selection kept"
         );
-        assert!(
-            app.workspace_scans_in_flight.contains(&id),
-            "the newer scan runs"
-        );
+        assert!(app.scans.workspaces.is_running(&id), "the newer scan runs");
     }
 
     /// Where exits cannot be watched, the tick re-checks liveness while a
@@ -1331,7 +1340,7 @@ mod tests {
         let (_dir, mut app, _, root) = with_workspace();
         let mut live = LiveSession::new("w1", LivePlace::Elsewhere { pid: 1 });
         live.cwd = root.to_string_lossy().to_string();
-        app.live_sessions.insert("w1".into(), live);
+        app.live.sessions.insert("w1".into(), live);
         app.agents
             .tracker
             .observe("w1", crate::agent_status::AgentState::Working, 1, false);
@@ -1339,16 +1348,16 @@ mod tests {
         // The first tick also notes the heartbeat folder's mtime; only the
         // ticks after it can show what the liveness re-check does.
         app.agents_tick();
-        app.live_scan_in_flight = false;
+        app.scans.live.forget_running();
         app.agents_tick();
         assert!(
-            !app.live_scan_in_flight,
+            !app.scans.live.is_running(&()),
             "where exits are watched, nothing re-checks on a clock"
         );
-        app.exits_unwatched = true;
+        app.live.exits_unwatched = true;
         app.agents_tick();
         assert!(
-            app.live_scan_in_flight,
+            app.scans.live.is_running(&()),
             "where they are not, a working agent elsewhere is re-checked"
         );
     }
@@ -1386,11 +1395,11 @@ mod tests {
             ..check
         };
         let before = app.notifications.len();
-        app.resume_checks.insert("s1".into());
+        app.resumes.begin_check("s1");
         app.handle_event(crate::event::AppEvent::ResumeChecked(Box::new(gone)));
         assert!(app.modals.is_empty());
         assert!(
-            !app.resumes_in_flight.contains_key("s1") && !app.resume_checks.contains("s1"),
+            !app.resumes.is_held("s1") && !app.resumes.is_checking("s1"),
             "a resume that could not start frees the next click"
         );
         assert!(app.notifications.len() > before);
@@ -1429,9 +1438,8 @@ mod tests {
             },
         );
         live.cwd = root.to_string_lossy().to_string();
-        app.live_sessions.insert("s1".into(), live);
-        app.resumes_in_flight
-            .insert("s1".into(), std::time::Instant::now());
+        app.live.sessions.insert("s1".into(), live);
+        app.resumes.hold("s1");
         let path = app.state.selected_path().unwrap();
         assert!(app.guard_open_session(0, &path, false, None), "handled");
         assert!(app.modals.is_empty(), "no second check, no Switch offer");
@@ -1443,7 +1451,7 @@ mod tests {
         );
         // Even once the live scan has dropped the crashed session, a resume
         // already under way still holds the next click off.
-        app.live_sessions.clear();
+        app.live.sessions.clear();
         assert!(app.guard_open_session(0, &path, false, None), "still held");
         // The hold ends when the live map shows the resumed session: from
         // then on the map itself guards it (Switch to it).
@@ -1456,7 +1464,7 @@ mod tests {
                 },
             )]),
         });
-        assert!(!app.resumes_in_flight.contains_key("s1"), "hold released");
+        assert!(!app.resumes.is_held("s1"), "hold released");
     }
 
     /// A Resume whose "is it gone?" check is running ignores a second click
@@ -1480,7 +1488,7 @@ mod tests {
             cwd: Some(root.to_string_lossy().to_string()),
         }]);
         let path = app.state.selected_path().unwrap();
-        app.resume_checks.insert("s1".into());
+        app.resumes.begin_check("s1");
         app.handle_event(crate::event::AppEvent::LiveSessions {
             sessions: Some(Vec::new()),
         });
@@ -1495,10 +1503,9 @@ mod tests {
         );
 
         // The hold of a started resume, and the crashed window it replaces.
-        app.resume_checks.clear();
-        app.resumes_in_flight
-            .insert("s1".into(), std::time::Instant::now());
-        app.resume_stale_windows.insert("s1".into(), "@3".into());
+        app.resumes.end_check("s1");
+        app.resumes.hold("s1");
+        app.resumes.note_stale_place("s1", "@3".into());
         let at = |window: &str| {
             vec![LiveSession::new(
                 "s1",
@@ -1511,10 +1518,7 @@ mod tests {
         app.handle_event(crate::event::AppEvent::LiveSessions {
             sessions: Some(at("@3")),
         });
-        assert!(
-            app.resumes_in_flight.contains_key("s1"),
-            "the old window says nothing"
-        );
+        assert!(app.resumes.is_held("s1"), "the old window says nothing");
         // A check that lands now must not start a second Claude.
         let check = crate::event::ResumeCheck {
             found: Some(None),
@@ -1534,11 +1538,8 @@ mod tests {
         app.handle_event(crate::event::AppEvent::LiveSessions {
             sessions: Some(at("@9")),
         });
-        assert!(
-            !app.resumes_in_flight.contains_key("s1"),
-            "the new window ends it"
-        );
-        assert!(app.resume_stale_windows.is_empty());
+        assert!(!app.resumes.is_held("s1"), "the new window ends it");
+        assert!(!app.resumes.has_stale_places());
     }
 
     /// A listing that lands while a newer scan is queued is still applied
@@ -1548,14 +1549,14 @@ mod tests {
     async fn a_listing_is_applied_even_with_a_newer_scan_queued() {
         let (_dir, mut app, id, _) = with_workspace();
         app.workspace_children.remove(&id);
-        app.workspace_rescan.insert(id);
+        app.scans.workspaces.defer(&id);
         app.fold_workspace_scanned(id, Some(vec!["api".into()]));
         assert_eq!(
             app.workspace_children.get(&id),
             Some(&vec!["api".to_string()])
         );
         assert!(
-            app.workspace_scans_in_flight.contains(&id),
+            app.scans.workspaces.is_running(&id),
             "the newer scan runs too"
         );
     }
@@ -1564,10 +1565,10 @@ mod tests {
     #[tokio::test]
     async fn a_failed_check_is_not_a_missing_folder() {
         let (_dir, mut app, id, _) = with_workspace();
-        app.workspace_scans_in_flight.insert(id);
+        assert!(app.scans.workspaces.request(&id));
         app.handle_event(crate::event::AppEvent::WorkspaceScanFailed { id });
         assert!(!app.state.hidden_workspaces.contains(&id));
-        assert!(!app.workspace_scans_in_flight.contains(&id));
+        assert!(!app.scans.workspaces.is_running(&id));
         assert_eq!(app.state.selection, Selection::Workspace(id));
     }
 
@@ -1575,9 +1576,12 @@ mod tests {
     #[tokio::test]
     async fn a_failed_plan_owes_its_resync() {
         let (_dir, mut app, _, _) = with_workspace();
-        app.fold_watch_plan(crate::app::watch::Plan::default(), true);
+        app.fold_watch_plan(crate::services::watch_plan::Plan::default(), true);
         assert!(app.watch_resync_owed());
-        app.fold_watch_plan(crate::app::watch::plan(&app.watch_inputs()), false);
+        app.fold_watch_plan(
+            crate::services::watch_plan::plan(&app.watch_inputs()),
+            false,
+        );
         assert!(!app.watch_resync_owed(), "the next plan paid it");
     }
 
@@ -1624,21 +1628,18 @@ mod tests {
         use ratatui::crossterm::event::Event;
         let (_dir, mut app, id, _) = with_workspace();
         app.handle_event(crate::event::AppEvent::Term(Event::FocusGained));
-        app.workspace_scans_in_flight.clear();
+        app.scans.workspaces.forget_running();
         app.handle_event(crate::event::AppEvent::Term(Event::FocusGained));
         assert!(
-            !app.workspace_scans_in_flight.contains(&id),
+            !app.scans.workspaces.is_running(&id),
             "a second return shares it"
         );
         app.run_binding('r');
-        assert!(
-            app.workspace_scans_in_flight.contains(&id),
-            "r always reconciles"
-        );
-        app.workspace_scans_in_flight.clear();
+        assert!(app.scans.workspaces.is_running(&id), "r always reconciles");
+        app.scans.workspaces.forget_running();
         app.handle_event(crate::event::AppEvent::FsLost(None));
         assert!(
-            app.workspace_scans_in_flight.contains(&id),
+            app.scans.workspaces.is_running(&id),
             "lost events always do"
         );
     }
@@ -1646,11 +1647,11 @@ mod tests {
     #[tokio::test]
     async fn focus_return_rescans_workspaces() {
         let (_dir, mut app, id, _) = with_workspace();
-        app.workspace_scans_in_flight.clear();
+        app.scans.workspaces.forget_running();
         app.handle_event(crate::event::AppEvent::Term(
             ratatui::crossterm::event::Event::FocusGained,
         ));
-        assert!(app.workspace_scans_in_flight.contains(&id));
+        assert!(app.scans.workspaces.is_running(&id));
     }
 
     /// Issue #74 D21: a watcher that cannot start, or cannot watch a folder,
@@ -1670,11 +1671,11 @@ mod tests {
     #[tokio::test]
     async fn lost_events_reconcile_everything() {
         let (_dir, mut app, id, _) = with_workspace();
-        app.workspace_scans_in_flight.clear();
-        app.worktree_scans_in_flight.clear();
+        app.scans.workspaces.forget_running();
+        app.scans.worktrees.forget_running();
         app.handle_event(crate::event::AppEvent::FsLost(None));
-        assert!(app.workspace_scans_in_flight.contains(&id));
-        assert!(!app.worktree_scans_in_flight.is_empty());
+        assert!(app.scans.workspaces.is_running(&id));
+        assert!(!app.scans.worktrees.is_idle());
     }
 
     /// A file written in a workspace's root costs nothing; a folder coming or
@@ -1683,27 +1684,24 @@ mod tests {
     async fn only_folders_in_a_workspace_root_rescan_it() {
         let (_dir, mut app, id, root) = with_workspace();
         std::fs::write(root.join("build.log"), "x").unwrap();
-        app.workspace_scans_in_flight.clear();
+        app.scans.workspaces.forget_running();
         app.fold_fs(vec![root.join("build.log")]);
-        assert!(
-            !app.workspace_scans_in_flight.contains(&id),
-            "a file rescanned"
-        );
+        assert!(!app.scans.workspaces.is_running(&id), "a file rescanned");
         std::fs::create_dir(root.join("infra")).unwrap();
         app.fold_fs(vec![root.join("infra")]);
-        assert!(app.workspace_scans_in_flight.contains(&id));
+        assert!(app.scans.workspaces.is_running(&id));
         // A removed entry rescans only if it was known to be a folder: a
         // listed repository, say — not a temp file renamed away.
-        app.workspace_scans_in_flight.clear();
+        app.scans.workspaces.forget_running();
         app.fold_fs(vec![root.join("tmp-123")]);
         assert!(
-            !app.workspace_scans_in_flight.contains(&id),
+            !app.scans.workspaces.is_running(&id),
             "a gone file rescanned"
         );
         std::fs::remove_dir_all(root.join("api")).unwrap();
         app.fold_fs(vec![root.join("api")]);
         assert!(
-            app.workspace_scans_in_flight.contains(&id),
+            app.scans.workspaces.is_running(&id),
             "a removed repository rescans"
         );
     }

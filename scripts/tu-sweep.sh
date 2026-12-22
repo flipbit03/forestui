@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# tu-sweep.sh — drive forestui through the UC-53..UC-70 hotkey sweep and capture
-# one PNG plus one text frame per case.
+# tu-sweep.sh — drive forestui through the automated acceptance cases of
+# doc/acceptance/PLAYBOOK.md and capture one PNG plus one text frame per case.
 #
 # The text frames are the comparable artifact: they diff cleanly, so the same
 # sweep run against two builds shows exactly which screens differ. The PNGs are
@@ -10,12 +10,12 @@
 #   usage: scripts/tu-sweep.sh <label> <forestui-command...>
 #
 #   examples:
-#     scripts/tu-sweep.sh rust    ./target/release/forestui
-#     scripts/tu-sweep.sh python  /path/to/.venv/bin/forestui
+#     scripts/tu-sweep.sh mine ./target/release/forestui   compare with main
+#     scripts/tu-sweep.sh main ./target/release/forestui   refresh the baseline
 #
 # Output:
-#   doc/rust-rewrite/baseline/<label>/UC-NN-*.txt   committed, diffable
-#   doc/rust-rewrite/screenshots/<label>/UC-NN-*.png gitignored
+#   doc/acceptance/baseline/<label>/UC-NN-*.txt      diffable; `main` committed
+#   doc/acceptance/screenshots/<label>/UC-NN-*.png   gitignored
 #
 # The sweep builds its own throwaway forest, HOME and tmux server, and stubs
 # vim/mc/claude so the window-creating hotkeys produce windows that stay alive
@@ -41,8 +41,8 @@ FUI_CMD=("$@")
 [ "${#FUI_CMD[@]}" -gt 0 ] || { echo "no forestui command given" >&2; exit 2; }
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-FRAMES="$REPO/doc/rust-rewrite/baseline/$LABEL"
-SHOTS="$REPO/doc/rust-rewrite/screenshots/$LABEL"
+FRAMES="$REPO/doc/acceptance/baseline/$LABEL"
+SHOTS="$REPO/doc/acceptance/screenshots/$LABEL"
 SESS="sweep-$LABEL"
 
 # tmux refuses long socket paths, so the server dir has to be short.
@@ -111,8 +111,8 @@ while :; do sleep 600; done
 STUB
 chmod +x "$ROOT/bin/claude"
 
-# A `gh` that answers the four calls both builds make. Without it the GitHub
-# section renders "No issues found" on both sides and the issue rows — card,
+# A `gh` that answers the four calls forestui makes. Without it the GitHub
+# section renders "No issues found" and the issue rows — card,
 # title, labels, Create WT button — go uncompared, which is exactly how the
 # session cards stayed unexamined for so long.
 cat > "$ROOT/bin/gh" <<'GH'
@@ -172,12 +172,11 @@ git -C "$ROOT/src/alpha" worktree add -q -b feat/wt-a "$ROOT/forest/alpha/wt-a"
 REF="$(git -C "$ROOT/src/alpha" rev-parse --short HEAD)"
 
 # gamma is deliberately NOT in the config, and owns a worktree OUTSIDE the
-# forest directory — that is what the add-time reconcile scan (python: the
-# "Import existing worktrees" checkbox) has to discover.
+# forest directory — that is what the add-time reconcile scan has to discover.
 git -C "$ROOT/src/gamma" worktree add -q -b feat/imported "$ROOT/outside/gamma-imported"
 
 # Claude sessions, so the RECENT SESSIONS cards actually render. Without these
-# both builds only ever show "No sessions found", and that whole section goes
+# a build only ever shows "No sessions found", and that whole section goes
 # uncompared.
 seed_sessions() {
   local target="$1" count="$2"
@@ -196,11 +195,11 @@ seed_sessions() {
     cat > "$dir/session-$i.jsonl" <<SESSION
 {"type":"user","timestamp":"2026-08-0${i}T10:00:00Z","message":{"content":"session $i: refactor the detail pane so the cards line up"}}
 {"type":"assistant","timestamp":"2026-08-0${i}T10:00:05Z","message":{"content":[{"type":"text","text":"looking at the card layout now"}]}}
-{"type":"user","timestamp":"2026-08-0${i}T10:01:00Z","message":{"content":"and then check it against the python build"}}
+{"type":"user","timestamp":"2026-08-0${i}T10:01:00Z","message":{"content":"and then check it against the old layout"}}
 SESSION
   done
 }
-# Repository only. Seeding the worktree too pushes Textual's RENAME inputs off
+# Repository only. Seeding the worktree too pushes the RENAME inputs off
 # a 70-row screen, and the rename flow then clicks on nothing.
 seed_sessions "$ROOT/src/alpha" 3
 
@@ -267,8 +266,8 @@ type_()  { tu type  --name "$SESS" -- "$1" >/dev/null 2>&1; }
 focus_app() { press Ctrl+B 0; sleep 0.7; }
 
 # Wait until the screen shows <regex>, rather than sleeping a fixed amount.
-# Textual repaints noticeably slower than ratatui, so a fixed sleep captures the
-# two builds at different points in the same interaction.
+# A fixed sleep captures two builds at different points in the same interaction
+# whenever one of them, or the machine, is slower.
 # await <regex> [timeout-ms] — block until the screen shows something.
 #
 # A timeout is reported rather than swallowed. It used to return quietly and
@@ -340,8 +339,8 @@ text = text.replace(os.environ["HOST"], "<host>")
 text = text.replace(os.environ["HOST_SHORT"], "<host>")
 text = text.replace(os.environ["WHO"], "<user>")
 text = re.sub(r"\"[0-9a-f-]{8,}\"", "\"<host>\"", text)
-# The Rust build runs from source at 0.0.0 while the Python build is an
-# installed release; masking the version keeps the header comparable.
+# A checkout reports 0.0.0 and a release its own version; masking it keeps the
+# header comparable.
 text = re.sub(r"forestui v\S+", "forestui v<version>", text)
 print("\n".join(line.rstrip() for line in text.splitlines()))
 ' > "$FRAMES/$id-$slug.txt"
@@ -351,7 +350,7 @@ print("\n".join(line.rstrip() for line in text.splitlines()))
 # assert <UC-ID> <description> <expected> <actual>
 #
 # Screens prove what the user sees; these prove what actually happened on disk.
-# Both builds write the same file, so the outcomes diff as easily as the frames.
+# Every build writes the same file, so the outcomes diff as easily as the frames.
 ASSERTIONS="$FRAMES/ASSERTIONS.txt"
 : > "$ASSERTIONS"
 assert() {
@@ -383,9 +382,8 @@ tmux_q() {
 
 echo "sweeping $LABEL -> $FRAMES"
 
-# The Python build's ensure_tmux re-execs the bare name `forestui`, so the
-# command's own directory has to be on PATH or the tmux session dies instantly.
-# The Rust build resolves itself via current_exe() and does not need this.
+# On PATH for the steps below that start forestui by name inside the fixture;
+# the build itself re-executes through current_exe() and does not need it.
 CMD_DIR="$(cd "$(dirname "${FUI_CMD[0]}")" && pwd)"
 
 tu kill --name "$SESS" >/dev/null 2>&1
@@ -420,15 +418,12 @@ assert UC-96 no-empty-sections "yes" \
 tu resize --name "$SESS" 140x44 >/dev/null 2>&1
 sleep 1.5
 
-# UC-90: mouse reporting must be on, in any-motion mode, on both builds.
+# UC-90: mouse reporting must be on, in any-motion mode.
 #
-# This assertion used to demand the opposite of the Rust build — motion
-# reporting was treated as a defect there, because every report woke the loop
-# and repainted and that read as flicker. But `?1003h` is the only way a
-# terminal reports a bare pointer move, so refusing it makes hover impossible
-# rather than merely unstyled, and the stylesheet this port follows has 25
-# `:hover` rules. The repaint is now gated on the hovered target *changing*, so
-# motion is cheap and both builds legitimately want it on.
+# `?1003h` is the only way a terminal reports a bare pointer move, so without it
+# hover is impossible rather than merely unstyled. Motion once read as flicker,
+# because every report repainted; the repaint is now gated on the hovered target
+# *changing*, which is what makes it affordable.
 mouse_mode="$(tu mouse state --name "$SESS" 2>/dev/null | python3 -c "
 import json,sys
 try:
@@ -441,10 +436,7 @@ assert UC-90 mouse-enabled "on" "${mouse_mode%%:*}"
 assert UC-90 any-motion-for-hover "yes" \
   "$([ "${mouse_mode##*:}" = "AnyMotion" ] && echo yes || echo no)"
 
-# The Textual tree needs one extra Down: the first press only highlights the
-# root before selection follows the cursor.
 press Down; sleep 1.2
-if [ "$LABEL" = "python" ]; then press Down; sleep 1.2; fi
 capture UC-54 worktree-detail
 
 for spec in "a:UC-55:modal-add-repository:Repository Path|becomes a repository" \
@@ -460,17 +452,15 @@ done
 
 # UC-57, Claude tab: Settings is tabbed (issue #67) and opens on General, with
 # the tab bar focused — two Rights reach the page that carries the custom-
-# button count. The frozen python baseline has no tabs, so rust only.
-if [ "$LABEL" != "python" ]; then
-  focus_app; press s
-  await "BRANCH PREFIX"; sleep 0.8
-  press Right; press Right
-  await "CUSTOM CLAUDE BUTTONS"; sleep 0.5
-  capture UC-57 modal-settings-claude
-  assert UC-57 custom-button-count-on-claude-tab "yes" \
-    "$(grep -q '1 custom button configured' "$FRAMES/UC-57-modal-settings-claude.txt" && echo yes || echo no)"
-  focus_app; press Escape; sleep 1.0
-fi
+# button count.
+focus_app; press s
+await "BRANCH PREFIX"; sleep 0.8
+press Right; press Right
+await "CUSTOM CLAUDE BUTTONS"; sleep 0.5
+capture UC-57 modal-settings-claude
+assert UC-57 custom-button-count-on-claude-tab "yes" \
+  "$(grep -q '1 custom button configured' "$FRAMES/UC-57-modal-settings-claude.txt" && echo yes || echo no)"
+focus_app; press Escape; sleep 1.0
 
 # Every window is named after the worktree alone; what opened it is the tab's
 # tag, drawn as `<tag>|<name>` once forestui has formatted the window. Names
@@ -529,51 +519,49 @@ focus_app; press t
 await "term[|]alpha:wt-a:2"; sleep 1.0
 capture UC-66 window-terminal-uniquified
 
-# --- UC-99 / UC-100: tags, names and editor reuse (rust only) ---------------
+# --- UC-99 / UC-100: tags, names and editor reuse ---------------
 #
 # What a tab says is drawn by tmux from window options forestui stamps, so the
 # frame alone cannot tell a tag from a name prefix. These read the options
 # back off the fixture's own server.
-if [ "$LABEL" != "python" ]; then
-  # The custom button (prefix "opus") opens a third Claude window: same kind,
-  # so `:3`. Clicked by its label in the worktree's detail pane.
-  focus_app
-  tu mouse click --name "$SESS" --on-text "Opus" >/dev/null 2>&1
-  await "opus[|]alpha:wt-a:3"; sleep 1.0
-  # Eight windows do not fit a 140-column status line; tmux would elide some.
-  tu resize --name "$SESS" 220x44 >/dev/null 2>&1; sleep 1.5
-  capture UC-99 tags-and-names
-  bar="$(tail -1 "$FRAMES/UC-99-tags-and-names.txt")"
-  for tab in "1:edit|alpha:wt-a" "2:term|alpha:wt-a" "3:files|alpha:wt-a" \
-             "4:claude|alpha:wt-a" "5:yolo|alpha:wt-a:2" "6:term|alpha:wt-a:2" \
-             "7:opus|alpha:wt-a:3"; do
-    assert UC-99 "tab $tab" "yes" "$(case "$bar" in *"$tab"*) echo yes ;; *) echo no ;; esac)"
-  done
-  windows="$(tmux_q list-windows -a -F '#{window_index} #{@forestui_kind} #{@forestui_tag} #{window_name}')"
-  for line in "1 edit edit alpha:wt-a" "2 term term alpha:wt-a" "3 files files alpha:wt-a" \
-              "4 claude claude alpha:wt-a" "5 claude yolo alpha:wt-a:2" \
-              "6 term term alpha:wt-a:2" "7 claude opus alpha:wt-a:3"; do
-    assert UC-99 "stamped $line" "yes" \
-      "$(printf '%s\n' "$windows" | grep -qxF "$line" && echo yes || echo no)"
-  done
-  assert UC-99 every-window-stamped-with-its-path "7" \
-    "$(tmux_q list-windows -a -F '#{@forestui_path}' | grep -cxF "$ROOT/forest/alpha/wt-a")"
-  tu resize --name "$SESS" 140x44 >/dev/null 2>&1; sleep 1.0
+# The custom button (prefix "opus") opens a third Claude window: same kind,
+# so `:3`. Clicked by its label in the worktree's detail pane.
+focus_app
+tu mouse click --name "$SESS" --on-text "Opus" >/dev/null 2>&1
+await "opus[|]alpha:wt-a:3"; sleep 1.0
+# Eight windows do not fit a 140-column status line; tmux would elide some.
+tu resize --name "$SESS" 220x44 >/dev/null 2>&1; sleep 1.5
+capture UC-99 tags-and-names
+bar="$(tail -1 "$FRAMES/UC-99-tags-and-names.txt")"
+for tab in "1:edit|alpha:wt-a" "2:term|alpha:wt-a" "3:files|alpha:wt-a" \
+           "4:claude|alpha:wt-a" "5:yolo|alpha:wt-a:2" "6:term|alpha:wt-a:2" \
+           "7:opus|alpha:wt-a:3"; do
+  assert UC-99 "tab $tab" "yes" "$(case "$bar" in *"$tab"*) echo yes ;; *) echo no ;; esac)"
+done
+windows="$(tmux_q list-windows -a -F '#{window_index} #{@forestui_kind} #{@forestui_tag} #{window_name}')"
+for line in "1 edit edit alpha:wt-a" "2 term term alpha:wt-a" "3 files files alpha:wt-a" \
+            "4 claude claude alpha:wt-a" "5 claude yolo alpha:wt-a:2" \
+            "6 term term alpha:wt-a:2" "7 claude opus alpha:wt-a:3"; do
+  assert UC-99 "stamped $line" "yes" \
+    "$(printf '%s\n' "$windows" | grep -qxF "$line" && echo yes || echo no)"
+done
+assert UC-99 every-window-stamped-with-its-path "7" \
+  "$(tmux_q list-windows -a -F '#{@forestui_path}' | grep -cxF "$ROOT/forest/alpha/wt-a")"
+tu resize --name "$SESS" 140x44 >/dev/null 2>&1; sleep 1.0
 
-  # UC-100: the editor is found by its stamps, not its name — renamed by
-  # hand, it is still the worktree's editor, and pressing `e` selects it.
-  editor="$(tmux_q list-windows -a -F '#{window_id} #{@forestui_kind}' | awk '$2 == "edit" {print $1; exit}')"
-  tmux_q rename-window -t "$editor" "my editor" >/dev/null
-  focus_app; press e
-  await "edit[|]my editor"; sleep 1.5
-  capture UC-100 editor-reused-after-rename
-  assert UC-100 still-one-editor-window "1" \
-    "$(tmux_q list-windows -a -F '#{@forestui_kind}' | grep -cx edit)"
-  assert UC-100 renamed-editor-selected "$editor" \
-    "$(tmux_q list-windows -F '#{window_active} #{window_id}' | awk '$1 == 1 {print $2}')"
-  # Back to its own name, so the frames after this one stay what they were.
-  tmux_q rename-window -t "$editor" "alpha:wt-a" >/dev/null
-fi
+# UC-100: the editor is found by its stamps, not its name — renamed by
+# hand, it is still the worktree's editor, and pressing `e` selects it.
+editor="$(tmux_q list-windows -a -F '#{window_id} #{@forestui_kind}' | awk '$2 == "edit" {print $1; exit}')"
+tmux_q rename-window -t "$editor" "my editor" >/dev/null
+focus_app; press e
+await "edit[|]my editor"; sleep 1.5
+capture UC-100 editor-reused-after-rename
+assert UC-100 still-one-editor-window "1" \
+  "$(tmux_q list-windows -a -F '#{@forestui_kind}' | grep -cx edit)"
+assert UC-100 renamed-editor-selected "$editor" \
+  "$(tmux_q list-windows -F '#{window_active} #{window_id}' | awk '$1 == 1 {print $2}')"
+# Back to its own name, so the frames after this one stay what they were.
+tmux_q rename-window -t "$editor" "alpha:wt-a" >/dev/null
 
 focus_app; press A; sleep 1.2
 capture UC-67 archived-section-toggle
@@ -595,19 +583,13 @@ capture UC-70 refresh
 # Multi-step flows. Unlike the single-key sweep these also assert on disk, in
 # ASSERTIONS.txt, because the interesting part of a rename or an import is what
 # it did to the worktree and the config — not only what the screen said.
-#
-# The two builds reach the same controls differently: the Rust detail pane is a
-# keyboard focus ring, the Textual one is a scrollable pane of mouse-first
-# widgets (ratatui here ignores mouse entirely). Each flow therefore branches on
-# $LABEL for the *interaction* while asserting the same *outcome*.
 
 cfg() { python3 -c "
 import json,sys
 d=json.load(open('$ROOT/forest/.forestui-config.json'))
 print(eval(sys.argv[1], {'d': d}))" "$1" 2>/dev/null || echo "<unreadable>"; }
 
-# A taller terminal so the RENAME section is on screen in both builds; the
-# Textual layout needs roughly 60 rows to reach it without scrolling.
+# A taller terminal so the RENAME section is on screen without scrolling.
 tu resize --name "$SESS" 140x70 >/dev/null 2>&1; sleep 1.5
 focus_app
 
@@ -622,19 +604,11 @@ press Down; sleep 1.5
 await "WORKTREE"
 capture UC-78 rename-before
 
-if [ "$LABEL" = "rust" ]; then
-  # Click the field rather than counting Tab/Down steps: the focus ring's length
-  # depends on custom buttons and sessions, and after an earlier action focus may
-  # already be in the detail pane, so a blind Tab toggles the wrong way.
-  tu mouse click --name "$SESS" --on-text "Worktree name" >/dev/null 2>&1
-  sleep 0.8; press End; type_ "-renamed"; sleep 0.8
-else
-  # Textual: click into the pre-filled Input, then append. The double border
-  # (`│  │`) is what distinguishes the input box from the label of the same name
-  # elsewhere on screen, so target that rather than an occurrence count.
-  tu mouse click --name "$SESS" --on-regex "│  │  wt-a" >/dev/null 2>&1
-  sleep 0.8; press End; type_ "-renamed"; sleep 0.8
-fi
+# Click the field rather than counting Tab/Down steps: the focus ring's length
+# depends on custom buttons and sessions, and after an earlier action focus may
+# already be in the detail pane, so a blind Tab toggles the wrong way.
+tu mouse click --name "$SESS" --on-text "Worktree name" >/dev/null 2>&1
+sleep 0.8; press End; type_ "-renamed"; sleep 0.8
 capture UC-78 rename-typed
 press Enter; sleep 3.5
 capture UC-78 rename-after
@@ -646,13 +620,8 @@ assert UC-78 git-worktree-ok "yes" \
   "$(git -C "$ROOT/forest/alpha/wt-a-renamed" rev-parse --git-dir >/dev/null 2>&1 && echo yes || echo no)"
 
 focus_app
-if [ "$LABEL" = "rust" ]; then
-  tu mouse click --name "$SESS" --on-text "Branch name" >/dev/null 2>&1
-  sleep 0.8; press End; type_ "-v2"; sleep 0.8
-else
-  tu mouse click --name "$SESS" --on-regex "│  │  feat/wt-a" >/dev/null 2>&1
-  sleep 0.8; press End; type_ "-v2"; sleep 0.8
-fi
+tu mouse click --name "$SESS" --on-text "Branch name" >/dev/null 2>&1
+sleep 0.8; press End; type_ "-v2"; sleep 0.8
 press Enter; sleep 3.5
 capture UC-79 rename-branch-after
 
@@ -662,22 +631,13 @@ assert UC-79 branch-checked-out "feat/wt-a-v2" \
 
 # --- UC-80: adding a repository adopts its existing worktrees ----------------
 #
-# The rust build has no "Import existing worktrees" checkbox: the reconcile
-# scan adopts whatever `git worktree list` reports, at add time and forever
-# after. The python build kept the one-shot opt-in checkbox.
+# The reconcile scan adopts whatever `git worktree list` reports, at add time and
+# forever after.
 focus_app
 press a; await "Repository Path|becomes a repository"; sleep 0.8
 type_ "$ROOT/src/gamma"; sleep 1.0
-if [ "$LABEL" != "rust" ]; then
-  tu mouse click --name "$SESS" --on-text "Import existing worktrees" >/dev/null 2>&1
-  sleep 0.6
-fi
 capture UC-80 import-checked
-if [ "$LABEL" = "rust" ]; then
-  press Enter
-else
-  tu mouse click --name "$SESS" --on-regex "│ Add Repository │" >/dev/null 2>&1
-fi
+press Enter
 await "gamma-imported" 15000
 sleep 1
 capture UC-80 import-after
@@ -774,10 +734,9 @@ tu kill --name "$SESS3" >/dev/null 2>&1
 
 # --- UC-83 .. UC-86: mouse ---------------------------------------------------
 #
-# Textual is mouse-first; ratatui has no built-in notion of a clickable widget,
-# so the Rust build records a rectangle per control each frame and resolves
-# clicks against that. Both builds are driven the same way here, by clicking on
-# label text, which is what a user actually does.
+# ratatui has no built-in notion of a clickable widget, so forestui records a
+# rectangle per control each frame and resolves clicks against that. Driven here
+# by clicking on label text, which is what a user actually does.
 
 screen_has() {
   tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
@@ -802,213 +761,212 @@ click_text "Cancel"; sleep 1.5
 capture UC-86 click-modal-cancel
 assert UC-86 modal-dismissed-by-click "no" "$(screen_has 'Repository Path|becomes a repository')"
 
-# --- UC-103..UC-114: workspaces (issue #74, rust only) ----------------------
-if [ "$LABEL" != "python" ]; then
-  # The sidebar alone: the first 34 columns, so a toast or the detail pane
-  # can never satisfy a check meant for a row.
-  sidebar_has() {
-    tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+# --- UC-103..UC-114: workspaces (issue #74) ----------------------
+# The sidebar alone: the first 34 columns, so a toast or the detail pane
+# can never satisfy a check meant for a row.
+sidebar_has() {
+  tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
 import json,re,sys
 lines=json.load(sys.stdin)['content'].splitlines()
 print('yes' if any(re.search(sys.argv[1], l[:34]) for l in lines) else 'no')" "$1"
-  }
-  # Click the workspace row by its mark, whatever row it sits on.
-  click_workspace() {
-    local row
-    row="$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+}
+# Click the workspace row by its mark, whatever row it sits on.
+click_workspace() {
+  local row
+  row="$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
 import json,sys
 for i,l in enumerate(json.load(sys.stdin)['content'].splitlines()):
     if '📁' in l[:34]:
         print(i); break")"
-    [ -n "$row" ] && tu mouse click --name "$SESS" 4 "$row" >/dev/null 2>&1
-  }
-  # Click the sidebar row whose text matches a regex, on its name — past
-  # any twisty, which would fold the row instead of selecting it.
-  click_sidebar_row() {
-    local row
-    row="$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+  [ -n "$row" ] && tu mouse click --name "$SESS" 4 "$row" >/dev/null 2>&1
+}
+# Click the sidebar row whose text matches a regex, on its name — past
+# any twisty, which would fold the row instead of selecting it.
+click_sidebar_row() {
+  local row
+  row="$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
 import json,re,sys
 for i,l in enumerate(json.load(sys.stdin)['content'].splitlines()):
     if re.search(sys.argv[1], l[:34]):
         print(i); break" "$1")"
-    [ -n "$row" ] && tu mouse click --name "$SESS" 10 "$row" >/dev/null 2>&1
-  }
-  # The footer row (second-to-last line) as text.
-  footer() { tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+  [ -n "$row" ] && tu mouse click --name "$SESS" 10 "$row" >/dev/null 2>&1
+}
+# The footer row (second-to-last line) as text.
+footer() { tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
 import json,sys
 print(json.load(sys.stdin)['content'].splitlines()[-2])"; }
-  # Poll for a sidebar state for up to $2 ms: yes if it arrived in time.
-  sidebar_within() {
-    local want="$1" ms="$2" waited=0
-    while [ "$waited" -le "$ms" ]; do
-      [ "$(sidebar_has "$want")" = yes ] && { echo yes; return; }
-      sleep 0.25; waited=$((waited + 250))
-    done
-    echo no
-  }
-  sidebar_gone_within() {
-    local want="$1" ms="$2" waited=0
-    while [ "$waited" -le "$ms" ]; do
-      [ "$(sidebar_has "$want")" = no ] && { echo yes; return; }
-      sleep 0.25; waited=$((waited + 250))
-    done
-    echo no
-  }
-  win() { tmux_q list-windows -a -F '#{window_name}	#{@forestui_kind}	#{@forestui_tag}	#{@forestui_path}	#{pane_current_path}'; }
-  win_field() { win | awk -F '\t' -v n="$1" -v f="$2" '$1 == n {print $f; exit}'; }
-  WS_REAL="$(cd "$WS" && pwd -P)"
-  # Paths in ASSERTIONS.txt are written relative to the fixture root, which
-  # is a fresh mktemp name every run — the committed file must not churn.
-  ROOT_REAL="$(cd "$ROOT" && pwd -P)"
-  rel() { local p; p="$(cat)"; printf '%s' "${p/#$ROOT_REAL/<ROOT>}"; }
+# Poll for a sidebar state for up to $2 ms: yes if it arrived in time.
+sidebar_within() {
+  local want="$1" ms="$2" waited=0
+  while [ "$waited" -le "$ms" ]; do
+    [ "$(sidebar_has "$want")" = yes ] && { echo yes; return; }
+    sleep 0.25; waited=$((waited + 250))
+  done
+  echo no
+}
+sidebar_gone_within() {
+  local want="$1" ms="$2" waited=0
+  while [ "$waited" -le "$ms" ]; do
+    [ "$(sidebar_has "$want")" = no ] && { echo yes; return; }
+    sleep 0.25; waited=$((waited + 250))
+  done
+  echo no
+}
+win() { tmux_q list-windows -a -F '#{window_name}	#{@forestui_kind}	#{@forestui_tag}	#{@forestui_path}	#{pane_current_path}'; }
+win_field() { win | awk -F '\t' -v n="$1" -v f="$2" '$1 == n {print $f; exit}'; }
+WS_REAL="$(cd "$WS" && pwd -P)"
+# Paths in ASSERTIONS.txt are written relative to the fixture root, which
+# is a fresh mktemp name every run — the committed file must not churn.
+ROOT_REAL="$(cd "$ROOT" && pwd -P)"
+rel() { local p; p="$(cat)"; printf '%s' "${p/#$ROOT_REAL/<ROOT>}"; }
 
-  # UC-103: the add modal decides the kind from the path.
-  focus_app
-  press a; await "becomes a repository"; sleep 0.5
-  type_ "$ROOT/src/delta"; await "Adds a Repository: delta"; sleep 0.5
-  capture UC-103 add-detects-repository
-  assert UC-103 repository-has-no-name-field "no" "$(screen_has 'Workspace Name')"
-  press Ctrl+U; type_ "$WS"; await "Adds a Workspace"; sleep 0.5
-  capture UC-103 add-detects-workspace
-  assert UC-103 workspace-name-field-shown "yes" "$(screen_has 'Workspace Name')"
-  assert UC-103 name-prefilled "yes" "$(screen_has '│acme +│')"
-  press Enter; await "Workspace: acme"; sleep 1.0
-  capture UC-103 workspace-added
-  assert UC-103 workspace-in-config "acme" "$(cfg "d['workspaces'][0]['name']")"
-  assert UC-103 workspace-selected "yes" "$(screen_has 'Workspace: acme')"
-  assert UC-103 no-start-in "no" "$(screen_has 'START IN')"
+# UC-103: the add modal decides the kind from the path.
+focus_app
+press a; await "becomes a repository"; sleep 0.5
+type_ "$ROOT/src/delta"; await "Adds a Repository: delta"; sleep 0.5
+capture UC-103 add-detects-repository
+assert UC-103 repository-has-no-name-field "no" "$(screen_has 'Workspace Name')"
+press Ctrl+U; type_ "$WS"; await "Adds a Workspace"; sleep 0.5
+capture UC-103 add-detects-workspace
+assert UC-103 workspace-name-field-shown "yes" "$(screen_has 'Workspace Name')"
+assert UC-103 name-prefilled "yes" "$(screen_has '│acme +│')"
+press Enter; await "Workspace: acme"; sleep 1.0
+capture UC-103 workspace-added
+assert UC-103 workspace-in-config "acme" "$(cfg "d['workspaces'][0]['name']")"
+assert UC-103 workspace-selected "yes" "$(screen_has 'Workspace: acme')"
+assert UC-103 no-start-in "no" "$(screen_has 'START IN')"
 
-  # UC-104: duplicates are refused, however the path is spelled, and so is
-  # a repository the workspace already holds (issue #74 R4).
-  press a; await "becomes a repository"; sleep 0.5
-  type_ "$WS"; await "Already tracked as workspace 'acme'"; sleep 0.3
-  capture UC-104 refuses-tracked-path
-  assert UC-104 refuses-tracked-path "yes" "$(screen_has "Already tracked as workspace 'acme'")"
-  press Ctrl+U; type_ "$WS/"; await 'work/acme/ +│'; await "Already tracked as workspace 'acme'"
-  assert UC-104 refuses-trailing-slash "yes" "$(screen_has "Already tracked as workspace 'acme'")"
-  press Ctrl+U; type_ "$WS/web"; await "Part of workspace 'acme'"; sleep 0.3
-  capture UC-104 refuses-workspace-repository
-  assert UC-104 refuses-workspace-repository "yes" "$(screen_has "Part of workspace 'acme'")"
-  press Ctrl+U; type_ "$ROOT/work/second"; await "Adds a Workspace"; sleep 0.3
-  press Tab; press Ctrl+U; type_ "beta"; await "Name already in use"; sleep 0.3
-  capture UC-104 refuses-used-name
-  assert UC-104 refuses-used-name "yes" "$(screen_has "Name already in use by repository 'beta'")"
-  press Escape; await "Workspace: acme"
+# UC-104: duplicates are refused, however the path is spelled, and so is
+# a repository the workspace already holds (issue #74 R4).
+press a; await "becomes a repository"; sleep 0.5
+type_ "$WS"; await "Already tracked as workspace 'acme'"; sleep 0.3
+capture UC-104 refuses-tracked-path
+assert UC-104 refuses-tracked-path "yes" "$(screen_has "Already tracked as workspace 'acme'")"
+press Ctrl+U; type_ "$WS/"; await 'work/acme/ +│'; await "Already tracked as workspace 'acme'"
+assert UC-104 refuses-trailing-slash "yes" "$(screen_has "Already tracked as workspace 'acme'")"
+press Ctrl+U; type_ "$WS/web"; await "Part of workspace 'acme'"; sleep 0.3
+capture UC-104 refuses-workspace-repository
+assert UC-104 refuses-workspace-repository "yes" "$(screen_has "Part of workspace 'acme'")"
+press Ctrl+U; type_ "$ROOT/work/second"; await "Adds a Workspace"; sleep 0.3
+press Tab; press Ctrl+U; type_ "beta"; await "Name already in use"; sleep 0.3
+capture UC-104 refuses-used-name
+assert UC-104 refuses-used-name "yes" "$(screen_has "Name already in use by repository 'beta'")"
+press Escape; await "Workspace: acme"
 
-  # UC-105: the workspace is a tree (R1): its row after the top-level
-  # repositories, folding open onto the repositories directly inside it.
-  tu resize --name "$SESS" 140x80 >/dev/null 2>&1; await "Remove Workspace"
-  await "2 repositories inside"; sleep 0.5
-  capture UC-105 workspace-pane
-  assert UC-105 row-after-repositories "yes" "$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+# UC-105: the workspace is a tree (R1): its row after the top-level
+# repositories, folding open onto the repositories directly inside it.
+tu resize --name "$SESS" 140x80 >/dev/null 2>&1; await "Remove Workspace"
+await "2 repositories inside"; sleep 0.5
+capture UC-105 workspace-pane
+assert UC-105 row-after-repositories "yes" "$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
 import json,sys
 lines=[l[:34] for l in json.load(sys.stdin)['content'].splitlines()]
 ws=[i for i,l in enumerate(lines) if '📁' in l]
 repos=[i for i,l in enumerate(lines) if any(n in l for n in ('alpha','beta','gamma'))]
 print('yes' if ws and repos and ws[0] > max(repos) else 'no')")"
-  assert UC-105 tree-children "yes" "$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+assert UC-105 tree-children "yes" "$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
 import json,sys
 lines=[l[:34].rstrip() for l in json.load(sys.stdin)['content'].splitlines()]
 ws=[i for i,l in enumerate(lines) if '📁' in l][0]
 print('yes' if lines[ws+1].strip()=='api' and lines[ws+2].strip()=='web' and lines[ws+1].startswith('    ') else 'no')")"
-  assert UC-105 no-plain-folder-node "no" "$(sidebar_has 'notes')"
-  assert UC-105 sections-in-order "yes" "$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+assert UC-105 no-plain-folder-node "no" "$(sidebar_has 'notes')"
+assert UC-105 sections-in-order "yes" "$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
 import json,sys
 t=json.load(sys.stdin)['content']
 want=['WORKSPACE','LOCATION','OPEN IN','CLAUDE: NEW SESSION','CLAUDE: RECENT SESSIONS','MANAGE']
 at=[t.find(w) for w in want]
 print('yes' if all(a >= 0 for a in at) and at == sorted(at) and 'START IN' not in t else 'no')")"
-  assert UC-105 no-git-sections "no" "$(screen_has 'Git Pull|GITHUB ISSUES|Branch:')"
-  assert UC-105 remove-control "yes" "$(screen_has 'Remove Workspace')"
-  assert UC-105 count "yes" "$(screen_has '2 repositories inside')"
-  # The workspace's twisty folds its repositories away and back.
-  ws_row="$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+assert UC-105 no-git-sections "no" "$(screen_has 'Git Pull|GITHUB ISSUES|Branch:')"
+assert UC-105 remove-control "yes" "$(screen_has 'Remove Workspace')"
+assert UC-105 count "yes" "$(screen_has '2 repositories inside')"
+# The workspace's twisty folds its repositories away and back.
+ws_row="$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
 import json,sys
 for i,l in enumerate(json.load(sys.stdin)['content'].splitlines()):
     if '📁' in l[:34]:
         print(i); break")"
-  tu mouse click --name "$SESS" 0 "$ws_row" >/dev/null 2>&1
-  assert UC-105 folds-shut "yes" "$(sidebar_gone_within '^  [▼▶ ] api' 2000)"
-  capture UC-105 workspace-folded
-  tu mouse click --name "$SESS" 0 "$ws_row" >/dev/null 2>&1
-  assert UC-105 folds-open "yes" "$(sidebar_within '^  [▼▶ ] api' 2000)"
+tu mouse click --name "$SESS" 0 "$ws_row" >/dev/null 2>&1
+assert UC-105 folds-shut "yes" "$(sidebar_gone_within '^  [▼▶ ] api' 2000)"
+capture UC-105 workspace-folded
+tu mouse click --name "$SESS" 0 "$ws_row" >/dev/null 2>&1
+assert UC-105 folds-open "yes" "$(sidebar_within '^  [▼▶ ] api' 2000)"
 
-  # UC-106: the footer shows the keys that apply to what is selected — a
-  # repository inside a workspace has no `d` of its own (R13.3).
-  ws_footer="$(footer)"
-  click_text "beta"; await "Repository: beta"; repo_footer="$(footer)"
-  click_text "wt-a"; await "Worktree: +wt-a"; wt_footer="$(footer)"
-  capture UC-106 footer-worktree
-  click_sidebar_row '^  [▼▶ ] api'; await "Workspace: +acme"; inner_footer="$(footer)"
-  capture UC-106 footer-workspace-repository
-  click_workspace; await "Workspace: acme"
-  capture UC-106 footer-workspace
-  has() { printf '%s' "$1" | grep -qE -- "$2" && echo yes || echo no; }
-  assert UC-106 workspace-no-add-worktree "no" "$(has "$ws_footer" 'Add Worktree')"
-  assert UC-106 workspace-no-archive "no" "$(has "$ws_footer" 'Archive ')"
-  assert UC-106 workspace-has-claude "yes" "$(has "$ws_footer" 'n Claude')"
-  assert UC-106 workspace-remove "yes" "$(has "$ws_footer" 'd Remove')"
-  assert UC-106 repository-add-worktree "yes" "$(has "$repo_footer" 'Add Worktree')"
-  assert UC-106 repository-no-archive "no" "$(has "$repo_footer" 'Archive ')"
-  assert UC-106 worktree-every-key "yes" "$(has "$wt_footer" 'h Archive')"
-  assert UC-106 inner-repository-add-worktree "yes" "$(has "$inner_footer" 'Add Worktree')"
-  assert UC-106 inner-repository-no-remove "no" "$(has "$inner_footer" 'd Remove')"
-  assert UC-106 add-label "yes" "$(has "$ws_footer" 'a Add ')"
+# UC-106: the footer shows the keys that apply to what is selected — a
+# repository inside a workspace has no `d` of its own (R13.3).
+ws_footer="$(footer)"
+click_text "beta"; await "Repository: beta"; repo_footer="$(footer)"
+click_text "wt-a"; await "Worktree: +wt-a"; wt_footer="$(footer)"
+capture UC-106 footer-worktree
+click_sidebar_row '^  [▼▶ ] api'; await "Workspace: +acme"; inner_footer="$(footer)"
+capture UC-106 footer-workspace-repository
+click_workspace; await "Workspace: acme"
+capture UC-106 footer-workspace
+has() { printf '%s' "$1" | grep -qE -- "$2" && echo yes || echo no; }
+assert UC-106 workspace-no-add-worktree "no" "$(has "$ws_footer" 'Add Worktree')"
+assert UC-106 workspace-no-archive "no" "$(has "$ws_footer" 'Archive ')"
+assert UC-106 workspace-has-claude "yes" "$(has "$ws_footer" 'n Claude')"
+assert UC-106 workspace-remove "yes" "$(has "$ws_footer" 'd Remove')"
+assert UC-106 repository-add-worktree "yes" "$(has "$repo_footer" 'Add Worktree')"
+assert UC-106 repository-no-archive "no" "$(has "$repo_footer" 'Archive ')"
+assert UC-106 worktree-every-key "yes" "$(has "$wt_footer" 'h Archive')"
+assert UC-106 inner-repository-add-worktree "yes" "$(has "$inner_footer" 'Add Worktree')"
+assert UC-106 inner-repository-no-remove "no" "$(has "$inner_footer" 'd Remove')"
+assert UC-106 add-label "yes" "$(has "$ws_footer" 'a Add ')"
 
-  # UC-107: a repository inside a workspace is a full repository (R5):
-  # Add Worktree puts the worktree under <forest>/acme/api (R8).
-  click_sidebar_row '^  [▼▶ ] api'; await "Workspace: +acme"; sleep 0.5
-  press w; await "Add Worktree"; sleep 1.0
-  type_ "feat"; await "acme/api/feat"; sleep 0.3
-  capture UC-107 add-worktree-preview
-  press Enter; await "Worktree: +feat" 15000; sleep 1.0
-  capture UC-107 worktree-created
-  assert UC-107 folder "yes" "$([ -d "$ROOT/forest/acme/api/feat" ] && echo yes || echo no)"
-  assert UC-107 row-under-api "yes" "$(sidebar_has '^  └─ feat')"
-  FEAT_REAL="$(cd "$ROOT/forest/acme/api/feat" && pwd -P)"
+# UC-107: a repository inside a workspace is a full repository (R5):
+# Add Worktree puts the worktree under <forest>/acme/api (R8).
+click_sidebar_row '^  [▼▶ ] api'; await "Workspace: +acme"; sleep 0.5
+press w; await "Add Worktree"; sleep 1.0
+type_ "feat"; await "acme/api/feat"; sleep 0.3
+capture UC-107 add-worktree-preview
+press Enter; await "Worktree: +feat" 15000; sleep 1.0
+capture UC-107 worktree-created
+assert UC-107 folder "yes" "$([ -d "$ROOT/forest/acme/api/feat" ] && echo yes || echo no)"
+assert UC-107 row-under-api "yes" "$(sidebar_has '^  └─ feat')"
+FEAT_REAL="$(cd "$ROOT/forest/acme/api/feat" && pwd -P)"
 
-  # UC-108: every node launches in its own folder, named after it (R6, R8).
-  click_workspace; await "Workspace: acme"; sleep 0.5
-  press n; await "claude[|]acme" 8000; sleep 1.0
-  assert UC-108 root-name-kind "claude" "$(win_field acme 2)"
-  assert UC-108 root-tag "claude" "$(win_field acme 3)"
-  assert UC-108 root-path "$(printf %s "$WS_REAL" | rel)" "$(win_field acme 4 | rel)"
-  assert UC-108 root-cwd "$(printf %s "$WS_REAL" | rel)" "$(win_field acme 5 | rel)"
-  focus_app
-  click_sidebar_row '^  [▼▶ ] api'; await "Workspace: +acme"; sleep 0.5
-  press n; await "claude[|]acme:api" 8000; sleep 1.0
-  assert UC-108 repository-path "$(printf %s "$WS_REAL/api" | rel)" "$(win_field acme:api 4 | rel)"
-  assert UC-108 repository-cwd "$(printf %s "$WS_REAL/api" | rel)" "$(win_field acme:api 5 | rel)"
-  focus_app
-  press t; await "term[|]acme:api" 8000; sleep 1.0
-  assert UC-108 terminal-kind "term" "$(win | awk -F '\t' '$1 == "acme:api" && $2 == "term" {print $2; exit}')"
-  assert UC-108 terminal-cwd "<ROOT>/work/acme/api" "$(win | awk -F '\t' '$1 == "acme:api" && $2 == "term" {print $5; exit}' | rel)"
-  focus_app
-  click_sidebar_row '^  └─ feat'; await "Worktree: +feat"; sleep 0.5
-  press n; await "claude[|]acme:api:feat" 8000; sleep 1.0
-  capture UC-108 launches
-  assert UC-108 worktree-name-kind "claude" "$(win_field acme:api:feat 2)"
-  assert UC-108 worktree-cwd "$(printf %s "$FEAT_REAL" | rel)" "$(win_field acme:api:feat 5 | rel)"
-  focus_app
+# UC-108: every node launches in its own folder, named after it (R6, R8).
+click_workspace; await "Workspace: acme"; sleep 0.5
+press n; await "claude[|]acme" 8000; sleep 1.0
+assert UC-108 root-name-kind "claude" "$(win_field acme 2)"
+assert UC-108 root-tag "claude" "$(win_field acme 3)"
+assert UC-108 root-path "$(printf %s "$WS_REAL" | rel)" "$(win_field acme 4 | rel)"
+assert UC-108 root-cwd "$(printf %s "$WS_REAL" | rel)" "$(win_field acme 5 | rel)"
+focus_app
+click_sidebar_row '^  [▼▶ ] api'; await "Workspace: +acme"; sleep 0.5
+press n; await "claude[|]acme:api" 8000; sleep 1.0
+assert UC-108 repository-path "$(printf %s "$WS_REAL/api" | rel)" "$(win_field acme:api 4 | rel)"
+assert UC-108 repository-cwd "$(printf %s "$WS_REAL/api" | rel)" "$(win_field acme:api 5 | rel)"
+focus_app
+press t; await "term[|]acme:api" 8000; sleep 1.0
+assert UC-108 terminal-kind "term" "$(win | awk -F '\t' '$1 == "acme:api" && $2 == "term" {print $2; exit}')"
+assert UC-108 terminal-cwd "<ROOT>/work/acme/api" "$(win | awk -F '\t' '$1 == "acme:api" && $2 == "term" {print $5; exit}' | rel)"
+focus_app
+click_sidebar_row '^  └─ feat'; await "Worktree: +feat"; sleep 0.5
+press n; await "claude[|]acme:api:feat" 8000; sleep 1.0
+capture UC-108 launches
+assert UC-108 worktree-name-kind "claude" "$(win_field acme:api:feat 2)"
+assert UC-108 worktree-cwd "$(printf %s "$FEAT_REAL" | rel)" "$(win_field acme:api:feat 5 | rel)"
+focus_app
 
-  # UC-109: the workspace lists its whole tree (R7) — the root, a plain
-  # folder, a repository and that repository's worktree, each saying where
-  # it ran; the repository lists only its own; each resumes where it began.
-  # The worktree's session appears while the workspace is on screen: its
-  # project folder joins the watch.
-  click_workspace; await "Workspace: acme"; sleep 0.5
-  seed_cwd_session "$ROOT/forest/acme/api/feat" ws-feat "polish the feat branch" 12
-  seed_cwd_session "$WS/notes" ws-notes "tidy the meeting notes" 08
-  await "polish the feat branch" 5000; await "tidy the meeting notes" 5000; sleep 0.5
-  capture UC-109 sessions-whole-tree
-  assert UC-109 root-session-listed "yes" "$(screen_has 'plan the domains migration')"
-  assert UC-109 repository-session-labelled "yes" "$(screen_has 'fix the dns check in the api +in api/')"
-  assert UC-109 notes-session-labelled "yes" "$(screen_has 'tidy the meeting notes +in notes/')"
-  assert UC-109 worktree-session-labelled "yes" "$(screen_has 'polish the feat branch +in api:feat')"
-  assert UC-109 sibling-not-listed "no" "$(screen_has 'sibling session must not show')"
-  resume_card() { # text window
-    local pos
-    pos="$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+# UC-109: the workspace lists its whole tree (R7) — the root, a plain
+# folder, a repository and that repository's worktree, each saying where
+# it ran; the repository lists only its own; each resumes where it began.
+# The worktree's session appears while the workspace is on screen: its
+# project folder joins the watch.
+click_workspace; await "Workspace: acme"; sleep 0.5
+seed_cwd_session "$ROOT/forest/acme/api/feat" ws-feat "polish the feat branch" 12
+seed_cwd_session "$WS/notes" ws-notes "tidy the meeting notes" 08
+await "polish the feat branch" 5000; await "tidy the meeting notes" 5000; sleep 0.5
+capture UC-109 sessions-whole-tree
+assert UC-109 root-session-listed "yes" "$(screen_has 'plan the domains migration')"
+assert UC-109 repository-session-labelled "yes" "$(screen_has 'fix the dns check in the api +in api/')"
+assert UC-109 notes-session-labelled "yes" "$(screen_has 'tidy the meeting notes +in notes/')"
+assert UC-109 worktree-session-labelled "yes" "$(screen_has 'polish the feat branch +in api:feat')"
+assert UC-109 sibling-not-listed "no" "$(screen_has 'sibling session must not show')"
+resume_card() { # text window
+  local pos
+  pos="$(tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
 import json,sys
 lines=json.load(sys.stdin)['content'].splitlines()
 for i,l in enumerate(lines):
@@ -1017,223 +975,220 @@ for i,l in enumerate(lines):
             c=lines[j].rfind('Claude')
             if c > 40:
                 print(c+2, j); sys.exit()" "$1")"
-    if [ -n "$pos" ]; then tu mouse click --name "$SESS" $pos >/dev/null 2>&1; fi
-    await "claude[|]$2" 8000; sleep 1.0
-  }
-  resume_card 'fix the dns check in the api' 'acme:api:2'
-  assert UC-109 resume-repository-cwd "<ROOT>/work/acme/api" "$(win_field acme:api:2 5 | rel)"
-  focus_app
-  resume_card 'polish the feat branch' 'acme:api:feat:2'
-  assert UC-109 resume-worktree-cwd "$(printf %s "$FEAT_REAL" | rel)" "$(win_field acme:api:feat:2 5 | rel)"
-  focus_app
-  click_sidebar_row '^  [▼▶ ] api'; await "Workspace: +acme"; sleep 1.0
-  await "fix the dns check in the api" 5000
-  capture UC-109 repository-own-sessions
-  assert UC-109 repository-lists-its-own "yes" "$(screen_has 'fix the dns check in the api')"
-  assert UC-109 repository-not-root "no" "$(screen_has 'plan the domains migration')"
-  assert UC-109 repository-not-worktree "no" "$(screen_has 'polish the feat branch')"
-  click_workspace; await "Workspace: acme"; sleep 0.5
+  if [ -n "$pos" ]; then tu mouse click --name "$SESS" $pos >/dev/null 2>&1; fi
+  await "claude[|]$2" 8000; sleep 1.0
+}
+resume_card 'fix the dns check in the api' 'acme:api:2'
+assert UC-109 resume-repository-cwd "<ROOT>/work/acme/api" "$(win_field acme:api:2 5 | rel)"
+focus_app
+resume_card 'polish the feat branch' 'acme:api:feat:2'
+assert UC-109 resume-worktree-cwd "$(printf %s "$FEAT_REAL" | rel)" "$(win_field acme:api:feat:2 5 | rel)"
+focus_app
+click_sidebar_row '^  [▼▶ ] api'; await "Workspace: +acme"; sleep 1.0
+await "fix the dns check in the api" 5000
+capture UC-109 repository-own-sessions
+assert UC-109 repository-lists-its-own "yes" "$(screen_has 'fix the dns check in the api')"
+assert UC-109 repository-not-root "no" "$(screen_has 'plan the domains migration')"
+assert UC-109 repository-not-worktree "no" "$(screen_has 'polish the feat branch')"
+click_workspace; await "Workspace: acme"; sleep 0.5
 
-  # UC-110: a workspace folder that vanishes hides its row with no keypress,
-  # and comes back with its name when the folder does; a repository inside
-  # that goes away leaves the tree and returns with its worktree names (R10).
-  # The resume toasts must have expired, or the frames depend on timing.
-  sidebar_gone_within_screen() {
-    local want="$1" ms="$2" waited=0
-    while [ "$waited" -le "$ms" ]; do
-      [ "$(screen_has "$want")" = no ] && return
-      sleep 0.25; waited=$((waited + 250))
-    done
-  }
-  sidebar_gone_within_screen 'Resuming Claude' 8000
-  mv "$WS" "$WS.bak"
-  assert UC-110 hidden-without-keypress "yes" "$(sidebar_gone_within '📁' 3000)"
-  capture UC-110 folder-vanished
-  mv "$WS.bak" "$WS"
-  assert UC-110 back-without-keypress "yes" "$(sidebar_within '📁 *acme' 3000)"
-  assert UC-110 entry-kept "acme" "$(cfg "d['workspaces'][0]['name']")"
-  # Moved out of the workspace: renamed inside it, it would still be a
-  # repository directly inside — a new one, adopted as such (R2).
-  mv "$WS/api" "$ROOT/work/api.away"
-  assert UC-110 repository-leaves-the-tree "yes" "$(sidebar_gone_within '^  [▼▶ ] api' 3000)"
-  assert UC-110 repository-entry-kept "1" "$(cfg "len([r for r in d['repositories'] if r['name']=='api'])")"
-  capture UC-110 repository-vanished
-  mv "$ROOT/work/api.away" "$WS/api"
-  assert UC-110 repository-returns "yes" "$(sidebar_within '^  [▼▶ ] api' 3000)"
-  assert UC-110 worktree-name-kept "yes" "$(sidebar_within '^  └─ feat' 3000)"
-  click_workspace; await "Workspace: acme"; sleep 0.5
-
-  # UC-111: a repository appearing inside gets its node, with no keypress.
-  git -c init.defaultBranch=main init -q "$WS/infra"
-  assert UC-111 child-node-appears "yes" "$(sidebar_within '^  [▼▶ ] infra' 3000)"
-  await "3 repositories inside" 3000
-  assert UC-111 child-added "yes" "$(screen_has '3 repositories inside')"
-  capture UC-111 child-added
-  rm -rf "$WS/infra"
-  await "2 repositories inside" 3000
-  assert UC-111 child-removed "yes" "$(screen_has '2 repositories inside')"
-  assert UC-111 child-node-leaves "yes" "$(sidebar_gone_within '^  [▼▶ ] infra' 3000)"
-
-  # UC-112: a worktree made or removed outside forestui shows within 3s —
-  # the 30s sweep is gone; git's admin folder is watched instead.
-  git -C "$ROOT/src/beta" worktree add -q "$ROOT/forest/beta/ext" -b feat/ext 2>/dev/null
-  assert UC-112 external-add-within-3s "yes" "$(sidebar_within '─ ext' 3000)"
-  capture UC-112 external-worktree
-  git -C "$ROOT/src/beta" worktree remove "$ROOT/forest/beta/ext" 2>/dev/null
-  assert UC-112 external-remove-within-3s "yes" "$(sidebar_gone_within '─ ext' 3000)"
-
-  # UC-113: heartbeats still drive agent status with the per-tick stat
-  # gone; a session in a repository inside the workspace shows on that
-  # repository's row and on the workspace's (R7). A process whose name
-  # starts with "claude" stands in for one.
-  mkdir -p "$ROOT/bin-hb"; ln -sf "$(command -v sleep)" "$ROOT/bin-hb/claude-hb"
-  "$ROOT/bin-hb/claude-hb" 600 & HB_PID=$!
-  live="$ROOT/home/.config/forestui/live"; mkdir -p "$live"
-  beat() {
-    printf '{"session_id":"hb-1","pid":%s,"tmux_pane":"","cwd":"%s","status":"%s","seq":%s}' \
-      "$HB_PID" "$WS_REAL/api" "$1" "$2" > "$live/hb-1.json.tmp"
-    mv "$live/hb-1.json.tmp" "$live/hb-1.json"
-  }
-  beat working 1
-  assert UC-113 working-icon-on-workspace "yes" "$(sidebar_within '📁 +[^ ] acme' 3000)"
-  assert UC-113 working-icon-on-repository "yes" "$(sidebar_within '^  [▼▶ ] [^ ] api' 3000)"
-  capture UC-113 status-on-both-rows
-  beat idle 2
-  assert UC-113 icon-follows-the-report "yes" "$(sidebar_within '📁 *acme' 3000)"
-  kill "$HB_PID" 2>/dev/null; HB_PID=""
-  rm -f "$live/hb-1.json"
-  tu resize --name "$SESS" 140x44 >/dev/null 2>&1; await "MAIN REPOSITORY|WORKSPACE|WORKTREE"
-
-  # UC-114: adding a workspace absorbs a top-level repository inside it —
-  # the same entry, no duplicate (R3) — and removing a workspace untracks
-  # every repository inside, leaving the folders.
-  focus_app
-  press a; await "becomes a repository"; sleep 0.5
-  type_ "$ROOT/work/second/svc"; await "Adds a Repository: svc"; press Enter
-  # Not `await "Repository: svc"`: the dialog's own line says that too.
-  assert UC-114 top-level-first "yes" "$(sidebar_within '^  svc' 3000)"
-  press a; await "becomes a repository"; sleep 0.5
-  type_ "$ROOT/work/second"; await "Adds a Workspace"; press Enter; await "Workspace: second"
-  assert UC-114 absorbed "yes" "$(sidebar_within '^  [▼▶ ] svc' 3000)"
-  assert UC-114 one-entry "1" "$(cfg "len([r for r in d['repositories'] if r['name']=='svc'])")"
-  capture UC-114 absorbed
-  press d; await "Remove Workspace"; sleep 0.6; press y
-  assert UC-114 second-removed "yes" "$(sidebar_gone_within '📁 *second' 3000)"
-  assert UC-114 svc-untracked "0" "$(cfg "len([r for r in d['repositories'] if r['name']=='svc'])")"
-  assert UC-114 svc-folder-kept "yes" "$([ -d "$ROOT/work/second/svc/.git" ] && echo yes || echo no)"
-
-  # Leave the fixture as UC-101/102 have always found it: the workspace and
-  # its repositories untracked again (through the UI — `d` on a workspace
-  # asks to remove it, never to delete files), their windows closed, and
-  # the beta terminal the last window used.
-  click_workspace; await "Workspace: acme"; sleep 0.5
-  press d; await "Remove Workspace"; sleep 0.6
-  capture UC-105 remove-workspace-confirm
-  assert UC-105 remove-says-folder-kept "yes" "$(screen_has 'The folder is not touched')"
-  press y
-  assert UC-105 row-removed "yes" "$(sidebar_gone_within '📁' 3000)"
-  assert UC-105 removed-from-config "0" "$(cfg "len(d.get('workspaces', []))")"
-  assert UC-105 repositories-untracked "0" "$(cfg "len([r for r in d['repositories'] if r['name'] in ('api','web')])")"
-  assert UC-105 folder-kept "yes" "$([ -d "$WS/api" ] && echo yes || echo no)"
-  git -C "$WS/api" worktree remove --force "$ROOT/forest/acme/api/feat" 2>/dev/null
-  for id in $(tmux_q list-windows -a -F '#{window_id}	#{window_name}' | awk -F '\t' '$2 ~ /^acme/ {print $1}'); do
-    tmux_q kill-window -t "$id" >/dev/null
+# UC-110: a workspace folder that vanishes hides its row with no keypress,
+# and comes back with its name when the folder does; a repository inside
+# that goes away leaves the tree and returns with its worktree names (R10).
+# The resume toasts must have expired, or the frames depend on timing.
+sidebar_gone_within_screen() {
+  local want="$1" ms="$2" waited=0
+  while [ "$waited" -le "$ms" ]; do
+    [ "$(screen_has "$want")" = no ] && return
+    sleep 0.25; waited=$((waited + 250))
   done
-  beta_term="$(tmux_q list-windows -a -F '#{window_id}	#{window_name}	#{@forestui_kind}' \
-    | awk -F '\t' '$2 == "beta" && $3 == "term" {print $1; exit}')"
-  [ -n "$beta_term" ] && tmux_q select-window -t "$beta_term" >/dev/null
-  focus_app
-  click_text "beta"; await "Repository: beta"; sleep 1.0
-fi
+}
+sidebar_gone_within_screen 'Resuming Claude' 8000
+mv "$WS" "$WS.bak"
+assert UC-110 hidden-without-keypress "yes" "$(sidebar_gone_within '📁' 3000)"
+capture UC-110 folder-vanished
+mv "$WS.bak" "$WS"
+assert UC-110 back-without-keypress "yes" "$(sidebar_within '📁 *acme' 3000)"
+assert UC-110 entry-kept "acme" "$(cfg "d['workspaces'][0]['name']")"
+# Moved out of the workspace: renamed inside it, it would still be a
+# repository directly inside — a new one, adopted as such (R2).
+mv "$WS/api" "$ROOT/work/api.away"
+assert UC-110 repository-leaves-the-tree "yes" "$(sidebar_gone_within '^  [▼▶ ] api' 3000)"
+assert UC-110 repository-entry-kept "1" "$(cfg "len([r for r in d['repositories'] if r['name']=='api'])")"
+capture UC-110 repository-vanished
+mv "$ROOT/work/api.away" "$WS/api"
+assert UC-110 repository-returns "yes" "$(sidebar_within '^  [▼▶ ] api' 3000)"
+assert UC-110 worktree-name-kept "yes" "$(sidebar_within '^  └─ feat' 3000)"
+click_workspace; await "Workspace: acme"; sleep 0.5
 
-# --- UC-101 / UC-102: the tab look, applied and kept (rust only) -----------
-if [ "$LABEL" != "python" ]; then
-  # Tagged windows, and how many of their inactive "before" values hold $1.
-  tagged() { tmux_q list-windows -a -F '#{@forestui_tag}' | grep -c .; }
-  befores_with() {
-    tmux_q list-windows -a -F '#{@forestui_tag}	#{@forestui_before}' \
-      | awk -F '\t' -v c="$1" '$1 != "" && index($2, c) {n++} END {print n + 0}'
-  }
-  setting() {
-    python3 -c "import json,sys; print(json.load(open('$ROOT/home/.config/forestui/settings.json')).get(sys.argv[1]))" "$1" 2>/dev/null
-  }
-  # Settings → Appearance, onto the separator: Enter lands on the page's
-  # first control (theme), five more steps reach the separator.
-  open_separator() {
-    focus_app; press s; await "BRANCH PREFIX"; sleep 0.5
-    press Right; await "TAB PREVIEW"; sleep 0.3
-    press Enter Down Down Down Down Down Enter
-    await "Tab Separator"; sleep 0.5
-  }
+# UC-111: a repository appearing inside gets its node, with no keypress.
+git -c init.defaultBranch=main init -q "$WS/infra"
+assert UC-111 child-node-appears "yes" "$(sidebar_within '^  [▼▶ ] infra' 3000)"
+await "3 repositories inside" 3000
+assert UC-111 child-added "yes" "$(screen_has '3 repositories inside')"
+capture UC-111 child-added
+rm -rf "$WS/infra"
+await "2 repositories inside" 3000
+assert UC-111 child-removed "yes" "$(screen_has '2 repositories inside')"
+assert UC-111 child-node-leaves "yes" "$(sidebar_gone_within '^  [▼▶ ] infra' 3000)"
 
-  # UC-101: Save applies the look to every tab at once — nothing reopens.
-  # Heavy bar (two rows below the current pipe), then the icon to the end.
-  open_separator
-  press Down Down Enter; sleep 0.5
-  press Up Right; sleep 0.3
-  press Down Down Down Enter
-  await "┃"; sleep 1.0
-  capture UC-101 settings-applied
-  windows="$(tagged)"
-  assert UC-101 every-tab-took-the-separator "$windows" "$(befores_with ┃)"
-  assert UC-101 saved-separator "┃" "$(setting tab_separator)"
-  assert UC-101 saved-position "end" "$(setting tab_icon_position)"
-  assert UC-101 status-line-shows-it "yes" "$(screen_has 'alpha:wt-a.*┃|┃.*alpha:wt-a')"
+# UC-112: a worktree made or removed outside forestui shows within 3s —
+# the 30s sweep is gone; git's admin folder is watched instead.
+git -C "$ROOT/src/beta" worktree add -q "$ROOT/forest/beta/ext" -b feat/ext 2>/dev/null
+assert UC-112 external-add-within-3s "yes" "$(sidebar_within '─ ext' 3000)"
+capture UC-112 external-worktree
+git -C "$ROOT/src/beta" worktree remove "$ROOT/forest/beta/ext" 2>/dev/null
+assert UC-112 external-remove-within-3s "yes" "$(sidebar_gone_within '─ ext' 3000)"
 
-  # Cancel changes nothing: pick another separator, then cancel the dialog.
-  open_separator
-  press Down Enter; sleep 0.5
-  press Escape; sleep 1.0
-  assert UC-101 cancel-left-every-tab "$windows" "$(befores_with ┃)"
-  assert UC-101 cancel-left-the-file "┃" "$(setting tab_separator)"
+# UC-113: heartbeats still drive agent status with the per-tick stat
+# gone; a session in a repository inside the workspace shows on that
+# repository's row and on the workspace's (R7). A process whose name
+# starts with "claude" stands in for one.
+mkdir -p "$ROOT/bin-hb"; ln -sf "$(command -v sleep)" "$ROOT/bin-hb/claude-hb"
+"$ROOT/bin-hb/claude-hb" 600 & HB_PID=$!
+live="$ROOT/home/.config/forestui/live"; mkdir -p "$live"
+beat() {
+  printf '{"session_id":"hb-1","pid":%s,"tmux_pane":"","cwd":"%s","status":"%s","seq":%s}' \
+    "$HB_PID" "$WS_REAL/api" "$1" "$2" > "$live/hb-1.json.tmp"
+  mv "$live/hb-1.json.tmp" "$live/hb-1.json"
+}
+beat working 1
+assert UC-113 working-icon-on-workspace "yes" "$(sidebar_within '📁 +[^ ] acme' 3000)"
+assert UC-113 working-icon-on-repository "yes" "$(sidebar_within '^  [▼▶ ] [^ ] api' 3000)"
+capture UC-113 status-on-both-rows
+beat idle 2
+assert UC-113 icon-follows-the-report "yes" "$(sidebar_within '📁 *acme' 3000)"
+kill "$HB_PID" 2>/dev/null; HB_PID=""
+rm -f "$live/hb-1.json"
+tu resize --name "$SESS" 140x44 >/dev/null 2>&1; await "MAIN REPOSITORY|WORKSPACE|WORKTREE"
 
-  # UC-102: quitting forestui leaves the tags, separators and formats on
-  # the tabs; a new forestui adopts them — a look change reaches them all.
-  focus_app; press q; sleep 3
-  capture UC-102 quit-tags-stay
-  assert UC-102 tabs-keep-their-look "$windows" "$(befores_with ┃)"
-  assert UC-102 formats-kept "$windows" \
-    "$(tmux_q list-windows -a -F '#{@forestui_managed}#{window-status-format}' | grep -c '^1.*@forestui_before')"
-  assert UC-102 status-line-keeps-tags "yes" "$(screen_has 'claude┃alpha:wt-a +[0-9]+:yolo┃')"
+# UC-114: adding a workspace absorbs a top-level repository inside it —
+# the same entry, no duplicate (R3) — and removing a workspace untracks
+# every repository inside, leaving the folders.
+focus_app
+press a; await "becomes a repository"; sleep 0.5
+type_ "$ROOT/work/second/svc"; await "Adds a Repository: svc"; press Enter
+# Not `await "Repository: svc"`: the dialog's own line says that too.
+assert UC-114 top-level-first "yes" "$(sidebar_within '^  svc' 3000)"
+press a; await "becomes a repository"; sleep 0.5
+type_ "$ROOT/work/second"; await "Adds a Workspace"; press Enter; await "Workspace: second"
+assert UC-114 absorbed "yes" "$(sidebar_within '^  [▼▶ ] svc' 3000)"
+assert UC-114 one-entry "1" "$(cfg "len([r for r in d['repositories'] if r['name']=='svc'])")"
+capture UC-114 absorbed
+press d; await "Remove Workspace"; sleep 0.6; press y
+assert UC-114 second-removed "yes" "$(sidebar_gone_within '📁 *second' 3000)"
+assert UC-114 svc-untracked "0" "$(cfg "len([r for r in d['repositories'] if r['name']=='svc'])")"
+assert UC-114 svc-folder-kept "yes" "$([ -d "$ROOT/work/second/svc/.git" ] && echo yes || echo no)"
 
-  session="$(tmux_q list-sessions -F '#{session_name}' | head -1)"
-  # Window 0 is free again: forestui's own window closed with it.
-  tmux_q new-window -t "$session:0" "$CMD_DIR/$(basename "${FUI_CMD[0]}") $ROOT/forest" >/dev/null
-  await "MAIN REPOSITORY|WORKTREE" 15000; sleep 2
-  open_separator
-  press Up Enter; sleep 0.5       # heavy bar -> thin bar
-  press Down Down Enter           # past the colour to Save
-  await "│alpha:wt-a"; sleep 1.0
-  capture UC-102 adopted-after-restart
-  assert UC-102 restart-adopts-every-tab "$windows" "$(befores_with │)"
+# Leave the fixture as UC-101/102 have always found it: the workspace and
+# its repositories untracked again (through the UI — `d` on a workspace
+# asks to remove it, never to delete files), their windows closed, and
+# the beta terminal the last window used.
+click_workspace; await "Workspace: acme"; sleep 0.5
+press d; await "Remove Workspace"; sleep 0.6
+capture UC-105 remove-workspace-confirm
+assert UC-105 remove-says-folder-kept "yes" "$(screen_has 'The folder is not touched')"
+press y
+assert UC-105 row-removed "yes" "$(sidebar_gone_within '📁' 3000)"
+assert UC-105 removed-from-config "0" "$(cfg "len(d.get('workspaces', []))")"
+assert UC-105 repositories-untracked "0" "$(cfg "len([r for r in d['repositories'] if r['name'] in ('api','web')])")"
+assert UC-105 folder-kept "yes" "$([ -d "$WS/api" ] && echo yes || echo no)"
+git -C "$WS/api" worktree remove --force "$ROOT/forest/acme/api/feat" 2>/dev/null
+for id in $(tmux_q list-windows -a -F '#{window_id}	#{window_name}' | awk -F '\t' '$2 ~ /^acme/ {print $1}'); do
+  tmux_q kill-window -t "$id" >/dev/null
+done
+beta_term="$(tmux_q list-windows -a -F '#{window_id}	#{window_name}	#{@forestui_kind}' \
+  | awk -F '\t' '$2 == "beta" && $3 == "term" {print $1; exit}')"
+[ -n "$beta_term" ] && tmux_q select-window -t "$beta_term" >/dev/null
+focus_app
+click_text "beta"; await "Repository: beta"; sleep 1.0
 
-  # UC-115: the divider between the sidebar and the detail pane (issue #74
-  # R12): dragged, saved on release, kept across a restart, held at its
-  # limits, put back by a double-click. Last, so no earlier frame moves.
-  divider_col() {
-    tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
+# --- UC-101 / UC-102: the tab look, applied and kept -----------
+# Tagged windows, and how many of their inactive "before" values hold $1.
+tagged() { tmux_q list-windows -a -F '#{@forestui_tag}' | grep -c .; }
+befores_with() {
+  tmux_q list-windows -a -F '#{@forestui_tag}	#{@forestui_before}' \
+    | awk -F '\t' -v c="$1" '$1 != "" && index($2, c) {n++} END {print n + 0}'
+}
+setting() {
+  python3 -c "import json,sys; print(json.load(open('$ROOT/home/.config/forestui/settings.json')).get(sys.argv[1]))" "$1" 2>/dev/null
+}
+# Settings → Appearance, onto the separator: Enter lands on the page's
+# first control (theme), five more steps reach the separator.
+open_separator() {
+  focus_app; press s; await "BRANCH PREFIX"; sleep 0.5
+  press Right; await "TAB PREVIEW"; sleep 0.3
+  press Enter Down Down Down Down Down Enter
+  await "Tab Separator"; sleep 0.5
+}
+
+# UC-101: Save applies the look to every tab at once — nothing reopens.
+# Heavy bar (two rows below the current pipe), then the icon to the end.
+open_separator
+press Down Down Enter; sleep 0.5
+press Up Right; sleep 0.3
+press Down Down Down Enter
+await "┃"; sleep 1.0
+capture UC-101 settings-applied
+windows="$(tagged)"
+assert UC-101 every-tab-took-the-separator "$windows" "$(befores_with ┃)"
+assert UC-101 saved-separator "┃" "$(setting tab_separator)"
+assert UC-101 saved-position "end" "$(setting tab_icon_position)"
+assert UC-101 status-line-shows-it "yes" "$(screen_has 'alpha:wt-a.*┃|┃.*alpha:wt-a')"
+
+# Cancel changes nothing: pick another separator, then cancel the dialog.
+open_separator
+press Down Enter; sleep 0.5
+press Escape; sleep 1.0
+assert UC-101 cancel-left-every-tab "$windows" "$(befores_with ┃)"
+assert UC-101 cancel-left-the-file "┃" "$(setting tab_separator)"
+
+# UC-102: quitting forestui leaves the tags, separators and formats on
+# the tabs; a new forestui adopts them — a look change reaches them all.
+focus_app; press q; sleep 3
+capture UC-102 quit-tags-stay
+assert UC-102 tabs-keep-their-look "$windows" "$(befores_with ┃)"
+assert UC-102 formats-kept "$windows" \
+  "$(tmux_q list-windows -a -F '#{@forestui_managed}#{window-status-format}' | grep -c '^1.*@forestui_before')"
+assert UC-102 status-line-keeps-tags "yes" "$(screen_has 'claude┃alpha:wt-a +[0-9]+:yolo┃')"
+
+session="$(tmux_q list-sessions -F '#{session_name}' | head -1)"
+# Window 0 is free again: forestui's own window closed with it.
+tmux_q new-window -t "$session:0" "$CMD_DIR/$(basename "${FUI_CMD[0]}") $ROOT/forest" >/dev/null
+await "MAIN REPOSITORY|WORKTREE" 15000; sleep 2
+open_separator
+press Up Enter; sleep 0.5       # heavy bar -> thin bar
+press Down Down Enter           # past the colour to Save
+await "│alpha:wt-a"; sleep 1.0
+capture UC-102 adopted-after-restart
+assert UC-102 restart-adopts-every-tab "$windows" "$(befores_with │)"
+
+# UC-115: the divider between the sidebar and the detail pane (issue #74
+# R12): dragged, saved on release, kept across a restart, held at its
+# limits, put back by a double-click. Last, so no earlier frame moves.
+divider_col() {
+  tu screenshot --name "$SESS" 2>/dev/null | python3 -c "
 import json,sys
 print(json.load(sys.stdin)['content'].splitlines()[20].find('│'))"
-  }
-  focus_app
-  assert UC-115 default-width "34" "$(divider_col)"
-  tu mouse drag --name "$SESS" 34 20 49 20 >/dev/null 2>&1; sleep 0.8
-  capture UC-115 dragged
-  assert UC-115 follows-the-drag "49" "$(divider_col)"
-  assert UC-115 saved-on-release "50" "$(setting sidebar_width)"
-  focus_app; press q; sleep 3
-  tmux_q new-window -t "$session:0" "$CMD_DIR/$(basename "${FUI_CMD[0]}") $ROOT/forest" >/dev/null
-  await "MAIN REPOSITORY|WORKTREE" 15000; sleep 2
-  assert UC-115 kept-across-restart "49" "$(divider_col)"
-  tu mouse drag --name "$SESS" 49 20 2 20 >/dev/null 2>&1; sleep 0.8
-  assert UC-115 held-at-the-minimum "19" "$(divider_col)"
-  tu mouse drag --name "$SESS" 19 20 139 20 >/dev/null 2>&1; sleep 0.8
-  assert UC-115 held-at-half-the-body "69" "$(divider_col)"
-  tu mouse click --name "$SESS" 69 20 --clicks 2 >/dev/null 2>&1; sleep 0.8
-  capture UC-115 double-click-reset
-  assert UC-115 double-click-resets "34" "$(divider_col)"
-  assert UC-115 reset-saved "35" "$(setting sidebar_width)"
-fi
+}
+focus_app
+assert UC-115 default-width "34" "$(divider_col)"
+tu mouse drag --name "$SESS" 34 20 49 20 >/dev/null 2>&1; sleep 0.8
+capture UC-115 dragged
+assert UC-115 follows-the-drag "49" "$(divider_col)"
+assert UC-115 saved-on-release "50" "$(setting sidebar_width)"
+focus_app; press q; sleep 3
+tmux_q new-window -t "$session:0" "$CMD_DIR/$(basename "${FUI_CMD[0]}") $ROOT/forest" >/dev/null
+await "MAIN REPOSITORY|WORKTREE" 15000; sleep 2
+assert UC-115 kept-across-restart "49" "$(divider_col)"
+tu mouse drag --name "$SESS" 49 20 2 20 >/dev/null 2>&1; sleep 0.8
+assert UC-115 held-at-the-minimum "19" "$(divider_col)"
+tu mouse drag --name "$SESS" 19 20 139 20 >/dev/null 2>&1; sleep 0.8
+assert UC-115 held-at-half-the-body "69" "$(divider_col)"
+tu mouse click --name "$SESS" 69 20 --clicks 2 >/dev/null 2>&1; sleep 0.8
+capture UC-115 double-click-reset
+assert UC-115 double-click-resets "34" "$(divider_col)"
+assert UC-115 reset-saved "35" "$(setting sidebar_width)"
 
 echo "done: $LABEL"
 if [ "$WAIT_TIMEOUTS" -gt 0 ]; then

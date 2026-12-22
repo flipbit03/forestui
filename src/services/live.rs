@@ -244,6 +244,12 @@ pub struct Record {
 /// would not run. One `list-panes`, two folder reads and a handful of `ps`
 /// runs: run off the UI loop like every other scan.
 pub fn snapshot_checked() -> Option<Vec<LiveSession>> {
+    // Before anything is read: the wait for a window being opened can take
+    // seconds, and a process table from before it would miss what started.
+    snapshot(&hold_window_scans())
+}
+
+fn snapshot(_held: &ScansHeld) -> Option<Vec<LiveSession>> {
     // Records before processes: a record read first names a process that
     // existed when the table was taken, so a session starting mid-scan is
     // not judged dead from a table taken before it. (A heartbeat rewritten
@@ -272,7 +278,12 @@ pub fn snapshot_checked() -> Option<Vec<LiveSession>> {
 /// Whether a session is running right now, asked first-hand — the resume
 /// and delete guards' moment of truth. `None` when it could not be told.
 pub fn session_place(session_id: &str) -> Option<Option<LiveSession>> {
-    snapshot_checked().map(|sessions| sessions.into_iter().find(|s| s.session_id == session_id))
+    session_place_while_held(session_id, &hold_window_scans())
+}
+
+/// [`session_place`], for the one who holds the scans already.
+pub fn session_place_while_held(session_id: &str, held: &ScansHeld) -> Option<Option<LiveSession>> {
+    snapshot(held).map(|sessions| sessions.into_iter().find(|s| s.session_id == session_id))
 }
 
 /// What [`resolve`] decided.
@@ -890,6 +901,17 @@ fn our_panes() -> Option<Vec<Pane>> {
         "#{pane_id}\t#{pane_pid}\t#{window_id}\t#{window_index}\t#{@claude_session_id}\t#{window_name}",
     )
     .map(|out| parse_panes(&out))
+}
+
+pub type ScansHeld = std::sync::MutexGuard<'static, ()>;
+
+/// Keep the scans from listing windows while the guard lives. Whoever opens a
+/// window holds it until its tag is on the way to the main loop: a scan showing
+/// the window first would have its tab drawn untagged for a moment.
+pub fn hold_window_scans() -> ScansHeld {
+    static WINDOWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // It guards no data, so a panic elsewhere leaves nothing half done.
+    WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Pure form of [`our_panes`]' parse. The window name goes last: it is the

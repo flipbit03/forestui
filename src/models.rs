@@ -1,9 +1,10 @@
 //! Data models for forestui.
 //!
-//! The on-disk JSON has to load in the release before this one and the release
-//! after it — forestui updates itself, so users run the newest release or the
-//! one before, and both may touch the same files. New fields are additive and
-//! defaulted; an older build ignores keys it does not know.
+//! [`Settings`] and [`AppStateData`] are what the two config files hold.
+//! **Changing a saved shape means bumping the version, adding a migration and
+//! adding a sample**: `services/config_file.rs` says how, and its tests fail
+//! until it is done. Every field also has a default, so a file missing one
+//! loads.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -93,8 +94,7 @@ pub fn validate_claude_command(command: &str) -> Option<String> {
 /// A user-configured custom Claude command button.
 ///
 /// `label` is shown on the button. `prefix` is the tab tag its windows carry
-/// (`"yolodisc"` draws `yolodisc|<name>`; the key keeps its old name so
-/// settings files load in both directions). `command` runs as-is.
+/// (`"yolodisc"` draws `yolodisc|<name>`). `command` runs as-is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomClaudeButton {
     pub label: String,
@@ -433,17 +433,15 @@ fn default_sidebar_width() -> u16 {
 }
 
 fn default_tab_icon_position() -> String {
-    crate::services::tmux_status::IconPosition::default()
-        .slug()
-        .into()
+    crate::tab_look::IconPosition::default().slug().into()
 }
 
 fn default_tab_separator() -> String {
-    crate::services::tmux_status::DEFAULT_SEPARATOR.into()
+    crate::tab_look::DEFAULT_SEPARATOR.into()
 }
 
 fn default_tab_separator_colour() -> String {
-    crate::services::tmux_status::DEFAULT_SEPARATOR_COLOUR.into()
+    crate::tab_look::DEFAULT_SEPARATOR_COLOUR.into()
 }
 
 /// Any JSON value, so a wrong type is a value to fall back from rather than
@@ -477,7 +475,7 @@ fn lenient_tab_icon_position<'de, D: serde::Deserializer<'de>>(
 ) -> Result<String, D::Error> {
     lenient_string(
         deserializer,
-        |v| crate::services::tmux_status::IconPosition::from_slug(v).is_some(),
+        |v| crate::tab_look::IconPosition::from_slug(v).is_some(),
         default_tab_icon_position,
     )
 }
@@ -487,7 +485,7 @@ fn lenient_tab_separator<'de, D: serde::Deserializer<'de>>(
 ) -> Result<String, D::Error> {
     lenient_string(
         deserializer,
-        |v| crate::services::tmux_status::separator_error(v).is_none(),
+        |v| crate::tab_look::separator_error(v).is_none(),
         default_tab_separator,
     )
 }
@@ -497,7 +495,7 @@ fn lenient_tab_separator_colour<'de, D: serde::Deserializer<'de>>(
 ) -> Result<String, D::Error> {
     lenient_string(
         deserializer,
-        |v| crate::services::tmux_status::colour_error(v).is_none(),
+        |v| crate::tab_look::colour_error(v).is_none(),
         default_tab_separator_colour,
     )
 }
@@ -674,6 +672,14 @@ pub struct AppStateData {
     pub workspaces: Vec<Workspace>,
 }
 
+/// Severity of a transient notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Information,
+    Warning,
+    Error,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn button_validation_matches_python_rules() {
+    fn button_labels_and_prefixes_are_validated() {
         assert!(validate_button_label("").is_some());
         assert!(validate_button_label(&"x".repeat(21)).is_some());
         assert!(validate_button_label("ok\nno").is_some());

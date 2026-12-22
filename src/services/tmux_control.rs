@@ -34,7 +34,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -62,8 +62,20 @@ pub enum Notice {
     Exited { generation: u64 },
 }
 
+/// A reply as tmux words it: the output, or its error message.
 type Reply = Result<Vec<String>, String>;
-type Waiter = Option<mpsc::Sender<Reply>>;
+/// Takes a command's reply. Runs on the reader thread, so it may not wait.
+type Waiter = Option<Box<dyn FnOnce(Result<Vec<String>, Failure>) + Send>>;
+
+/// Why a command has no output to give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// It did nothing: tmux reported an error, or could not be reached.
+    Refused,
+    /// It was sent and nothing came back in time. tmux may have done it, or
+    /// may still.
+    NoAnswer,
+}
 
 /// How long an ordinary call waits for its reply. tmux answers in
 /// milliseconds; this only bounds a server that has stopped reading.
@@ -88,17 +100,16 @@ static OWN_CLIENT_PID: AtomicU32 = AtomicU32::new(0);
 
 /// One live connection.
 pub struct Control {
-    inner: Mutex<Inner>,
+    child: Child,
+    /// Commands for the thread that writes them, one line each. A tmux that
+    /// stopped reading fills the pipe, and a write to it then blocks for as
+    /// long as that lasts — which must be nobody's problem but that thread's.
+    commands: mpsc::Sender<String>,
     pending: Arc<Mutex<VecDeque<Waiter>>>,
     /// Set by the reader once tmux's output ended, under the `pending` lock:
     /// a command written after that would wait out its whole timeout for a
     /// reply nobody will ever deliver.
     dead: Arc<AtomicBool>,
-}
-
-struct Inner {
-    stdin: ChildStdin,
-    child: Child,
 }
 
 fn current_cell() -> &'static RwLock<Option<Arc<Control>>> {
@@ -251,6 +262,12 @@ pub fn connected() -> bool {
     current().is_some()
 }
 
+/// Whether the current connection has already ended. Its [`Notice::Exited`]
+/// may have come before anyone knew its generation.
+pub fn ended() -> bool {
+    current().is_some_and(|control| control.dead.load(Ordering::SeqCst))
+}
+
 fn current() -> Option<Arc<Control>> {
     current_cell().read().ok().and_then(|c| c.clone())
 }
@@ -265,17 +282,58 @@ pub fn run(args: &[&str]) -> Option<String> {
 /// [`run`] with an explicit wait, for the exit path, which must not hang on
 /// a server that stopped answering.
 pub fn run_within(args: &[&str], timeout: Duration) -> Option<String> {
+    ask_within(args, timeout).ok()
+}
+
+/// [`run`], saying why there is no output.
+pub fn ask(args: &[&str]) -> Result<String, Failure> {
+    ask_within(args, REPLY_TIMEOUT)
+}
+
+/// [`ask`], for a command whose reply matters however late it comes: once this
+/// has returned [`Failure::NoAnswer`], `late` is given the reply, or
+/// `NoAnswer` again if the connection ends without one. It runs before any
+/// later command's reply is handed out, so what it sends reaches tmux ahead of
+/// whatever is asked next.
+pub fn ask_or_later(
+    args: &[&str],
+    late: impl FnOnce(Result<String, Failure>) + Send + 'static,
+) -> Result<String, Failure> {
     if legacy() {
-        return run_process(args);
+        return run_process(args).ok_or(Failure::Refused);
     }
-    let timeout = if SHUTTING_DOWN.load(Ordering::SeqCst) {
-        timeout.min(SHUTDOWN_TIMEOUT)
+    let control = current().ok_or(Failure::Refused)?;
+    let lines = control.query_or_later(&command_line(args), reply_timeout(), move |reply| {
+        late(reply.map(|lines| join_output(&lines)))
+    })?;
+    Ok(join_output(&lines))
+}
+
+/// Run one tmux command whose reply says nothing anyone acts on. What is asked
+/// next still finds it done: tmux takes a connection's commands in order.
+pub fn tell(args: &[&str]) {
+    if legacy() {
+        run_process(args);
     } else {
-        timeout
-    };
-    let control = current()?;
-    let lines = control.query(&command_line(args), timeout).ok()?;
-    Some(join_output(&lines))
+        send(args);
+    }
+}
+
+fn reply_timeout() -> Duration {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        SHUTDOWN_TIMEOUT
+    } else {
+        REPLY_TIMEOUT
+    }
+}
+
+fn ask_within(args: &[&str], timeout: Duration) -> Result<String, Failure> {
+    if legacy() {
+        return run_process(args).ok_or(Failure::Refused);
+    }
+    let control = current().ok_or(Failure::Refused)?;
+    let lines = control.query(&command_line(args), timeout.min(reply_timeout()))?;
+    Ok(join_output(&lines))
 }
 
 /// Run one tmux command without waiting for its reply. For the steady
@@ -348,13 +406,23 @@ impl Control {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let stdin = child.stdin.take()?;
+        let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
         OWN_CLIENT_PID.store(child.id(), Ordering::SeqCst);
         let pending: Arc<Mutex<VecDeque<Waiter>>> = Arc::default();
         let reader_pending = pending.clone();
         let dead = Arc::new(AtomicBool::new(false));
         let reader_dead = dead.clone();
+        let (commands, queued) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for command in queued {
+                // A broken pipe is a tmux that is gone: the reader sees its
+                // output end and releases whoever is waiting.
+                if writeln!(stdin, "{command}").is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        });
         std::thread::spawn(move || {
             let mut parser = Parser::default();
             let mut reader = BufReader::new(stdout);
@@ -372,7 +440,7 @@ impl Control {
                     Some(Parsed::Reply(reply)) => {
                         let waiter = reader_pending.lock().ok().and_then(|mut q| q.pop_front());
                         if let Some(Some(waiter)) = waiter {
-                            let _ = waiter.send(reply);
+                            waiter(reply.map_err(|_| Failure::Refused));
                         }
                     }
                     // `%exit` is followed by end of output; the one exit
@@ -385,26 +453,44 @@ impl Control {
             // Whoever is still waiting gets an answer rather than a hang —
             // and nobody may queue behind them: `dead` is set under the
             // same lock `write` checks it under.
-            if let Ok(mut queue) = reader_pending.lock() {
-                reader_dead.store(true, Ordering::SeqCst);
-                for waiter in queue.drain(..).flatten() {
-                    let _ = waiter.send(Err("tmux control client ended".into()));
+            let waiting: Vec<Waiter> = match reader_pending.lock() {
+                Ok(mut queue) => {
+                    reader_dead.store(true, Ordering::SeqCst);
+                    queue.drain(..).collect()
                 }
+                Err(_) => Vec::new(),
+            };
+            for waiter in waiting.into_iter().flatten() {
+                waiter(Err(Failure::NoAnswer));
             }
             on_notice(Notice::Exited { generation });
         });
         Some(Arc::new(Control {
-            inner: Mutex::new(Inner { stdin, child }),
+            child,
+            commands,
             pending,
             dead,
         }))
     }
 
-    fn query(&self, command: &str, timeout: Duration) -> Reply {
+    fn query(&self, command: &str, timeout: Duration) -> Result<Vec<String>, Failure> {
         let (tx, rx) = mpsc::channel();
-        self.write(command, Some(tx));
-        rx.recv_timeout(timeout)
-            .unwrap_or_else(|_| Err("tmux did not answer".into()))
+        let waiter = move |reply| {
+            let _ = tx.send(reply);
+        };
+        self.write(command, Some(Box::new(waiter)));
+        rx.recv_timeout(timeout).unwrap_or(Err(Failure::NoAnswer))
+    }
+
+    fn query_or_later(
+        &self,
+        command: &str,
+        timeout: Duration,
+        late: impl FnOnce(Result<Vec<String>, Failure>) + Send + 'static,
+    ) -> Result<Vec<String>, Failure> {
+        let (waiter, handover) = Handover::new();
+        self.write(command, Some(waiter));
+        handover.wait(timeout, late)
     }
 
     fn write(&self, command: &str, waiter: Waiter) {
@@ -415,33 +501,90 @@ impl Control {
             .chars()
             .filter(|c| *c != '\n' && *c != '\r')
             .collect();
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
-        };
-        // Queue and write under one lock, so the queue's order is the pipe's.
+        // Both queues under one lock, so the replies' order is the pipe's.
         let Ok(mut queue) = self.pending.lock() else {
             return;
         };
         if self.dead.load(Ordering::SeqCst) {
+            drop(queue);
             if let Some(waiter) = waiter {
-                let _ = waiter.send(Err("tmux control client ended".into()));
+                waiter(Err(Failure::Refused));
             }
             return;
         }
-        if writeln!(inner.stdin, "{command}").is_ok() && inner.stdin.flush().is_ok() {
-            queue.push_back(waiter);
-        } else if let Some(waiter) = waiter {
-            let _ = waiter.send(Err("tmux control client is gone".into()));
+        queue.push_back(waiter);
+        let _ = self.commands.send(command);
+    }
+}
+
+type LateReply = Box<dyn FnOnce(Result<Vec<String>, Failure>) + Send>;
+
+/// One reply, for whoever waits for it or, once they gave up, for what they
+/// left behind. Exactly one of the two gets it.
+struct Handover {
+    replies: mpsc::Receiver<Result<Vec<String>, Failure>>,
+    late: Arc<Mutex<Option<LateReply>>>,
+}
+
+impl Handover {
+    fn new() -> (LateReply, Self) {
+        let (tx, replies) = mpsc::channel();
+        let late: Arc<Mutex<Option<LateReply>>> = Arc::default();
+        let slot = late.clone();
+        let deliver = move |reply| {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.take() {
+                Some(late) => {
+                    drop(slot);
+                    late(reply);
+                }
+                None => {
+                    let _ = tx.send(reply);
+                }
+            }
+        };
+        (Box::new(deliver), Self { replies, late })
+    }
+
+    fn wait(
+        self,
+        timeout: Duration,
+        late: impl FnOnce(Result<Vec<String>, Failure>) + Send + 'static,
+    ) -> Result<Vec<String>, Failure> {
+        if let Ok(reply) = self.replies.recv_timeout(timeout) {
+            return self.settled(reply, late);
         }
+        let mut slot = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        // It may have come between the timeout and the lock.
+        match self.replies.try_recv() {
+            Ok(reply) => {
+                drop(slot);
+                self.settled(reply, late)
+            }
+            Err(_) => {
+                *slot = Some(Box::new(late));
+                Err(Failure::NoAnswer)
+            }
+        }
+    }
+
+    /// A connection that ended is no answer now and brings none later.
+    fn settled(
+        &self,
+        reply: Result<Vec<String>, Failure>,
+        late: impl FnOnce(Result<Vec<String>, Failure>),
+    ) -> Result<Vec<String>, Failure> {
+        if reply == Err(Failure::NoAnswer) {
+            late(Err(Failure::NoAnswer));
+        }
+        reply
     }
 }
 
 impl Drop for Control {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            let _ = inner.child.kill();
-            let _ = inner.child.wait();
-        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -707,5 +850,43 @@ mod tests {
         assert_eq!(connect("%0", |_| {}), None);
         assert!(!connected());
         assert_eq!(run(&["list-sessions"]), None);
+    }
+
+    /// A reply goes to whoever waits; once they gave up, to what they left
+    /// behind; and to exactly one of them, however close it is.
+    #[test]
+    fn a_reply_is_handed_over_once() {
+        let line = || Ok(vec!["@9".to_string()]);
+        let (deliver, handover) = Handover::new();
+        deliver(line());
+        let got = handover.wait(Duration::from_secs(5), |_| panic!("it was in time"));
+        assert_eq!(got, line());
+
+        let (deliver, handover) = Handover::new();
+        let (tx, late) = mpsc::channel();
+        let got = handover.wait(Duration::ZERO, move |reply| tx.send(reply).unwrap());
+        assert_eq!(got, Err(Failure::NoAnswer));
+        assert!(late.try_recv().is_err());
+        deliver(line());
+        assert_eq!(late.recv().unwrap(), line());
+
+        // The connection ended while someone still waited.
+        let (deliver, handover) = Handover::new();
+        let (tx, late) = mpsc::channel();
+        deliver(Err(Failure::NoAnswer));
+        let got = handover.wait(Duration::from_secs(5), move |reply| tx.send(reply).unwrap());
+        assert_eq!(got, Err(Failure::NoAnswer));
+        assert_eq!(late.recv().unwrap(), Err(Failure::NoAnswer));
+
+        for _ in 0..500 {
+            let (deliver, handover) = Handover::new();
+            let (tx, late) = mpsc::channel();
+            let reader = std::thread::spawn(move || deliver(Ok(Vec::new())));
+            let got = handover.wait(Duration::from_micros(20), move |reply| {
+                tx.send(reply).unwrap();
+            });
+            reader.join().unwrap();
+            assert_eq!(got.is_ok(), late.try_recv().is_err(), "one of the two");
+        }
     }
 }

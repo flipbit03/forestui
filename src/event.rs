@@ -5,20 +5,54 @@
 //! Everything lands in one `mpsc::UnboundedReceiver<AppEvent>`, so the main loop
 //! stays a plain `while let Some(event) = rx.recv().await`.
 
+use crate::agent_status::{Indicator, Screen};
+pub use crate::models::Severity;
 use crate::models::{ClaudeSession, GitHubIssue, Worktree};
 use crate::services::github::AuthStatus;
+use crate::services::tmux_control::Notice;
+use crate::services::tmux_view::TmuxView;
 use chrono::{DateTime, Utc};
-use ratatui::crossterm::event::{self, Event};
-use std::time::Duration;
+use ratatui::crossterm::event::{self, Event, MouseEventKind};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
 
-/// Severity of a transient notification, mirroring Textual's `notify()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Severity {
-    Information,
-    Warning,
-    Error,
+/// Background results and tmux events for the agent status engine
+/// (`app/agents.rs`).
+#[derive(Debug)]
+pub enum AgentEvent {
+    /// The engine's own 50ms clock (see [`start`]).
+    Tick,
+    /// The control connection was made anew, or not: its generation, and the
+    /// window forestui's pane is in.
+    Connected(Option<(u64, Option<String>)>),
+    /// Something tmux pushed over the control connection.
+    Tmux(Notice),
+    /// Who is looking at what, freshly read — on the connection with this
+    /// generation (a read that outlived its connection is dropped).
+    View(Box<TmuxView>, u64),
+    /// What a previous run left on this session's windows: windows carrying
+    /// forestui's formats, the tags of the windows forestui opened, and
+    /// unseen flags to restore.
+    Seed {
+        managed: Vec<String>,
+        tags: Vec<(String, String)>,
+        unseen: Vec<(String, Indicator)>,
+        generation: u64,
+    },
+    /// The windows that exist on forestui's session, read after a close
+    /// notice, as of `asked` — `None` when the read failed, which is not
+    /// "nothing exists".
+    Windows {
+        existing: Option<HashSet<String>>,
+        asked: Instant,
+        generation: u64,
+    },
+    /// Screen checks: per session, what its pane shows (`None` when the pane
+    /// did not look like Claude's) and a digest of the pane's text, to tell a
+    /// pane still being written to from one that went still.
+    Screens(Vec<(String, Option<Screen>, u64)>, u64),
 }
 
 /// Where a freshly loaded branch list should go.
@@ -64,10 +98,6 @@ pub enum AppEvent {
     Tick,
     /// `gh auth status` finished.
     GhStatus(AuthStatus, Option<String>),
-    /// Claude sessions for a path finished loading. `None` means the scan
-    /// failed (a panicked blocking task) — the fold must release its in-flight
-    /// guard but keep whatever content is already on screen rather than
-    /// overwriting it with an authoritative-looking empty list.
     /// One transcript was re-read. Carries its id so the fold can replace that
     /// card alone, and `None` when the session no longer exists.
     SessionRefreshed {
@@ -75,6 +105,10 @@ pub enum AppEvent {
         id: String,
         session: Box<Option<ClaudeSession>>,
     },
+    /// Claude sessions for a path finished loading. `None` means the scan
+    /// failed (a panicked blocking task) — the fold must release its in-flight
+    /// guard but keep whatever content is already on screen rather than
+    /// overwriting it with an authoritative-looking empty list.
     Sessions {
         path: String,
         sessions: Option<Vec<ClaudeSession>>,
@@ -94,7 +128,7 @@ pub enum AppEvent {
     /// is stale until the next scan.
     ClaudeExited {
         pid: u32,
-        /// Which watch fired (see `App::exit_watches`).
+        /// Which watch fired (see `Live::exit_watches`).
         watch: u64,
     },
     /// A transcript deletion finished. Folded on the main loop so the list,
@@ -134,7 +168,7 @@ pub enum AppEvent {
     FsLost(Option<String>),
     /// The folders to watch were worked out off the loop; the bool asks for
     /// every watch to be dropped and re-added (a reconcile).
-    WatchPlan(Box<crate::app::watch::Plan>, bool),
+    WatchPlan(Box<crate::services::watch_plan::Plan>, bool),
     /// A repository's git common dir was resolved, for its watches.
     GitCommonDir {
         repo_id: Uuid,
@@ -216,10 +250,74 @@ pub enum AppEvent {
         worktree_id: Uuid,
         outcome: Result<crate::services::git::RemoveOutcome, String>,
     },
+    /// The oldest of the user's window requests was carried out, or not
+    /// (`app/windows.rs`).
+    WindowDone(crate::services::windows::WindowOutcome),
+    /// tmux answered a request to open a window after it was given up on: the
+    /// window's id, or why there is none.
+    WindowLate {
+        request: crate::services::windows::WindowRequest,
+        window: Result<String, crate::services::tmux_control::Failure>,
+    },
     /// Reload the detail pane only.
     ReloadDetail,
     /// The agent status engine's background results and tmux's own events.
-    Agents(crate::app::agents::AgentEvent),
+    Agents(AgentEvent),
+}
+
+impl AppEvent {
+    /// Whether the event leaves the frame alone unless its own handling asks
+    /// for a repaint (`App::redraw`). Everything else repaints by arriving.
+    ///
+    /// Every variant is listed on purpose: a new event has to make the choice.
+    /// Ticks arrive ten times a second, and a scan almost always finds
+    /// nothing, so repainting an idle frame for each would keep the terminal
+    /// permanently busy. An event that says `true` here and forgets to set
+    /// `redraw` when it did change something leaves a stale screen.
+    pub fn repaints_itself(&self) -> bool {
+        match self {
+            // Pointer motion, held button or not, may well leave the frame
+            // identical; the mouse handler marks it dirty when it acts.
+            // Every other terminal event repaints.
+            AppEvent::Term(event) => matches!(
+                event,
+                Event::Mouse(mouse)
+                    if matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
+            ),
+            AppEvent::Tick
+            | AppEvent::Sessions { .. }
+            | AppEvent::LiveSessions { .. }
+            | AppEvent::ClaudeExited { .. }
+            | AppEvent::WorkspaceScanned { .. }
+            | AppEvent::WorkspaceScanFailed { .. }
+            | AppEvent::Fs(_)
+            | AppEvent::FsLost(_)
+            | AppEvent::WatchPlan(..)
+            | AppEvent::GitCommonDir { .. }
+            | AppEvent::WorktreesScanned { .. }
+            | AppEvent::Agents(_) => true,
+            AppEvent::GhStatus(..)
+            | AppEvent::SessionRefreshed { .. }
+            | AppEvent::SessionDeleted { .. }
+            | AppEvent::SessionRenamed { .. }
+            | AppEvent::ResumeChecked(_)
+            | AppEvent::WindowDone(_)
+            | AppEvent::WindowLate { .. }
+            | AppEvent::Issues { .. }
+            | AppEvent::Meta(_)
+            | AppEvent::Branches { .. }
+            | AppEvent::FetchFailed(_)
+            | AppEvent::Notify(..)
+            | AppEvent::UpdateChecked(_)
+            | AppEvent::WorktreeAdded { .. }
+            | AppEvent::WorktreeCreateEnded { .. }
+            | AppEvent::WorktreeRenameAborted { .. }
+            | AppEvent::WorktreeRenamed { .. }
+            | AppEvent::WorktreeBranchRenamed { .. }
+            | AppEvent::WorktreeRemoveResult { .. }
+            | AppEvent::ReloadDetail => false,
+        }
+    }
 }
 
 /// Clonable handle used by background tasks to push events back to the loop.
@@ -229,6 +327,21 @@ pub struct EventTx(UnboundedSender<AppEvent>);
 impl EventTx {
     pub fn send(&self, event: AppEvent) {
         let _ = self.0.send(event);
+    }
+
+    /// Run blocking work off the loop and send what it comes to as one event.
+    /// `None` means the work panicked. The event is sent even then: a fold
+    /// that waits for it holds a guard.
+    pub fn send_from_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        event: impl FnOnce(Option<T>) -> AppEvent + Send + 'static,
+    ) {
+        let tx = self.clone();
+        tokio::spawn(async move {
+            let done = tokio::task::spawn_blocking(work).await.ok();
+            tx.send(event(done));
+        });
     }
 
     pub fn notify(&self, text: impl Into<String>, severity: Severity) {
@@ -244,7 +357,6 @@ impl EventTx {
     }
 }
 
-/// Create the channel and start the input reader and tick timer.
 /// A bare channel for tests: no stdin-polling reader thread, no tick task.
 /// [`start`] spawns both, and every test fixture that called it added another
 /// detached thread competing for the test binary's stdin.
@@ -254,6 +366,7 @@ pub fn test_channel() -> (EventTx, UnboundedReceiver<AppEvent>) {
     (EventTx(tx), rx)
 }
 
+/// Create the channel and start the input reader and tick timer.
 pub fn start() -> (EventTx, UnboundedReceiver<AppEvent>) {
     let (tx, rx) = unbounded_channel::<AppEvent>();
 
@@ -287,10 +400,7 @@ pub fn start() -> (EventTx, UnboundedReceiver<AppEvent>) {
         let mut beat = false;
         loop {
             interval.tick().await;
-            if tick_tx
-                .send(AppEvent::Agents(crate::app::agents::AgentEvent::Tick))
-                .is_err()
-            {
+            if tick_tx.send(AppEvent::Agents(AgentEvent::Tick)).is_err() {
                 break;
             }
             beat = !beat;

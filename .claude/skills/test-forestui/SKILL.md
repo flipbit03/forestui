@@ -119,12 +119,12 @@ each session is viewing.
 
 `e` editor, `t` terminal, `o` files (mc), `n` claude, `y` yolo claude,
 `a` add repo, `w` add worktree, `q` quit, `h` archive toggle, `A` show/hide the
-archived section, `d` delete, `s` settings, `r` refresh, `?` help,
+archived section, `d` delete, `s` settings, `r` refresh,
 `Tab` switch focus between sidebar and detail pane,
 `Up`/`Down` navigate the focused pane, `Enter` select or activate.
 
-The detail pane has no clickable buttons — every control is reached with `Tab`
-to the pane, then `Up`/`Down` to the control, then `Enter`. In modals,
+Every control is reached with `Tab` to the detail pane, then `Up`/`Down` to the
+control, then `Enter` — or clicked: `tu mouse click --name fui --on-text "Terminal"`. In modals,
 `Tab`/`Shift+Tab` move between fields, `Enter` activates, `Esc` cancels;
 confirmations also take `y`/`n`.
 

@@ -1,0 +1,23 @@
+{
+  "config_version": 1,
+  "default_editor": "nvim",
+  "branch_prefix": "me/",
+  "theme_name": "nord",
+  "custom_buttons": [
+    {
+      "label": "Opus",
+      "prefix": "opus",
+      "command": "claude --model opus"
+    }
+  ],
+  "remote_control": false,
+  "agent_spinner": "circles",
+  "agent_spinner_ms": 200,
+  "agent_terminal_progress": true,
+  "title_hostname": false,
+  "tab_tag_dim": false,
+  "tab_icon_position": "end",
+  "tab_separator": "›",
+  "tab_separator_colour": "colour140",
+  "sidebar_width": 48
+}

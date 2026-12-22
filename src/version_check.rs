@@ -1,8 +1,7 @@
 //! Startup self-update.
 //!
-//! The Python build shelled out to `uv tool upgrade forestui` on every launch.
-//! There is no sane Cargo equivalent — `cargo install` would recompile the crate
-//! at startup — so the binary path replaces it: download the release asset for
+//! `cargo install` would recompile the crate at startup, so a release binary
+//! updates itself instead: download the release asset for
 //! this platform and swap it over the running executable.
 //!
 //! Two things make that safe to do automatically rather than behind a
@@ -23,6 +22,7 @@
 //!   the `.sha256` published beside the asset, so a release must ship its
 //!   checksums for the updater to accept it.
 
+use crate::version::{VERSION, is_source_build};
 use anyhow::{Context, Result};
 #[cfg(any(feature = "binary-release", test))]
 use serde::{Deserialize, Serialize};
@@ -39,18 +39,6 @@ const GITHUB_REPO: &str = "flipbit03/forestui";
 #[cfg(any(feature = "binary-release", test))]
 const INSTALL_RETRY_SECS: u64 = 60 * 60;
 const USER_AGENT: &str = "forestui-self-update";
-
-/// The compiled-in version, stamped from the git tag by the release workflow.
-pub fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}
-
-/// A build from the repository rather than a release. The checked-in version is
-/// `0.0.0`, which is also what auto-enables dev mode, so this is the same signal
-/// that already keeps a source build out of the release window naming.
-pub fn is_dev_build() -> bool {
-    current_version() == "0.0.0"
-}
 
 /// Is `latest` newer than `current`?
 ///
@@ -360,8 +348,8 @@ impl UpdateStatus {
     /// this process until it restarts, so it lives in the title bar instead
     /// (`title_suffix`), where it stays put rather than timing out while the
     /// user is looking at something else.
-    pub fn notification(&self) -> Option<(String, crate::event::Severity)> {
-        use crate::event::Severity;
+    pub fn notification(&self) -> Option<(String, crate::models::Severity)> {
+        use crate::models::Severity;
         match self {
             UpdateStatus::InstallFailed { version, reason } => Some((
                 format!("forestui v{version} is available but could not be installed: {reason}"),
@@ -400,13 +388,13 @@ impl UpdateStatus {
 /// act on in its place: offline, a rate-limited API, DNS that never came back
 /// — every one of them is silence, not a notification.
 pub async fn update_if_stale() -> UpdateStatus {
-    if is_dev_build() {
+    if is_source_build() {
         return UpdateStatus::Silent;
     }
     let Ok(latest) = fetch_latest_version().await else {
         return UpdateStatus::Silent;
     };
-    if !is_newer(current_version(), &latest) {
+    if !is_newer(VERSION, &latest) {
         return UpdateStatus::Silent;
     }
 
@@ -588,7 +576,7 @@ mod tests {
     fn a_source_build_never_updates() {
         // The checked-in version is 0.0.0 and only the release workflow stamps
         // it, so this is what keeps `cargo run` from replacing itself.
-        assert_eq!(is_dev_build(), current_version() == "0.0.0");
+        assert_eq!(is_source_build(), VERSION == "0.0.0");
     }
 
     /// Serve the asset and its sibling `.sha256` from a throwaway local
@@ -780,7 +768,7 @@ mod tests {
     /// toast; only a failed install, which carries a reason to read, is one.
     #[test]
     fn every_outcome_maps_to_its_toast_and_title() {
-        use crate::event::Severity;
+        use crate::models::Severity;
 
         let silent = UpdateStatus::Silent;
         assert!(silent.notification().is_none());
@@ -947,7 +935,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dev_build_does_no_work() {
-        if is_dev_build() {
+        if is_source_build() {
             assert_eq!(update_if_stale().await, UpdateStatus::Silent);
         }
     }

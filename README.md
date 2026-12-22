@@ -27,7 +27,7 @@ forestui brings Git worktree management to the terminal with a TUI built on
 - **GitHub Issues**: Create a worktree straight from an issue assigned to you
 - **Multi-Forest Support**: Manage multiple forest directories via CLI argument
 - **tmux Native**: Runs inside tmux for a cohesive terminal experience
-- **Single Binary**: No runtime, no virtualenv — one static executable
+- **Single Binary**: One static executable, nothing else to install
 
 ## Requirements
 
@@ -194,9 +194,11 @@ braille, dots, line, pulse, arrows or a static dot) and its speed (100, 200,
 300, 500, 1000 or 1500 ms; 500 by default). Every glyph is plain single-width Unicode; no Nerd Font is
 needed.
 
-forestui only changes tmux options on the windows it opened for Claude and on
-its own session (`window-status-format` copies of yours with the icon added, `set-titles`), and hands every one of them back when it
-exits. If you reload `.tmux.conf`, the copies follow within a second.
+forestui only changes tmux options on the windows it opened and on its own
+session (`window-status-format` copies of yours with the tag and icon added,
+`set-titles`). When it exits it hands them back, except that the tabs it opened
+keep their tags. On the server as a whole it turns on `focus-events`
+(explained below) and tells tmux that your terminal has true color. If you reload `.tmux.conf`, the copies follow within a second.
 
 ### Remote Control
 
@@ -288,7 +290,7 @@ can be turned off:
 | Flag | You lose | The prefix stops being eaten by |
 |------|----------|---------------------------------|
 | `--no-hover` | controls no longer light up under the pointer; clicks, wheel and drag still work | pointer movement (`?1003h`), while forestui's pane is active |
-| `--no-focus-events` | no refresh the moment you return to the window — `r` and the 30-second sweep still do it | focus changes, in every window on that tmux server |
+| `--no-focus-events` | no refresh the moment you return to the window — folder changes, switching back to its tmux window and `r` still do it | focus changes, in every window on that tmux server |
 
 `focus-events` is a tmux *server* option, and forestui turns it on. It hands it
 back on exit, including after a run that was killed before it could — but if
@@ -381,6 +383,7 @@ Settings are stored in `~/.config/forestui/settings.json`:
 
 ```json
 {
+  "config_version": 1,
   "default_editor": "nvim",
   "branch_prefix": "feat/",
   "theme_name": "forest-dark",
@@ -399,6 +402,13 @@ Settings are stored in `~/.config/forestui/settings.json`:
   "tab_separator_colour": "colour75"
 }
 ```
+
+This file and each forest's `.forestui-config.json` carry a `config_version`,
+and a newer forestui updates them by itself on start. The original is never
+lost: it is kept beside the file first, as `settings.json.v0.bak` (the number is
+the old version). A file that cannot be read does not stop forestui either. It
+starts with what it could read, keeps the original as `settings.json.corrupt`,
+and says so. An existing backup is never overwritten.
 
 Press `s` in the app to open Settings. It has four tabs — **General**
 (editor, branch prefix), **Appearance** (theme, spinner style and speed, the
@@ -442,8 +452,8 @@ scripts/sandbox.sh
 ```
 
 See [CLAUDE.md](CLAUDE.md) for AI-assisted development guidelines, and
-[doc/rust-rewrite/](doc/rust-rewrite/) for the specification, architecture,
-migration plan, and the `tu`-driven acceptance playbook.
+[doc/acceptance/PLAYBOOK.md](doc/acceptance/PLAYBOOK.md) for the `tu`-driven
+acceptance playbook.
 
 ## Compatibility with forest (macOS)
 

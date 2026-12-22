@@ -2,13 +2,8 @@
 /target
 **/*.rs.bk
 
-# Leftovers from the pre-Rust Python implementation, so old checkouts stay clean
-__pycache__/
-*.py[oc]
-.venv
-.mypy_cache/
-.pytest_cache/
-.ruff_cache/
-
-# tu sweep screenshots — regenerate with scripts/tu-sweep.sh
-doc/rust-rewrite/screenshots/
+# tu sweep output — regenerate with scripts/tu-sweep.sh. Only the frames of
+# `main` are committed.
+doc/acceptance/screenshots/
+doc/acceptance/baseline/*
+!doc/acceptance/baseline/main/

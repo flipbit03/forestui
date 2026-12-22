@@ -4,9 +4,9 @@
 //! It is the only place that decides anything. The plugin reports, tmux
 //! displays, and this folds both into one picture each time something moves:
 //!
-//! - **Reports** arrive through the live scan (heartbeat files). A `stat` of
-//!   the heartbeat directory on every tick notices a write within ~100ms and
-//!   asks for a scan.
+//! - **Reports** arrive through the live scan (heartbeat files). The heartbeat
+//!   directory is watched (`app/watch.rs`), and a change asks for a scan; only
+//!   when that watch is unavailable is the folder `stat`ed on every tick.
 //! - **tmux events** arrive over the control connection: a window switch
 //!   clears a tick the instant it happens; window and client changes ask for
 //!   a fresh scan or a fresh view of who is looking at what.
@@ -24,59 +24,13 @@ use std::time::{Duration, Instant};
 
 use super::App;
 use crate::agent_status::{
-    Indicator, Screen, Tracker, classify, frame_at, ring_shown, rotation_slot, shown, speed,
-    spinner,
+    Indicator, Tracker, classify, frame_at, ring_shown, rotation_slot, shown, speed, spinner,
 };
-use crate::event::AppEvent;
+use crate::event::{AgentEvent, AppEvent};
 use crate::services::live::LivePlace;
 use crate::services::tmux_control::{self, Notice};
 use crate::services::tmux_status as ts;
-
-/// Background results and tmux events for the engine.
-#[derive(Debug)]
-pub enum AgentEvent {
-    /// The engine's own 50ms clock (see `event::start`).
-    Tick,
-    /// Something tmux pushed over the control connection.
-    Tmux(Notice),
-    /// Who is looking at what, freshly read — on the connection with this
-    /// generation (a read that outlived its connection is dropped).
-    View(Box<TmuxView>, u64),
-    /// What a previous run left on this session's windows: windows carrying
-    /// forestui's formats, the tags of the windows forestui opened, and
-    /// unseen flags to restore.
-    Seed {
-        managed: Vec<String>,
-        tags: Vec<(String, String)>,
-        unseen: Vec<(String, Indicator)>,
-        generation: u64,
-    },
-    /// The windows that exist on forestui's session, read after a close
-    /// notice, as of `asked` — `None` when the read failed, which is not
-    /// "nothing exists".
-    Windows {
-        existing: Option<HashSet<String>>,
-        asked: Instant,
-        generation: u64,
-    },
-    /// Screen checks: per session, what its pane shows (`None` when the pane
-    /// did not look like Claude's) and a digest of the pane's text, to tell a
-    /// pane still being written to from one that went still.
-    Screens(Vec<(String, Option<Screen>, u64)>, u64),
-}
-
-/// tmux's answer to "who is looking at what".
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct TmuxView {
-    /// The sessions in forestui's own session group (just its own session
-    /// when there is no group) — the ones whose terminals show forestui.
-    pub group: Vec<String>,
-    /// Every session's current window.
-    pub active: HashMap<String, String>,
-    /// Sessions a person is looking at: a real (non-control) client is
-    /// attached and, where tmux tracks focus, its terminal has the focus.
-    pub watched: HashSet<String>,
-}
+use crate::services::tmux_view::{TmuxView, read_view};
 
 /// What forestui last told tmux about one window. Every field starts out
 /// unknown (`None`), not "empty": after a reconnect or a crashed run, tmux
@@ -181,8 +135,6 @@ pub struct Agents {
     /// Bytes for forestui's own terminal (the OSC 9;4 passthrough), written
     /// by the main loop after the next frame.
     terminal_out: String,
-    /// A report landed while a scan was already running; scan again after.
-    pub(super) rescan: bool,
     /// The heartbeat directory's mtime, for the fallback that only runs while
     /// the folder watch is unavailable.
     live_dir_mtime: Option<std::time::SystemTime>,
@@ -223,6 +175,11 @@ pub struct Agents {
 }
 
 impl Agents {
+    #[cfg(test)]
+    pub fn tag(&self, window: &str) -> Option<&str> {
+        self.tags.get(window).map(String::as_str)
+    }
+
     /// Bytes waiting for forestui's own terminal.
     pub fn take_terminal_output(&mut self) -> String {
         std::mem::take(&mut self.terminal_out)
@@ -241,6 +198,19 @@ impl Agents {
 /// forestui's own pane, which every tmux target here resolves from.
 fn own_pane() -> Option<String> {
     std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty())
+}
+
+/// Attach to tmux and ask which window forestui's own pane is in. Blocks on
+/// `tmux` processes and on a reply.
+fn open_connection(tx: &crate::event::EventTx, pane: &str) -> Option<(u64, Option<String>)> {
+    let tx = tx.clone();
+    let generation = tmux_control::connect(pane, move |notice| {
+        tx.send(AppEvent::Agents(AgentEvent::Tmux(notice)));
+    })?;
+    let window = tmux_control::run(&["display-message", "-p", "-t", pane, "#{window_id}"])
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    Some((generation, window))
 }
 
 fn send(args: &[String]) {
@@ -268,14 +238,30 @@ impl App {
     }
 
     fn agents_connect(&mut self) {
+        if let Some(pane) = own_pane() {
+            let connected = open_connection(&self.tx, &pane);
+            self.agents_connected(connected);
+        }
+    }
+
+    /// The same once the app is running, where nothing may wait for tmux. A
+    /// plain thread: a `tmux` process that hangs must not hold up the exit, as
+    /// a blocking task of the runtime would.
+    fn agents_reconnect(&self) {
+        if let Some(pane) = own_pane() {
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let connected = open_connection(&tx, &pane);
+                tx.send(AppEvent::Agents(AgentEvent::Connected(connected)));
+            });
+        }
+    }
+
+    fn agents_connected(&mut self, connected: Option<(u64, Option<String>)>) {
         let Some(pane) = own_pane() else {
             return;
         };
-        let tx = self.tx.clone();
-        let connected = tmux_control::connect(&pane, move |notice| {
-            tx.send(AppEvent::Agents(AgentEvent::Tmux(notice)));
-        });
-        let Some(generation) = connected else {
+        let Some((generation, own_window)) = connected else {
             // tmux would not start. Try again with backoff; until then every
             // tmux call answers as unreachable, as a failed process did.
             let delay = (self.agents.reconnect_delay * 2).clamp(RECONNECT_FIRST, RECONNECT_MAX);
@@ -288,10 +274,7 @@ impl App {
         agents.connected_at = Some(Instant::now());
         agents.reconnect_at = None;
         agents.own_pane = Some(pane.clone());
-        agents.own_window =
-            tmux_control::run(&["display-message", "-p", "-t", &pane, "#{window_id}"])
-                .map(|id| id.trim().to_string())
-                .filter(|id| !id.is_empty());
+        agents.own_window = own_window;
         // A new connection knows nothing of what the old one set; resending
         // everything is cheap and idempotent.
         agents.applied.clear();
@@ -338,6 +321,11 @@ impl App {
         self.agents_seed(&pane, generation);
         self.agents_refresh_view();
         self.request_live_scan();
+        // It can end before this ran, and its notice then named a connection
+        // nobody knew yet.
+        if tmux_control::ended() {
+            self.agents_notice(Notice::Exited { generation });
+        }
     }
 
     /// A window forestui just opened, with the tag it was stamped with:
@@ -349,6 +337,8 @@ impl App {
         self.agents
             .tagged_at
             .insert(window_id.to_string(), Instant::now());
+        // It may have closed again already, before anyone knew to drop its tag.
+        self.agents_check_windows();
         self.agents_sync();
         self.request_live_scan();
     }
@@ -449,6 +439,7 @@ impl App {
         match event {
             AgentEvent::Tick => self.agents_tick(),
             AgentEvent::Tmux(notice) => self.agents_notice(notice),
+            AgentEvent::Connected(connected) => self.agents_connected(connected),
             // Results read over a connection that has since ended describe a
             // tmux forestui no longer talks to (an empty view would make
             // every window "unseen"): dropped, and the in-flight flag stays
@@ -655,7 +646,8 @@ impl App {
     fn agents_mark_seen(&mut self) -> bool {
         let mut cleared = false;
         let viewed: Vec<String> = self
-            .live_sessions
+            .live
+            .sessions
             .values()
             .filter_map(|live| match &live.place {
                 LivePlace::Window { window_id, .. } if self.agents.viewed(window_id) => {
@@ -675,7 +667,8 @@ impl App {
     pub(super) fn agents_fold_live(&mut self) {
         let mut changed = false;
         let reports: Vec<(String, crate::agent_status::AgentState, u64, bool)> = self
-            .live_sessions
+            .live
+            .sessions
             .values()
             .map(|live| {
                 // Somewhere forestui cannot see — another tmux, an editor's
@@ -705,7 +698,7 @@ impl App {
             }
             changed |= self.agents.tracker.observe(&session, state, seq, viewed);
         }
-        let live = &self.live_sessions;
+        let live = &self.live.sessions;
         self.agents.tracker.retain(|id| live.contains_key(id));
         self.agents
             .report_times
@@ -718,9 +711,6 @@ impl App {
         if changed {
             self.redraw = true;
         }
-        if std::mem::take(&mut self.agents.rescan) {
-            self.scan_live_sessions();
-        }
     }
 
     /// The per-tick work: reconnect, notice reports, turn the spinner, read
@@ -730,7 +720,7 @@ impl App {
             && Instant::now() >= at
         {
             self.agents.reconnect_at = None;
-            self.agents_connect();
+            self.agents_reconnect();
         }
 
         // Heartbeats are noticed by the folder watch (`app/watch.rs`). Only
@@ -779,7 +769,7 @@ impl App {
         // Where exits cannot be watched, a crash while something displayed
         // is working or waiting would go unnoticed: nothing on disk changes.
         // Re-check liveness, slowly.
-        if self.exits_unwatched
+        if self.live.exits_unwatched
             && due(self.agents.last_liveness_check, LIVENESS_CHECK)
             && self.agents_any_active()
         {
@@ -805,7 +795,8 @@ impl App {
     /// row owns (the row, its cards). A session running elsewhere under no
     /// tracked repository shows nowhere.
     fn agents_displayed(&self) -> impl Iterator<Item = Indicator> + '_ {
-        self.live_sessions
+        self.live
+            .sessions
             .values()
             .filter(|live| {
                 matches!(live.place, LivePlace::Window { .. })
@@ -831,7 +822,7 @@ impl App {
 
     /// Whether any live session forestui displays is working or waiting.
     fn agents_any_active(&self) -> bool {
-        self.live_sessions.values().any(|live| {
+        self.live.sessions.values().any(|live| {
             self.agents.tracker.active(&live.session_id)
                 && (matches!(live.place, LivePlace::Window { .. })
                     || self.agents.owners.contains_key(&live.session_id))
@@ -846,7 +837,8 @@ impl App {
                 .is_some_and(|at| at.elapsed() < RECENT_REPORT)
         };
         let targets: Vec<(String, String)> = self
-            .live_sessions
+            .live
+            .sessions
             .values()
             // A stopped Claude's pane shows its last frame (a spinner line
             // included) above a shell prompt: reading it would make work of
@@ -945,7 +937,8 @@ impl App {
             .map(|w| (resolved(&w.path), w.id))
             .collect();
         self.agents.owners = self
-            .live_sessions
+            .live
+            .sessions
             .values()
             .filter_map(|live| {
                 let cwd = resolved(&live.cwd);
@@ -989,7 +982,7 @@ impl App {
         let mut desired: HashMap<String, Desired> = HashMap::new();
         let mut everywhere: Vec<Indicator> = Vec::new();
         let own = self.agents.own_window.as_deref();
-        for live in self.live_sessions.values() {
+        for live in self.live.sessions.values() {
             let LivePlace::Window { window_id, .. } = &live.place else {
                 continue;
             };
@@ -1336,93 +1329,6 @@ pub fn deepest_owner<'a>(cwd: &str, paths: &'a [String]) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-/// Ask tmux who is looking at what. Blocking; run off the loop.
-fn read_view(pane: &str) -> TmuxView {
-    let own = tmux_control::run(&[
-        "display-message",
-        "-p",
-        "-t",
-        pane,
-        "#{session_id}\t#{session_group}",
-    ])
-    .unwrap_or_default();
-    let (own_session, own_group) = own
-        .trim_end_matches('\n')
-        .split_once('\t')
-        .map(|(s, g)| (s.to_string(), g.to_string()))
-        .unwrap_or_default();
-    let sessions = tmux_control::run(&[
-        "list-sessions",
-        "-F",
-        "#{session_id}\t#{window_id}\t#{session_group}",
-    ])
-    .unwrap_or_default();
-    let clients = tmux_control::run(&[
-        "list-clients",
-        "-F",
-        "#{client_pid}\t#{session_id}\t#{client_flags}",
-    ])
-    .unwrap_or_default();
-    let focus_tracked = tmux_control::run(&["show-options", "-gv", "focus-events"])
-        .is_some_and(|v| v.trim() == "on");
-    parse_view(
-        &own_session,
-        &own_group,
-        &sessions,
-        &clients,
-        tmux_control::own_client_pid(),
-        focus_tracked,
-    )
-}
-
-/// Pure form of [`read_view`], for testing.
-pub fn parse_view(
-    own_session: &str,
-    own_group: &str,
-    sessions: &str,
-    clients: &str,
-    own_client_pid: u32,
-    focus_tracked: bool,
-) -> TmuxView {
-    let mut view = TmuxView::default();
-    for line in sessions.lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
-        let [session, window, group] = parts[..] else {
-            continue;
-        };
-        view.active.insert(session.to_string(), window.to_string());
-        let ours = if own_group.is_empty() {
-            session == own_session
-        } else {
-            group == own_group
-        };
-        if ours {
-            view.group.push(session.to_string());
-        }
-    }
-    for line in clients.lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
-        let [pid, session, flags] = parts[..] else {
-            continue;
-        };
-        // forestui's connections are nobody's screen — its own, and another
-        // forestui's on the same server (a second forest, a dev build beside
-        // the real one). They all attach with `no-output`; iTerm2's
-        // `tmux -CC` does not, and has a person behind it.
-        let is_own = pid.parse::<u32>().ok() == Some(own_client_pid) && own_client_pid != 0;
-        if is_own || flags.split(',').any(|f| f == "no-output") {
-            continue;
-        }
-        // Without focus tracking there is no way to know the terminal lost
-        // focus; an attached client counts as looking.
-        let focused = !focus_tracked || flags.split(',').any(|f| f == "focused");
-        if focused {
-            view.watched.insert(session.to_string());
-        }
-    }
-    view
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1441,7 +1347,8 @@ mod tests {
             window_name: id.into(),
         };
         let add = |app: &mut App, id: &str, place: LivePlace, states: &[AgentState]| {
-            app.live_sessions
+            app.live
+                .sessions
                 .insert(id.into(), LiveSession::new(id, place));
             for (seq, state) in states.iter().enumerate() {
                 app.agents
@@ -1498,7 +1405,7 @@ mod tests {
         let (_dir, mut app) = crate::app::test_support::app_with_fixture();
         app.agents.own_window = Some("@1".into());
         for (id, window) in [("in-own", "@1"), ("in-tab", "@2")] {
-            app.live_sessions.insert(
+            app.live.sessions.insert(
                 id.into(),
                 LiveSession::new(
                     id,
@@ -1533,7 +1440,7 @@ mod tests {
         app.agents.tags.insert("@5".into(), "edit".into());
         app.agents.tags.insert("@6".into(), "yolo".into());
         for (id, window) in [("tagged", "@6"), ("by-hand", "@7")] {
-            app.live_sessions.insert(
+            app.live.sessions.insert(
                 id.into(),
                 LiveSession::new(
                     id,
@@ -1600,7 +1507,7 @@ mod tests {
         );
 
         // Both Claudes leave.
-        app.live_sessions.clear();
+        app.live.sessions.clear();
         let (commands, _) = app.agents_window_commands();
         assert!(
             commands.contains(&ts::unset_window("@7", "window-status-format")),
@@ -1693,7 +1600,7 @@ mod tests {
     #[tokio::test]
     async fn a_tab_setting_resends_only_what_changed() {
         let (_dir, mut app) = engine();
-        app.live_sessions.clear();
+        app.live.sessions.clear();
         let _ = app.agents_window_commands();
         let (again, _) = app.agents_window_commands();
         assert!(again.is_empty(), "nothing changed, nothing sent: {again:?}");
@@ -1895,53 +1802,6 @@ mod tests {
         assert_eq!(app.agents.tags.get("@4").map(String::as_str), Some("opus"));
         assert_eq!(app.agents.tags.get("@9").map(String::as_str), Some("term"));
         assert!(app.agents.applied.contains_key("@4"));
-    }
-
-    #[test]
-    fn the_view_ignores_its_own_client_and_unfocused_terminals() {
-        let view = parse_view(
-            "$0",
-            "forest",
-            "$0\t@1\tforest\n$1\t@4\tforest\n$2\t@9\t\n$3\t@5\t\n",
-            "4242\t$0\tattached,focused,control-mode\n\
-             100\t$1\tattached,focused,UTF-8\n\
-             101\t$2\tattached,UTF-8\n\
-             102\t$3\tattached,focused,control-mode\n\
-             103\t$4\tattached,focused,control-mode,ignore-size,no-output\n",
-            4242,
-            true,
-        );
-        assert!(
-            !view.watched.contains("$4"),
-            "another forestui's connection is nobody either"
-        );
-        assert!(
-            view.watched.contains("$3"),
-            "someone else's control client (iTerm2 -CC) is a person"
-        );
-        assert_eq!(view.group, vec!["$0".to_string(), "$1".to_string()]);
-        assert_eq!(view.active.get("$1").map(String::as_str), Some("@4"));
-        assert!(view.watched.contains("$1"));
-        assert!(
-            !view.watched.contains("$0"),
-            "forestui's own client is nobody"
-        );
-        assert!(
-            !view.watched.contains("$2"),
-            "an unfocused terminal is away"
-        );
-
-        // No focus tracking: attached means looking.
-        let view = parse_view(
-            "$2",
-            "",
-            "$2\t@9\t\n",
-            "7\t$2\tattached,UTF-8\n",
-            4242,
-            false,
-        );
-        assert!(view.watched.contains("$2"));
-        assert_eq!(view.group, vec!["$2".to_string()]);
     }
 
     #[test]

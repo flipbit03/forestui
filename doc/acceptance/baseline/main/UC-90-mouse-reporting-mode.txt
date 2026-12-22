@@ -1,0 +1,44 @@
+                                                              forestui v<version>
+                                  │
+     gh cli: ok (sweep-user)      │
+──────────────────────────────────│  MAIN REPOSITORY
+▼ alpha                           │  Repository: alpha
+└─ wt-a                           │  Branch:     main
+  beta                            │  Commit:     <sha> (<rel>)
+                                  │
+                                  │  ┌────────────────────────┐ ┌──────────────┐
+                                  │  │ ↓ Git Pull (No remote) │ │ Add Worktree │
+                                  │  └────────────────────────┘ └──────────────┘
+                                  │
+                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────────
+                                  │
+                                  │  LOCATION
+                                  │  ┌─────────────────────────────────┐
+                                  │  │ <ROOT>/src/alpha │
+                                  │  └─────────────────────────────────┘
+                                  │
+                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────────
+                                  │
+                                  │  OPEN IN
+                                  │
+                                  │  ┌────────┐ ┌──────────┐ ┌───────┐
+                                  │  │ Editor │ │ Terminal │ │ Files │
+                                  │  └────────┘ └──────────┘ └───────┘
+                                  │
+                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────────
+                                  │
+                                  │  CLAUDE: NEW SESSION
+                                  │
+                                  │  ┌────────┐ ┌──────┐ ┌──────┐
+                                  │  │ Claude │ │ YOLO │ │ Opus │
+                                  │  └────────┘ └──────┘ └──────┘
+                                  │
+                                  │  CLAUDE: RECENT SESSIONS
+                                  │
+                                  │  ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
+                                  │  │ session 3: refactor the detail pane so the cards line up           ┌────────┐ ┌──────┐ ┌──────┐│
+                                  │  │                                                                    │ Claude │ │ YOLO │ │ Opus ││
+                                  │  │ claude: looking at the card layout now                             └────────┘ └──────┘ └──────┘│
+                                  │  │ user: and then check it against the old layout                       ┌────────┐ ┌─────┐ ┌─────┐│
+ a Add  q Quit  w Add Worktree  e Editor  t Terminal  o Files  n Claude  y YOLO  d Remove  s Settings  r Refresh  A Archived
+[forestui-0:forestui-dev-<hhmm>*                                                                                "<host>" <clock>

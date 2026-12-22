@@ -15,8 +15,8 @@ use crate::models::Speaker;
 use crate::theme;
 use ratatui::style::Style;
 
-/// An actionable control in the detail pane — the immediate-mode stand-in for
-/// Textual's buttons.
+/// An actionable control in the detail pane — what a button
+/// would be if immediate mode had widgets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Sync,
@@ -53,6 +53,39 @@ pub enum Action {
     Archive,
     Unarchive,
     Delete,
+}
+
+impl Action {
+    /// Which session card the action belongs to, if any.
+    pub fn session(&self) -> Option<usize> {
+        match self {
+            Self::ResumeSession(index)
+            | Self::ResumeYolo(index)
+            | Self::ResumeCustom { session: index, .. }
+            | Self::GoToTab { session: index, .. }
+            | Self::LiveElsewhere(index)
+            | Self::RenameSession(index)
+            | Self::TogglePinSession(index)
+            | Self::DeleteSession(index) => Some(*index),
+            _ => None,
+        }
+    }
+
+    /// The same action on another session card.
+    pub fn with_session(mut self, card: usize) -> Self {
+        match &mut self {
+            Self::ResumeSession(index)
+            | Self::ResumeYolo(index)
+            | Self::ResumeCustom { session: index, .. }
+            | Self::GoToTab { session: index, .. }
+            | Self::LiveElsewhere(index)
+            | Self::RenameSession(index)
+            | Self::TogglePinSession(index)
+            | Self::DeleteSession(index) => *index = card,
+            _ => {}
+        }
+        self
+    }
 }
 
 /// An editable field in the detail pane.
@@ -104,8 +137,7 @@ pub const ISSUES_HEADER: &str = "MY OPEN GITHUB ISSUES";
 /// One piece of the pane, in rendering order.
 #[derive(Debug, Clone)]
 pub enum DetailNode {
-    /// Section header, with the unconditional blank row above it that
-    /// Textual's `.section-header { margin: 1 0 0 0 }` produced.
+    /// Section header, with an unconditional blank row above it.
     Section(&'static str),
     Text {
         text: String,
@@ -165,14 +197,14 @@ pub fn content(app: &App) -> Vec<DetailNode> {
 }
 
 /// The focusable items a node sequence contains, in order. Test-only: the
-/// running app consumes [`drawn`] via the `App::drawn_items` snapshot.
+/// running app consumes [`drawn`] via the `App::pane.drawn` snapshot.
 #[cfg(test)]
 pub fn items(nodes: &[DetailNode]) -> Vec<DetailItem> {
     drawn(nodes).into_iter().map(|(item, _)| item).collect()
 }
 
 /// [`items`] paired with whether each control can actually run. This is what
-/// the renderer snapshots onto `App::drawn_items`: activation resolves against
+/// the renderer snapshots onto `App::pane.drawn`: activation resolves against
 /// the frame the user saw, and a disabled control must not fire at all.
 pub fn drawn(nodes: &[DetailNode]) -> Vec<(DetailItem, bool)> {
     let mut items = Vec::new();
@@ -260,7 +292,6 @@ fn repository(nodes: &mut Vec<DetailNode>, app: &App) {
 
     nodes.push(DetailNode::Rule);
     open_in(nodes);
-    // Textual ran CLAUDE straight into RECENT SESSIONS with no rule between them.
     nodes.push(DetailNode::Rule);
     claude(nodes, app);
     sessions(nodes, app);
@@ -346,7 +377,7 @@ fn worktree(nodes: &mut Vec<DetailNode>, app: &App) {
     let branch = selected.map(|(_, w)| w.branch.as_str()).unwrap_or_default();
     let archived = selected.map(|(_, w)| w.is_archived).unwrap_or(false);
     let deleting = selected
-        .map(|(_, w)| app.removals_in_flight.contains(&w.id))
+        .map(|(_, w)| app.worktrees.is_removing(&w.id))
         .unwrap_or(false);
 
     nodes.push(DetailNode::Section("WORKTREE"));
@@ -438,7 +469,7 @@ fn commit_line(nodes: &mut Vec<DetailNode>, app: &App) {
 /// The `↓ Git Pull` control. Disabled when there is no remote to pull from, or
 /// — for worktrees — when the directory is gone.
 ///
-/// The Textual build used `⟳` (U+27F3). It is a poor choice for a terminal: no
+/// Not `⟳` (U+27F3), the obvious glyph: it is a poor choice for a terminal. No
 /// monospace font checked here carries it — not DejaVu Sans Mono, Liberation
 /// Mono, Noto Mono, Ubuntu Mono, nor the JetBrains Mono the screenshot tooling
 /// embeds — so it lands as a `.notdef` box wherever the terminal has no font
@@ -511,10 +542,9 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
         return;
     }
     let path = app.state.selected_path().unwrap_or_default();
-    // Every card is spaced away from what precedes it — the header included,
-    // which is Textual's `.session-item { margin: 0 2 1 0 }` seen from above.
+    // Every card is spaced away from what precedes it — the header included.
     for (index, session) in list.iter().enumerate() {
-        let live = app.live_sessions.get(&session.id);
+        let live = app.live.sessions.get(&session.id);
         let pinned = app.state.is_pinned(&path, &session.id);
         nodes.push(DetailNode::Blank);
         // Unpadded: the card's own top and bottom blanks cost two rows per
@@ -650,7 +680,7 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
         // sits at its old turn count and then changes with no explanation.
         let count = session.message_count;
         let msgs = if count == 1 { "msg" } else { "msgs" };
-        let mut meta = if app.sessions_refreshing.contains(&session.id) {
+        let mut meta = if app.scans.cards.contains(&session.id) {
             format!(
                 "{} refreshing • {count} {msgs}",
                 SPINNER[app.spinner_index % SPINNER.len()],
@@ -793,7 +823,7 @@ fn live_controls(live: &crate::services::live::LiveSession, index: usize) -> Vec
 
 fn issues(nodes: &mut Vec<DetailNode>, app: &App) {
     // The refresh control rides the header line and doubles as the loading
-    // spinner — Textual's `.refresh-btn` was flat, `height: 1; border: none`.
+    // spinner, so it is flat: one row, no border.
     nodes.push(DetailNode::Blank);
     nodes.push(DetailNode::IssuesHeader {
         glyph: match app.issues {
@@ -847,5 +877,64 @@ fn issues(nodes: &mut Vec<DetailNode>, app: &App) {
             )]],
         });
         nodes.push(DetailNode::CardEnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::{app_with_fixture, key};
+    use crate::models::ClaudeSession;
+    use crate::models::CustomClaudeButton;
+    use ratatui::crossterm::event::KeyCode;
+
+    #[tokio::test]
+    async fn detail_items_differ_between_repository_and_worktree() {
+        let (_dir, mut app) = app_with_fixture();
+        app.sessions = Some(Vec::new());
+        app.issues = Some(Vec::new());
+
+        let repo_items = app.detail_items();
+        assert!(repo_items.contains(&DetailItem::Action(Action::AddWorktree)));
+        assert!(repo_items.contains(&DetailItem::Action(Action::RemoveRepository)));
+        assert!(!repo_items.contains(&DetailItem::Field(Field::WorktreeName)));
+
+        app.handle_key(key(KeyCode::Down));
+        app.sessions = Some(Vec::new());
+        let worktree_items = app.detail_items();
+        assert!(worktree_items.contains(&DetailItem::Field(Field::WorktreeName)));
+        assert!(worktree_items.contains(&DetailItem::Field(Field::BranchName)));
+        assert!(worktree_items.contains(&DetailItem::Action(Action::Archive)));
+        assert!(!worktree_items.contains(&DetailItem::Action(Action::AddWorktree)));
+    }
+
+    #[tokio::test]
+    async fn custom_buttons_add_one_control_per_session_and_one_at_the_top() {
+        let (_dir, mut app) = app_with_fixture();
+        app.issues = Some(Vec::new());
+        app.sessions = Some(Vec::new());
+        let baseline = app.detail_items().len();
+
+        app.settings.custom_buttons.push(CustomClaudeButton {
+            label: "Opus".into(),
+            prefix: "opus".into(),
+            command: "claude --model opus".into(),
+        });
+        assert_eq!(app.detail_items().len(), baseline + 1);
+
+        app.sessions = Some(vec![ClaudeSession {
+            custom_title: None,
+            id: "s1".into(),
+            title: "t".into(),
+            recent_turns: Vec::new(),
+            last_timestamp: chrono::Utc::now(),
+            message_count: 1,
+            git_branch: None,
+            tokens: Default::default(),
+            model: None,
+            cwd: None,
+        }]);
+        // Resume + YOLO + one per custom button + Rename + Pin + Del.
+        assert_eq!(app.detail_items().len(), baseline + 1 + 6);
     }
 }

@@ -1,12 +1,16 @@
 //! tmux integration.
 //!
 //! Every call travels over forestui's one control-mode connection (see
-//! [`crate::services::tmux_control`]) and blocks for its reply — a few
-//! milliseconds, with no process started per call. Only the bootstrap in
-//! `cli.rs`, which runs before any session exists, starts `tmux` itself.
+//! [`crate::services::tmux_control`]) and blocks for its reply: a few
+//! milliseconds, with no process started per call, but seconds when tmux does
+//! not answer. So none of this belongs on the main loop between startup and
+//! exit; what the user asks of windows goes through `app/windows.rs`. Only the
+//! bootstrap in `cli.rs`, which runs before any session exists, starts `tmux`
+//! itself.
 
 use std::path::{Path, PathBuf};
 
+use crate::services::tmux_control::{self, Failure};
 use crate::services::tmux_status as ts;
 pub use crate::services::tmux_status::WindowKind;
 
@@ -26,6 +30,11 @@ pub fn is_tui_editor(editor: &str) -> bool {
 }
 
 fn tmux(args: &[&str]) -> Option<String> {
+    ask(args).ok()
+}
+
+/// [`tmux`], saying why there is no answer.
+fn ask(args: &[&str]) -> Result<String, Failure> {
     // Unit tests must never reach a real tmux server — the developer working
     // on forestui is, almost by definition, running forestui, and the test
     // binary inherits their `TMUX_PANE`. One test whose action path reached
@@ -35,9 +44,9 @@ fn tmux(args: &[&str]) -> Option<String> {
     // both answer as they do outside tmux entirely. (The control connection
     // carries the same gate, so this one is belt and braces.)
     if cfg!(test) {
-        return None;
+        return Err(Failure::Refused);
     }
-    crate::services::tmux_control::run(args)
+    tmux_control::ask(args)
 }
 
 /// The tmux session forestui creates its windows in.
@@ -60,27 +69,32 @@ fn tmux(args: &[&str]) -> Option<String> {
 /// guessing is what put windows in the wrong forestui: a caller that cannot
 /// identify its own pane cannot identify its own session either, and failing
 /// the action visibly beats acting on somebody else's session.
-pub fn current_session() -> Option<String> {
+fn current_session() -> Result<String, Failure> {
     if !is_inside_tmux() {
-        return None;
+        return Err(Failure::Refused);
     }
 
-    let pane = std::env::var("TMUX_PANE").ok()?;
-    let own = tmux(&["display-message", "-p", "-t", &pane, "#{session_id}"])?
+    let pane = std::env::var("TMUX_PANE").map_err(|_| Failure::Refused)?;
+    let own = ask(&["display-message", "-p", "-t", &pane, "#{session_id}"])?
         .trim()
         .to_string();
     if own.is_empty() {
-        return None;
+        return Err(Failure::Refused);
     }
 
-    let group = tmux(&["display-message", "-p", "-t", &pane, "#{session_group}"])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
+    let group = unless_silent(ask(&[
+        "display-message",
+        "-p",
+        "-t",
+        &pane,
+        "#{session_group}",
+    ]))?;
+    let group = group.trim();
     if group.is_empty() {
-        return Some(own);
+        return Ok(own);
     }
 
-    let clients = tmux(&[
+    let clients = unless_silent(ask(&[
         "list-clients",
         "-F",
         // forestui's own control connection is not a terminal anyone is
@@ -93,11 +107,20 @@ pub fn current_session() -> Option<String> {
         // with `no-output`; iTerm2's `-CC` does not.
         &format!(
             "#{{?#{{||:#{{==:#{{client_pid}},{}}},#{{m:*no-output*,#{{client_flags}}}}}},,#{{client_activity}} #{{session_id}} #{{session_group}}}}",
-            crate::services::tmux_control::own_client_pid()
+            tmux_control::own_client_pid()
         ),
-    ])
-    .unwrap_or_default();
-    Some(most_active_in_group(&clients, &group, &own))
+    ]))?;
+    Ok(most_active_in_group(&clients, group, &own))
+}
+
+/// An error reads as nothing, as ever — but a tmux that does not answer ends
+/// the attempt: there is no point in asking it more, and "no windows" from it
+/// would start a second editor beside an open one.
+fn unless_silent(answer: Result<String, Failure>) -> Result<String, Failure> {
+    match answer {
+        Err(Failure::Refused) => Ok(String::new()),
+        answer => answer,
+    }
 }
 
 /// Of the clients attached to our own session group, the session of the most
@@ -162,8 +185,8 @@ pub fn rename_window(name: &str) -> bool {
 /// move and adopts the new name into the session on its next hook, exactly as
 /// if the user had renamed the tab by hand. Nothing touches the transcript —
 /// Claude holds it open, and the plugin path is the one that already works.
-pub fn rename_window_by_id(window_id: &str, name: &str) -> bool {
-    tmux(&["rename-window", "-t", window_id, name]).is_some()
+pub fn rename_window_by_id(window_id: &str, name: &str) -> Result<(), Failure> {
+    ask(&["rename-window", "-t", window_id, name]).map(|_| ())
 }
 
 /// Jump to a window, for the duplicate-open guard's "switch there" choice.
@@ -172,12 +195,13 @@ pub fn rename_window_by_id(window_id: &str, name: &str) -> bool {
 /// resolves against the *calling client's* session, and the caller is now
 /// the control connection — in a grouped setup that is whichever group
 /// member it attached to, not necessarily the terminal in front of the user.
-pub fn select_window(window_id: &str) -> bool {
+pub fn select_window(window_id: &str) -> Result<(), Failure> {
     let target = match current_session() {
-        Some(session) => format!("{session}:{window_id}"),
-        None => window_id.to_string(),
+        Ok(session) => format!("{session}:{window_id}"),
+        Err(Failure::Refused) => window_id.to_string(),
+        Err(Failure::NoAnswer) => return Err(Failure::NoAnswer),
     };
-    tmux(&["select-window", "-t", &target]).is_some()
+    ask(&["select-window", "-t", &target]).map(|_| ())
 }
 
 /// What `ensure_focus_events` found, and therefore what exit has to undo.
@@ -270,16 +294,13 @@ fn marked_as_ours() -> bool {
 /// `id \t kind \t path \t session \t name`. The name goes last because it
 /// is the one field that can hold a tab (a session title is not the user's
 /// own text).
-fn window_listing() -> String {
-    let Some(session) = current_session() else {
-        return String::new();
-    };
+fn window_listing(session: &str) -> Result<String, Failure> {
     let format = format!(
         "#{{window_id}}\t#{{{}}}\t#{{{}}}\t#{{@claude_session_id}}\t#{{window_name}}",
         ts::KIND,
         ts::PATH
     );
-    tmux(&["list-windows", "-t", &session, "-F", &format]).unwrap_or_default()
+    unless_silent(ask(&["list-windows", "-t", session, "-F", &format]))
 }
 
 /// One line of [`window_listing`], unescaped: tmux prints a `$` in an option
@@ -359,11 +380,19 @@ fn find_editor(out: &str, path: &str, worktree_name: &str) -> Option<FoundEditor
 /// Record what forestui opened a window as: its kind, its tag and its path.
 /// Set by window id right after `new-window` returns, before the agent
 /// engine hears of the window; the engine draws the tag, the editor button
-/// and the name uniqueness read the kind and the path back.
+/// and the name uniqueness read the kind and the path back. Under tmux older
+/// than 3.2 the tag is stamped but never drawn: drawing needs the control
+/// connection.
 fn stamp_window(window_id: &str, kind: WindowKind, tag: &str, path: &str) {
     for (option, value) in [(ts::KIND, kind.as_str()), (ts::TAG, tag), (ts::PATH, path)] {
-        tmux(&["set-option", "-w", "-t", window_id, option, value]);
+        stamp(window_id, option, value);
     }
+}
+
+/// Not waited for: a tmux that went silent after opening the window would cost
+/// five seconds an option, with nothing to do about it.
+fn stamp(window_id: &str, option: &str, value: &str) {
+    tmux_control::tell(&["set-option", "-w", "-t", window_id, option, value]);
 }
 
 /// Record the name a window was born with.
@@ -373,40 +402,25 @@ fn stamp_window(window_id: &str, kind: WindowKind, tag: &str, path: &str) {
 /// alone. Stamped whether or not the plugin is installed: it is one string on a
 /// window that tmux discards when the window closes, and writing it eagerly
 /// means installing the plugin later also works for windows already open.
-pub fn stamp_birth_name(window_id: &str, window_name: &str) -> bool {
-    tmux(&[
-        "set-option",
-        "-w",
-        "-t",
-        window_id,
-        "@claude_birth_name",
-        window_name,
-    ])
-    .is_some()
+fn stamp_birth_name(window_id: &str, window_name: &str) {
+    stamp(window_id, "@claude_birth_name", window_name);
 }
 
 /// Record which Claude session a window holds.
 ///
 /// Written for every Claude window forestui opens — fresh sessions carry the
-/// pre-minted `--session-id`, resumed ones the id being resumed — so window ↔
-/// session becomes a recorded fact instead of a guess from mtimes. Everything
-/// the live badge, the duplicate-open guard and the pane peek know starts here.
-pub fn stamp_session_id(window_id: &str, session_id: &str) -> bool {
-    tmux(&[
-        "set-option",
-        "-w",
-        "-t",
-        window_id,
-        "@claude_session_id",
-        session_id,
-    ])
-    .is_some()
+/// pre-minted `--session-id`, resumed ones the id being resumed. It says
+/// nothing about whether the session is live: it is the last resort for *which*
+/// session a claude process found in the window runs, when no record names one
+/// (`services/live.rs`).
+fn stamp_session_id(window_id: &str, session_id: &str) {
+    stamp(window_id, "@claude_session_id", session_id);
 }
 
 /// Every pane of forestui's own tmux session, one line per pane in
 /// `format`. `None` outside tmux or when tmux does not answer.
 pub fn list_session_panes(format: &str) -> Option<String> {
-    let session = current_session()?;
+    let session = current_session().ok()?;
     tmux(&["list-panes", "-s", "-t", &session, "-F", format])
 }
 
@@ -414,8 +428,16 @@ pub fn list_session_panes(format: &str) -> Option<String> {
 /// Kinds do not collide: an editor and a terminal on one worktree are both
 /// `repo:wt`, told apart by their tags, while a second Claude window there is
 /// `repo:wt:2`.
-pub fn find_unique_window_name(base_name: &str, kind: WindowKind) -> String {
-    unique_name_among(base_name, &same_kind_names(&window_listing(), kind))
+fn find_unique_window_name(
+    session: &str,
+    base_name: &str,
+    kind: WindowKind,
+) -> Result<String, Failure> {
+    let listing = window_listing(session)?;
+    Ok(unique_name_among(
+        base_name,
+        &same_kind_names(&listing, kind),
+    ))
 }
 
 /// Pure form of [`find_unique_window_name`]: `existing` holds the names of
@@ -434,20 +456,34 @@ pub fn unique_name_among(base_name: &str, existing: &[String]) -> String {
     }
 }
 
-/// Create a window and select it. `shell_command` runs instead of a shell, so
-/// the window closes when the command exits.
-/// Create a window and return its id.
+/// What becomes of a window tmux had not opened yet when its caller stopped
+/// waiting ([`NotOpened::Overdue`]): its id, or why there is none.
+pub type Late = Box<dyn FnOnce(Result<String, Failure>) + Send>;
+
+/// Create a window and return its id. `shell_command` runs instead of a shell,
+/// so the window closes when the command exits.
 ///
 /// The id, not the name: a name is only unique at the moment it is chosen, and
 /// the title-sync hook renames windows behind us, so anything that acts on the
 /// window afterwards has to hold something that cannot come to mean a
 /// different window.
-fn new_window(name: &str, path: &str, shell_command: Option<&str>) -> Option<String> {
-    let session = current_session()?;
+///
+/// `born` makes the window one of ours: its stamps, and what is typed into it.
+/// It gets the id as soon as there is one, even after the caller gave up — or
+/// an editor that opened late would be nobody's, and the next press would
+/// start a second one on the same files.
+fn new_window(
+    session: &str,
+    name: &str,
+    path: &str,
+    shell_command: Option<&str>,
+    born: impl Fn(&str) + Send + Sync + 'static,
+    late: Late,
+) -> Result<String, NotOpened> {
     let mut args: Vec<&str> = vec![
         "new-window",
         "-t",
-        &session,
+        session,
         "-n",
         name,
         "-c",
@@ -459,8 +495,54 @@ fn new_window(name: &str, path: &str, shell_command: Option<&str>) -> Option<Str
     if let Some(cmd) = shell_command {
         args.push(cmd);
     }
-    let id = tmux(&args)?.trim().to_string();
-    (!id.is_empty()).then_some(id)
+    let born = std::sync::Arc::new(born);
+    let born_late = born.clone();
+    let id = tmux_control::ask_or_later(&args, move |reply| {
+        // Without an id nobody can say which window it is: to tmux an empty
+        // target is the current one.
+        let id = reply
+            .map(|id| id.trim().to_string())
+            .and_then(|id| (!id.is_empty()).then_some(id).ok_or(Failure::NoAnswer));
+        if let Ok(id) = &id {
+            born_late(id);
+        }
+        late(id);
+    })
+    .map_err(|why| match why {
+        Failure::Refused => NotOpened::Refused,
+        Failure::NoAnswer => NotOpened::Overdue,
+    })?;
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(NotOpened::Unknown);
+    }
+    born(id);
+    Ok(id.to_string())
+}
+
+/// Why an open came back without a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotOpened {
+    /// tmux said no, or could not be reached. There is no window.
+    Refused,
+    /// tmux did not answer before a window was asked for. There is none.
+    Silent,
+    /// tmux was asked for the window and has not answered: it may be there, or
+    /// open yet. Never a reason to start another by itself. What came of it is
+    /// said later, through [`Late`].
+    Overdue,
+    /// The same, and nothing more will be heard of it.
+    Unknown,
+}
+
+/// For every call made before the window is asked for.
+impl From<Failure> for NotOpened {
+    fn from(why: Failure) -> Self {
+        match why {
+            Failure::Refused => Self::Refused,
+            Failure::NoAnswer => Self::Silent,
+        }
+    }
 }
 
 /// What the editor button did.
@@ -482,15 +564,16 @@ pub fn create_editor_window(
     worktree_name: &str,
     worktree_path: &str,
     editor: &str,
-) -> Option<EditorWindow> {
-    current_session()?;
-    if let Some(found) = find_editor(&window_listing(), worktree_path, worktree_name) {
+    late: Late,
+) -> Result<EditorWindow, NotOpened> {
+    let session = current_session()?;
+    if let Some(found) = find_editor(&window_listing(&session)?, worktree_path, worktree_name) {
         let (id, legacy) = match found {
             FoundEditor::Stamped(id) => (id, false),
             FoundEditor::Legacy(id) => (id, true),
         };
-        if !select_window(&id) {
-            return Some(EditorWindow::Unreachable);
+        if select_window(&id).is_err() {
+            return Ok(EditorWindow::Unreachable);
         }
         // The previous release's editor gets its kind and path now, so
         // renaming it later cannot hide it from the next press. Not a tag:
@@ -501,16 +584,23 @@ pub fn create_editor_window(
                 (ts::KIND, WindowKind::Edit.as_str()),
                 (ts::PATH, worktree_path),
             ] {
-                tmux(&["set-option", "-w", "-t", &id, option, value]);
+                stamp(&id, option, value);
             }
         }
-        return Some(EditorWindow::Reused);
+        return Ok(EditorWindow::Reused);
     }
     let kind = WindowKind::Edit;
-    let name = find_unique_window_name(worktree_name, kind);
-    let id = new_window(&name, worktree_path, Some(&format!("{editor} .")))?;
-    stamp_window(&id, kind, kind.as_str(), worktree_path);
-    Some(EditorWindow::Opened(id, name))
+    let name = find_unique_window_name(&session, worktree_name, kind)?;
+    let command = format!("{editor} .");
+    let born = plain_window(kind, worktree_path);
+    let id = new_window(&session, &name, worktree_path, Some(&command), born, late)?;
+    Ok(EditorWindow::Opened(id, name))
+}
+
+/// The stamps of a window that carries its kind as its tag.
+fn plain_window(kind: WindowKind, path: &str) -> impl Fn(&str) + Send + Sync + 'static {
+    let path = path.to_string();
+    move |id| stamp_window(id, kind, kind.as_str(), &path)
 }
 
 /// Open a window of `kind` (always a new one), tagged with its kind.
@@ -520,22 +610,33 @@ fn create_plain_window(
     name: &str,
     path: &str,
     command: Option<&str>,
-) -> Option<(String, String)> {
-    current_session()?;
-    let name = find_unique_window_name(name, kind);
-    let id = new_window(&name, path, command)?;
-    stamp_window(&id, kind, kind.as_str(), path);
-    Some((id, name))
+    late: Late,
+) -> Result<(String, String), NotOpened> {
+    let session = current_session()?;
+    let name = find_unique_window_name(&session, name, kind)?;
+    let id = new_window(
+        &session,
+        &name,
+        path,
+        command,
+        plain_window(kind, path),
+        late,
+    )?;
+    Ok((id, name))
 }
 
 /// Open a shell window. Returns its id and name.
-pub fn create_shell_window(name: &str, path: &str) -> Option<(String, String)> {
-    create_plain_window(WindowKind::Term, name, path, None)
+pub fn create_shell_window(
+    name: &str,
+    path: &str,
+    late: Late,
+) -> Result<(String, String), NotOpened> {
+    create_plain_window(WindowKind::Term, name, path, None, late)
 }
 
 /// Open a Midnight Commander window. Returns its id and name.
-pub fn create_mc_window(name: &str, path: &str) -> Option<(String, String)> {
-    create_plain_window(WindowKind::Files, name, path, Some("mc"))
+pub fn create_mc_window(name: &str, path: &str, late: Late) -> Result<(String, String), NotOpened> {
+    create_plain_window(WindowKind::Files, name, path, Some("mc"), late)
 }
 
 /// A string the shell will read back verbatim, whatever is in it.
@@ -859,13 +960,17 @@ fn prepare_startup(
 
 /// Type a line into a window's shell and run it.
 ///
-/// The fallback for a shell with no startup hook of its own. Two calls, because
+/// The fallback for a shell with no startup hook of its own, and only that:
+/// keystrokes sent before the shell is ready wait in the terminal for it, and a
+/// startup that consumes input (zsh-newuser-install in a bare HOME) eats them.
+/// `line` must be one line — a newline in it would be an Enter. Two calls, because
 /// `-l` sends its arguments as literal characters — the only way to keep a
 /// command line from being read as key names — and `Enter` is precisely a key
 /// name.
-fn send_line(window_id: &str, line: &str) -> bool {
-    tmux(&["send-keys", "-t", window_id, "-l", "--", line]).is_some()
-        && tmux(&["send-keys", "-t", window_id, "Enter"]).is_some()
+fn send_line(window_id: &str, line: &str) {
+    for keys in [&["-l", "--", line][..], &["Enter"]] {
+        tmux_control::tell(&[&["send-keys", "-t", window_id], keys].concat());
+    }
 }
 
 /// The name a Claude window opens with.
@@ -909,9 +1014,9 @@ fn launch_lines(
     (line, remembered)
 }
 
-impl ClaudeLaunch<'_> {
+impl<'a> ClaudeLaunch<'a> {
     /// The tab tag: the custom button's own, else which built-in button.
-    pub fn tag(&self) -> &str {
+    pub fn tag(&self) -> &'a str {
         match (self.custom_prefix, self.yolo) {
             (Some(tag), _) => tag,
             (None, true) => "yolo",
@@ -925,9 +1030,10 @@ pub fn create_claude_window(
     base_name: &str,
     path: &str,
     launch: ClaudeLaunch<'_>,
-) -> Option<(String, String)> {
+    late: Late,
+) -> Result<(String, String), NotOpened> {
     let resume_session_id = launch.resume_session_id;
-    current_session()?;
+    let session = current_session()?;
 
     // The window knows its session from birth, both ways round: a fresh
     // session runs under an id forestui minted and passed as `--session-id`,
@@ -942,35 +1048,35 @@ pub fn create_claude_window(
         }
     };
 
-    let window_name = find_unique_window_name(base_name, WindowKind::Claude);
+    let window_name = find_unique_window_name(&session, base_name, WindowKind::Claude)?;
     let (line, remembered) = launch_lines(&launch, &window_name, session_id);
 
-    match prepare_startup(&window_name, session_id, &line, &remembered) {
-        // The window's command is the user's shell, interactive, reading a
-        // startup file that ends in the Claude command. Nothing is typed, so
-        // there is nothing to race the shell's startup.
-        Some(startup) => {
-            let id = new_window(&window_name, path, Some(&startup.command))?;
-            stamp_window(&id, WindowKind::Claude, launch.tag(), path);
+    // The window's command is the user's shell, interactive, reading a startup
+    // file that ends in the Claude command. Nothing is typed, so there is
+    // nothing to race the shell's startup. A shell with no startup hook we know
+    // runs plain, and the line is typed into it.
+    let startup = prepare_startup(&window_name, session_id, &line, &remembered);
+    let typed = startup.is_none().then_some(line);
+    let born = {
+        let (name, session_id) = (window_name.clone(), session_id.to_string());
+        let (tag, path) = (launch.tag().to_string(), path.to_string());
+        move |id: &str| {
+            stamp_window(id, WindowKind::Claude, &tag, &path);
             // Belt and braces: the stamps inside the startup file are what
             // order correctly, this covers a shell that never read them.
             // Same values either way.
-            stamp_birth_name(&id, &window_name);
-            stamp_session_id(&id, session_id);
-            Some((id, window_name))
+            stamp_birth_name(id, &name);
+            stamp_session_id(id, &session_id);
+            // Typed after the stamps, which orders them: Claude cannot reach
+            // its first hook until keys that have not been sent yet arrive.
+            if let Some(line) = &typed {
+                send_line(id, line);
+            }
         }
-        // A shell with no startup hook we know. The window runs the plain
-        // default shell and the line is typed into it — stamped first, which
-        // orders it: Claude cannot reach its first hook until keys that have
-        // not been sent yet arrive.
-        None => {
-            let id = new_window(&window_name, path, None)?;
-            stamp_window(&id, WindowKind::Claude, launch.tag(), path);
-            stamp_birth_name(&id, &window_name);
-            stamp_session_id(&id, session_id);
-            send_line(&id, &line).then_some((id, window_name))
-        }
-    }
+    };
+    let command = startup.as_ref().map(|s| s.command.as_str());
+    let id = new_window(&session, &window_name, path, command, born, late)?;
+    Ok((id, window_name))
 }
 
 #[cfg(test)]
@@ -1067,12 +1173,18 @@ mod tests {
     /// (where it once opened a real window), and trivially true outside.
     #[test]
     fn no_test_can_reach_a_real_tmux_server() {
-        assert!(current_session().is_none(), "the cfg!(test) gate is gone");
-        assert!(!rename_window_by_id("@0", "forestui-test-probe"));
-        assert!(!select_window("@0"));
+        assert!(current_session().is_err(), "the cfg!(test) gate is gone");
+        assert!(rename_window_by_id("@0", "forestui-test-probe").is_err());
+        assert!(select_window("@0").is_err());
         assert!(list_session_panes("#{pane_id}").is_none());
         assert!(
-            create_claude_window("forestui-test-probe", "/tmp", ClaudeLaunch::default()).is_none()
+            create_claude_window(
+                "forestui-test-probe",
+                "/tmp",
+                ClaudeLaunch::default(),
+                Box::new(|_| {})
+            )
+            .is_err()
         );
     }
 

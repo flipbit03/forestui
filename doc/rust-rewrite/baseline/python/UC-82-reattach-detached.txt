@@ -1,3 +1,0 @@
-bash-5.2$ /home/<user>/.local/bin/forestui --no-self-update <ROOT>/forest
-[detached (from session forestui-forest-<sha>)]
-bash-5.2$

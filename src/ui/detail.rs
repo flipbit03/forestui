@@ -10,8 +10,9 @@
 
 use crate::app::detail::{ControlSpec, DetailNode, Field, ISSUES_HEADER};
 use crate::app::{App, Focus, HitTarget, ScrollbarGeom};
+use crate::text_input::TextInput;
 use crate::theme;
-use crate::ui::widgets::{TextInput, centered_rect};
+use crate::ui::widgets::centered_rect;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -22,25 +23,22 @@ use ratatui::widgets::{Block, Paragraph};
 const FIELD_LABEL_WIDTH: usize = 14;
 
 /// Cells a card's border and padding take up on the left of its content, and
-/// again on the right. Textual's cards were `border: solid` plus `padding: 1`.
+/// again on the right.
 const CARD_INSET: u16 = 2;
 
-/// Cells left clear on the right of a card or a rule, from the `margin: 0 2 1 0`
-/// Textual gave `.session-item` and `.issue-row` and the `margin: 1 2 1 0` it
-/// gave `Rule.-horizontal`. Without it they run into the edge of the pane.
-/// Columns kept clear to the right of every card. Three rather than two so a
+/// Columns kept clear to the right of every card and rule. Without them they
+/// run into the edge of the pane. Three rather than two so a
 /// card stops short of the scrollbar instead of running into it.
 const RIGHT_MARGIN: u16 = 3;
 
-/// Rows a control occupies, from Textual's `Button { border: solid; height: 3 }`:
+/// Rows a control occupies:
 /// its top border, its label, and its bottom border.
 const CONTROL_HEIGHT: u16 = 3;
 
-/// Columns the scrollbar occupies on the right of the pane, matching the two
-/// Textual's scrollbar used.
+/// Columns the scrollbar occupies on the right of the pane.
 const SCROLLBAR_WIDTH: u16 = 2;
 
-/// `#detail-pane { padding: 1 2 }` — the pane's own inset from the divider.
+/// The pane's own inset from the divider.
 const PANE_PAD_X: u16 = 2;
 const PANE_PAD_Y: u16 = 1;
 
@@ -49,7 +47,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    // `#detail-pane { padding: 1 2 }` — two columns each side and a blank row
+    // Two columns each side and a blank row
     // at the top. The sidebar already draws the divider.
     let inner = Rect {
         x: area.x + PANE_PAD_X,
@@ -61,18 +59,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let nodes = crate::app::detail::content(app);
     // Snapshot what this frame shows, enabled bits included: clicks and Enter
     // resolve against the frame the user saw, not a list a background event
-    // may have reshaped since (see `App::drawn_items`).
-    app.drawn_items = crate::app::detail::drawn(&nodes);
+    // may have reshaped since (see `App::pane.drawn`).
+    app.pane.drawn = crate::app::detail::drawn(&nodes);
     // The pane can shrink under the cursor — the issue auto-refresh returning
     // fewer issues than last time is enough — and an index left past the end
     // resolves to nothing: the focus ring disappears and Enter does nothing
     // until the user presses Down. Clamped here because this is the one place
     // both consumers of the snapshot agree on its length.
-    if app.detail_index >= app.drawn_items.len() {
-        app.detail_index = app.drawn_items.len().saturating_sub(1);
+    if app.pane.index >= app.pane.drawn.len() {
+        app.pane.index = app.pane.drawn.len().saturating_sub(1);
     }
     if nodes.is_empty() {
-        app.scrollbar = None;
+        app.pane.scrollbar = None;
         empty_state(frame, area);
         return;
     }
@@ -83,7 +81,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Published for the drag handler, which needs the same geometry the bar was
     // drawn with rather than its own copy of the arithmetic.
-    app.scrollbar = if inner.width > SCROLLBAR_WIDTH {
+    app.pane.scrollbar = if inner.width > SCROLLBAR_WIDTH {
         ScrollbarGeom::new(
             Rect {
                 x: inner.x + inner.width - SCROLLBAR_WIDTH,
@@ -96,7 +94,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         None
     };
-    draw_scrollbar(frame, app.scrollbar, offset);
+    draw_scrollbar(frame, app.pane.scrollbar, offset);
 
     // The scroll offset decides which line ends up on which screen row, so this
     // is the earliest the clickable regions can be worked out.
@@ -139,11 +137,11 @@ fn build(app: &App, width: u16) -> Option<Pane> {
 /// Interpret a node list into a laid-out pane.
 fn render_nodes(app: &App, nodes: Vec<DetailNode>, width: u16) -> Pane {
     let focused = match app.focus {
-        Focus::Detail => Some(app.detail_index),
+        Focus::Detail => Some(app.pane.index),
         Focus::Sidebar => None,
     };
     // A hover only means something for the pane's own controls.
-    let hovered = match app.hovered {
+    let hovered = match app.frame.hovered {
         Some(HitTarget::DetailItem(index)) => Some(index),
         _ => None,
     };
@@ -176,8 +174,8 @@ fn render_node(pane: &mut Pane, app: &App, node: DetailNode) {
         DetailNode::CardBody { left, rows } => card_body(pane, left, rows),
         DetailNode::Field { field, label } => {
             let input = match field {
-                Field::WorktreeName => &app.name_input,
-                Field::BranchName => &app.branch_input,
+                Field::WorktreeName => &app.rename.name,
+                Field::BranchName => &app.rename.branch,
             };
             rename_field(pane, label, input);
         }
@@ -187,7 +185,7 @@ fn render_node(pane: &mut Pane, app: &App, node: DetailNode) {
 
 /// The issues header with its inline refresh control.
 fn issues_header(pane: &mut Pane, glyph: char) {
-    // `.refresh-btn { min-width: 3; width: 3 }` — the glyph is narrower than
+    // The control is three cells wide: the glyph is narrower than
     // the control, and it is the control that takes the click.
     let (focused, hovered) = pane.claim(as_u16(ISSUES_HEADER.chars().count() + 1), 3, 1);
     pane.row(vec![
@@ -215,13 +213,12 @@ struct Item {
 }
 
 /// Styles for a control's box: its border, then its label. The border carries
-/// the state Textual gave it — accent under the cursor, the destructive shade
-/// on a dangerous action — and the fill runs under the border cells too, which
-/// is what `border: solid` did there.
+/// the state — accent under the cursor, the destructive shade
+/// on a dangerous action — and the fill runs under the border cells too.
 fn control_styles(control: &ControlSpec, focused: bool, hovered: bool) -> (Style, Style) {
     // A control that cannot run must not light up under the pointer either:
     // an affordance that promises a click it will not honour is worse than
-    // none. Textual disabled buttons the same way.
+    // none.
     let hovered = hovered && control.enabled;
     let fill = theme::action_bg(control.variant, hovered);
     let border = theme::action_border(focused, control.variant, hovered);
@@ -250,14 +247,13 @@ fn control_box(control: &ControlSpec, focused: bool, hovered: bool) -> [Vec<Span
     crate::ui::widgets::boxed_rows(&control.label, border, label, 0)
 }
 
-/// A card under construction — the bordered, elevated box Textual gave
-/// `.session-item`, `.issue-row` and `.path-display`.
+/// A card under construction — the bordered, elevated box behind
+/// session cards, issue rows and paths.
 #[derive(Clone, Copy)]
 struct Card {
     width: u16,
-    /// Whether the card pads its content vertically. `.session-item` and
-    /// `.issue-row` had `padding: 1`; `.path-display` padded only horizontally,
-    /// so its box hugs the path.
+    /// Whether the card pads its content vertically. A path box does
+    /// not, so it hugs the path.
     padded: bool,
 }
 
@@ -298,7 +294,7 @@ impl Pane {
         self.push_line(Vec::new());
     }
 
-    /// A section header. `.section-header { margin: 1 0 0 0 }` — the blank row
+    /// A section header. The blank row
     /// above is unconditional, so the very first header is inset from the top of
     /// the pane exactly like every one after it.
     fn section(&mut self, title: &str) {
@@ -306,8 +302,8 @@ impl Pane {
         self.text(title.to_string(), theme::section_header());
     }
 
-    /// The horizontal `Rule()` Textual drew between the major sections, with the
-    /// blank line above it that its `margin` produced. The blank below is left to
+    /// The horizontal rule between the major sections, with a blank line
+    /// above it. The blank below is left to
     /// [`Pane::section`], which already spaces a header away from what precedes it.
     fn rule(&mut self) {
         self.blank();
@@ -396,8 +392,8 @@ impl Pane {
     /// The row costs three lines, since every control is a box: `lead` sits on
     /// the middle one, level with the labels.
     fn controls(&mut self, lead: Vec<Span<'static>>, controls: &[ControlSpec]) {
-        // `.action-row { margin: 1 0 }` — a blank line above every row of
-        // buttons. Inside a card the `padding: 1` already supplies it.
+        // A blank line above every row of buttons. Inside a card the card's
+        // own padding already supplies it.
         let inset = match self.card {
             Some(_) => CARD_INSET,
             None => {
@@ -407,9 +403,8 @@ impl Pane {
         };
         let lead_width = as_u16(lead.iter().map(Span::width).sum());
 
-        // `.session-buttons { align: right middle }` and `.issue-info { width:
-        // 1fr }` both push a card's buttons against its right edge, one cell
-        // clear of the border. Outside a card they stay left-aligned.
+        // A card's buttons sit against its right edge, one cell clear of the
+        // border. Outside a card they stay left-aligned.
         let row_width = controls
             .iter()
             .map(|control| control_width(&control.label))
@@ -462,12 +457,12 @@ impl Pane {
     /// been built — can clamp it, so the clamp happens here and is written back.
     fn resolve_offset(&self, app: &mut App, height: u16) -> u16 {
         let max = as_u16(self.lines.len()).saturating_sub(height);
-        let mut offset = app.detail_scroll.min(max);
+        let mut offset = app.pane.scroll.min(max);
 
         // Keyboard navigation drags the viewport along so the cursor stays
         // visible. The wheel does not set this flag, which is what lets the user
         // scroll away from the focused control and read.
-        if app.detail_follow_focus
+        if app.pane.follow_focus
             && let Some(item) = self.focused.and_then(|index| self.items.get(index))
         {
             let top = item.line;
@@ -481,8 +476,8 @@ impl Pane {
             offset = offset.min(max);
         }
 
-        app.detail_follow_focus = false;
-        app.detail_scroll = offset;
+        app.pane.follow_focus = false;
+        app.pane.scroll = offset;
         offset
     }
 }
@@ -599,8 +594,7 @@ fn clip_spans(line: Option<&Vec<(String, Style)>>, avail: usize) -> Vec<Span<'st
 /// the pane. Without one nothing on screen says the pane continues below the
 /// fold.
 ///
-/// Painted the way Textual painted it — two columns of background colour on
-/// blank cells, rather than a glyph per row. A column of `│` would read as a
+/// Painted as two columns of background colour on blank cells, rather than a glyph per row. A column of `│` would read as a
 /// pane border, and it would also put a character on every row of the captured
 /// text frames, burying real changes in the sweep diffs.
 fn draw_scrollbar(frame: &mut Frame, geom: Option<ScrollbarGeom>, offset: u16) {
@@ -641,8 +635,7 @@ fn card_edge(width: u16, left: char, right: char) -> Line<'static> {
     ))
 }
 
-/// A path in the boxed, elevated `.path-display` Textual used. The box hugs the
-/// path rather than filling the pane, which is how it laid out there.
+/// A path in an elevated box, which hugs the path rather than filling the pane.
 fn path_box(pane: &mut Pane, path: String, style: Style) {
     // A forest path routinely outruns the pane. Cutting it here rather than
     // letting the paragraph clip it keeps the box's right edge on screen; the
@@ -691,8 +684,7 @@ fn rename_field(pane: &mut Pane, label: &str, input: &TextInput) {
     pane.row(spans);
 }
 
-/// Nothing selected. The Textual version put this inside a zero-height
-/// container, so it never appeared; centring it is what that build intended.
+/// Nothing selected: a centred welcome.
 fn empty_state(frame: &mut Frame, area: Rect) {
     let lines = vec![
         Line::from(Span::styled(" forestui", theme::accent())),
@@ -830,7 +822,8 @@ mod tests {
     }
 
     fn detail_hits(app: &App) -> usize {
-        app.hits
+        app.frame
+            .hits
             .iter()
             .filter(|hit| matches!(hit.target, HitTarget::DetailItem(_)))
             .count()
@@ -846,8 +839,8 @@ mod tests {
             .join("\n")
     }
 
-    /// Textual put a `Rule()` between the major sections, and the pane read as
-    /// one flat list without them.
+    /// Without a rule between the major sections the pane reads as one flat
+    /// list.
     #[tokio::test]
     async fn sections_are_separated_by_rules() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -901,8 +894,7 @@ mod tests {
         assert!(rule_between(&screen, "Branch name", "MANAGE"), "{screen}");
     }
 
-    /// Sessions and issues were `.session-item` / `.issue-row` boxes, not bare
-    /// lines: a border in the border colour over an elevated background.
+    /// Sessions and issues are boxes, not bare lines: a border in the border colour over an elevated background.
     #[tokio::test]
     async fn session_and_issue_items_render_as_cards() {
         // This test compares rendered colours against the active theme, so it
@@ -989,7 +981,7 @@ mod tests {
         };
         app.sessions = Some(vec![session]);
         app.state.toggle_pin(&path, "abc");
-        app.live_sessions.insert(
+        app.live.sessions.insert(
             "abc".into(),
             crate::services::live::LiveSession::new(
                 "abc",
@@ -1035,7 +1027,7 @@ mod tests {
             .expect("Del renders");
         render_buffer(&mut app, 100, TALL);
         assert_eq!(
-            app.drawn_items.get(del).map(|(_, enabled)| *enabled),
+            app.pane.drawn.get(del).map(|(_, enabled)| *enabled),
             Some(false),
             "Del must not fire on a live session"
         );
@@ -1043,7 +1035,7 @@ mod tests {
         // A window named exactly after the session — the designed steady
         // state — is not worth repeating: the badge alone says live.
         if let crate::services::live::LivePlace::Window { window_name, .. } =
-            &mut app.live_sessions.get_mut("abc").unwrap().place
+            &mut app.live.sessions.get_mut("abc").unwrap().place
         {
             *window_name = "Refactor the detail pane".to_string();
         }
@@ -1055,12 +1047,12 @@ mod tests {
         assert!(!screen.contains("● live in"), "{screen}");
 
         // No window at all: no badge, Del enabled again.
-        app.live_sessions.clear();
+        app.live.sessions.clear();
         let screen = render(&mut app);
         assert!(!screen.contains("● live"), "{screen}");
         render_buffer(&mut app, 100, TALL);
         assert_eq!(
-            app.drawn_items.get(del).map(|(_, enabled)| *enabled),
+            app.pane.drawn.get(del).map(|(_, enabled)| *enabled),
             Some(true)
         );
     }
@@ -1082,7 +1074,8 @@ mod tests {
         };
         let actions = |app: &mut App| -> Vec<(Action, bool)> {
             render_buffer(app, 100, TALL);
-            app.drawn_items
+            app.pane
+                .drawn
                 .iter()
                 .filter_map(|(item, enabled)| match item {
                     DetailItem::Action(
@@ -1110,7 +1103,8 @@ mod tests {
         );
 
         // Live in a forestui tab: one way there, no launcher.
-        app.live_sessions
+        app.live
+            .sessions
             .insert("abc".into(), LiveSession::new("abc", window("@3")));
         assert_eq!(actions(&mut app), vec![(go("@3"), true)]);
         let screen = render(&mut app);
@@ -1118,14 +1112,14 @@ mod tests {
         assert!(screen.contains("· ● live"), "{screen}");
 
         // Suspended: the badge says so; the tab is still where to go.
-        app.live_sessions.get_mut("abc").unwrap().suspended = true;
+        app.live.sessions.get_mut("abc").unwrap().suspended = true;
         let screen = render(&mut app);
         assert!(screen.contains("● Suspended (Ctrl-Z)"), "{screen}");
         assert!(!screen.contains("● live"), "{screen}");
         assert_eq!(actions(&mut app), vec![(go("@3"), true)]);
 
         // Live elsewhere: a disabled box and nothing else.
-        app.live_sessions.insert(
+        app.live.sessions.insert(
             "abc".into(),
             LiveSession::new("abc", LivePlace::Elsewhere { pid: 77 }),
         );
@@ -1149,7 +1143,7 @@ mod tests {
             pane: "%8".into(),
             suspended: false,
         });
-        app.live_sessions.insert("abc".into(), twice.clone());
+        app.live.sessions.insert("abc".into(), twice.clone());
         assert_eq!(actions(&mut app), vec![(go("@3"), true), (go("@8"), true)]);
         let screen = render(&mut app);
         assert!(screen.contains("Go to tab 2"), "{screen}");
@@ -1161,7 +1155,7 @@ mod tests {
 
         // Twice, once here and once elsewhere: the tab, and the disabled box.
         twice.others[0].place = LivePlace::Elsewhere { pid: 9 };
-        app.live_sessions.insert("abc".into(), twice);
+        app.live.sessions.insert("abc".into(), twice);
         assert_eq!(
             actions(&mut app),
             vec![(go("@3"), true), (Action::LiveElsewhere(0), false)]
@@ -1181,7 +1175,7 @@ mod tests {
             pane: "%9".into(),
             suspended: false,
         });
-        app.live_sessions.insert("abc".into(), split);
+        app.live.sessions.insert("abc".into(), split);
         assert_eq!(actions(&mut app), vec![(go("@3"), true)]);
     }
 
@@ -1244,7 +1238,6 @@ mod tests {
         let mut app = test_app(&dir);
         let screen = render(&mut app);
 
-        // The Textual build laid this out into zero height and showed nothing.
         assert!(screen.contains("forestui"), "{screen}");
         assert!(screen.contains("Git Worktree Manager"), "{screen}");
         assert!(
@@ -1347,21 +1340,21 @@ mod tests {
         app.sessions = Some(vec![a_session(), a_session(), a_session()]);
         app.issues = Some(vec![an_issue(), an_issue()]);
         app.focus = Focus::Detail;
-        app.detail_index = app.detail_items().len() - 1;
+        app.pane.index = app.detail_items().len() - 1;
 
-        app.detail_follow_focus = true;
+        app.pane.follow_focus = true;
         let pane = build(&app, 100).expect("repository pane");
-        let row = pane.items[app.detail_index].line;
+        let row = pane.items[app.pane.index].line;
         let offset = pane.resolve_offset(&mut app, 20);
         assert!(
             row >= offset && row < offset + 20,
             "row {row}, offset {offset}"
         );
         // Following is a one-shot: it must not fight the wheel on later frames.
-        assert!(!app.detail_follow_focus);
+        assert!(!app.pane.follow_focus);
     }
 
-    /// `draw` is the only thing that ever writes `App::drawn_items`, and every
+    /// `draw` is the only thing that ever writes `App::pane.drawn`, and every
     /// activation — Enter and click alike — resolves against it. Delete that one
     /// line and the whole pane goes inert while every other test stays green,
     /// because they all snapshot it by hand.
@@ -1372,13 +1365,13 @@ mod tests {
         with_repository(&mut app);
         app.sessions = Some(vec![a_session()]);
         app.issues = Some(vec![an_issue()]);
-        app.drawn_items.clear();
+        app.pane.drawn.clear();
 
         render_buffer(&mut app, 100, TALL);
 
-        assert!(!app.drawn_items.is_empty(), "the frame snapshotted nothing");
+        assert!(!app.pane.drawn.is_empty(), "the frame snapshotted nothing");
         assert_eq!(
-            app.drawn_items,
+            app.pane.drawn,
             crate::app::detail::drawn(&crate::app::detail::content(&app)),
             "the snapshot is not what the frame drew"
         );
@@ -1395,7 +1388,7 @@ mod tests {
         app.sessions = Some(vec![a_session()]);
         app.issues = Some(vec![an_issue(), an_issue(), an_issue()]);
         app.focus = Focus::Detail;
-        app.detail_index = app.detail_items().len() - 1;
+        app.pane.index = app.detail_items().len() - 1;
         render_buffer(&mut app, 100, TALL);
 
         // One issue was closed on GitHub since the last refresh.
@@ -1403,13 +1396,13 @@ mod tests {
         render_buffer(&mut app, 100, TALL);
 
         assert!(
-            app.detail_index < app.drawn_items.len(),
+            app.pane.index < app.pane.drawn.len(),
             "index {} is past the end of {} items",
-            app.detail_index,
-            app.drawn_items.len()
+            app.pane.index,
+            app.pane.drawn.len()
         );
         assert!(
-            app.drawn_items.get(app.detail_index).is_some(),
+            app.pane.drawn.get(app.pane.index).is_some(),
             "the focused slot resolves to nothing, so Enter is dead"
         );
     }
@@ -1425,8 +1418,8 @@ mod tests {
         app.issues = Some(vec![an_issue(), an_issue()]);
         app.focus = Focus::Sidebar;
 
-        app.detail_scroll = 6;
-        app.detail_follow_focus = false;
+        app.pane.scroll = 6;
+        app.pane.follow_focus = false;
         let pane = build(&app, 100).expect("repository pane");
         assert_eq!(pane.resolve_offset(&mut app, 20), 6);
     }
@@ -1438,14 +1431,14 @@ mod tests {
         let mut app = test_app(&dir);
         with_repository(&mut app);
         app.focus = Focus::Sidebar;
-        app.detail_scroll = u16::MAX;
-        app.detail_follow_focus = false;
+        app.pane.scroll = u16::MAX;
+        app.pane.follow_focus = false;
 
         let pane = build(&app, 100).expect("repository pane");
         let total = as_u16(pane.lines.len());
         let offset = pane.resolve_offset(&mut app, 20);
         assert_eq!(offset, total.saturating_sub(20));
-        assert_eq!(app.detail_scroll, offset, "the clamp is written back");
+        assert_eq!(app.pane.scroll, offset, "the clamp is written back");
     }
 
     /// Clicking a control has to reach the item drawn under the pointer, which
@@ -1488,7 +1481,7 @@ mod tests {
         }
     }
 
-    /// Textual drew every `Button` as a bordered box three rows tall, and its
+    /// A control is a bordered box three rows tall, and its
     /// border is part of the button: clicking the top edge has to fire the same
     /// action as clicking the label under it.
     #[tokio::test]

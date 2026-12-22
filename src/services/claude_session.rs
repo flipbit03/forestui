@@ -370,6 +370,49 @@ fn recorded_cwd(file: &Path) -> Option<String> {
     )
 }
 
+/// Which transcripts a session operation may touch. Two folders can be the same
+/// path and still mean different sets: a repository or worktree owns the
+/// sessions started in it, a workspace those started anywhere inside it. The
+/// wrong one looks in the wrong place, and delete is one of the operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionScope {
+    /// Sessions recorded in this very folder.
+    Exact(String),
+    /// Sessions recorded in this folder or anywhere below it.
+    Under(String),
+}
+
+impl SessionScope {
+    fn path(&self) -> &str {
+        match self {
+            Self::Exact(path) | Self::Under(path) => path,
+        }
+    }
+
+    /// Find a session's transcript the way the scope's listing found it.
+    /// `resolved` is the scope's path with symlinks resolved.
+    fn locate(&self, base: &Path, resolved: &str, session_id: &str) -> Option<PathBuf> {
+        match self {
+            Self::Exact(_) => locate_transcript(base, resolved, session_id),
+            Self::Under(_) => {
+                let name = format!("{session_id}.jsonl");
+                under_dirs(base, resolved)
+                    .into_iter()
+                    .map(|dir| dir.join(&name))
+                    .find(|file| file.exists())
+            }
+        }
+    }
+
+    /// Whether a transcript recorded at `cwd` belongs to the scope.
+    fn holds(&self, base: &Path, resolved: &str, file: &Path, cwd: Option<&str>) -> bool {
+        match self {
+            Self::Exact(_) => owns(resolved, &own_dir(base, resolved), file, cwd),
+            Self::Under(_) => under_owns(base, resolved, file, cwd),
+        }
+    }
+}
+
 /// Find a session's transcript: its own folder first, and only when it is not
 /// there the borrowed ones, whose scan is the expensive part. Session ids are
 /// unique, so the first file found is the one.
@@ -385,15 +428,19 @@ fn locate_transcript(base: &Path, resolved: &str, session_id: &str) -> Option<Pa
         .find(|file| file.exists())
 }
 
-/// The transcript of `session_id` if it is `path`'s, for acting on it.
+/// The transcript of `session_id` if it is the scope's, for acting on it.
 /// Deleting is permanent, so ownership is checked here against the file
 /// itself rather than trusted from whichever list offered the session.
-fn owned_transcript_in(base: &Path, path: &str, session_id: &str) -> Result<PathBuf, String> {
-    let resolved = resolved_string(path);
-    let file = locate_transcript(base, &resolved, session_id)
+fn owned_transcript_in(
+    base: &Path,
+    scope: &SessionScope,
+    session_id: &str,
+) -> Result<PathBuf, String> {
+    let resolved = resolved_string(scope.path());
+    let file = scope
+        .locate(base, &resolved, session_id)
         .ok_or_else(|| "Session transcript no longer exists".to_string())?;
-    let own = own_dir(base, &resolved);
-    if !owns(&resolved, &own, &file, recorded_cwd(&file).as_deref()) {
+    if !scope.holds(base, &resolved, &file, recorded_cwd(&file).as_deref()) {
         return Err("Session belongs to another directory".to_string());
     }
     Ok(file)
@@ -409,11 +456,12 @@ fn owned_transcript_in(base: &Path, path: &str, session_id: &str) -> Result<Path
 /// and keying the cache by them would split it per pin change for no gain.
 pub fn get_sessions_with_pins(path: &str, limit: usize, pinned: &[String]) -> Vec<ClaudeSession> {
     let mut sessions = get_sessions_for_path(path, limit);
+    let scope = SessionScope::Exact(path.to_string());
     for id in pinned {
         if sessions.iter().any(|s| &s.id == id) {
             continue;
         }
-        if let Some(session) = refresh_one(path, id) {
+        if let Some(session) = refresh_one(&scope, id) {
             sessions.push(session);
         }
     }
@@ -516,18 +564,19 @@ fn under_key(path: &str) -> String {
     format!("\0under:{path}")
 }
 
-/// The folders that hold a pane's sessions right now, for the watcher: the
-/// path's own folder (and borrowed ones), or — `under`, for a workspace —
-/// every folder that could hold a session below it.
-pub fn session_dirs(path: &str, under: bool) -> Vec<PathBuf> {
+/// The folders that hold a scope's sessions right now, for the watcher: the
+/// path's own folder (and borrowed ones), or every folder that could hold a
+/// session below it.
+pub fn session_dirs(scope: &SessionScope) -> Vec<PathBuf> {
     let base = claude_projects_dir();
-    let resolved = resolved_string(path);
-    let mut dirs = if under {
-        under_dirs(&base, &resolved)
-    } else {
-        let mut dirs = vec![own_dir(&base, &resolved)];
-        dirs.extend(borrowed_dirs_in(&base, &resolved));
-        dirs
+    let resolved = resolved_string(scope.path());
+    let mut dirs = match scope {
+        SessionScope::Under(_) => under_dirs(&base, &resolved),
+        SessionScope::Exact(_) => {
+            let mut dirs = vec![own_dir(&base, &resolved)];
+            dirs.extend(borrowed_dirs_in(&base, &resolved));
+            dirs
+        }
     };
     dirs.retain(|d| d.is_dir());
     dirs.into_iter()
@@ -535,12 +584,14 @@ pub fn session_dirs(path: &str, under: bool) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The names a project folder created later must have to hold this pane's
-/// sessions: its own folder name, and for a workspace the `<slug>-` prefix.
-pub fn session_folder_names(path: &str, under: bool) -> (String, Option<String>) {
-    let resolved = resolved_string(path);
+/// The names a project folder created later must have to hold this scope's
+/// sessions: its own folder name, and with everything below it the `<slug>-`
+/// prefix.
+pub fn session_folder_names(scope: &SessionScope) -> (String, Option<String>) {
+    let resolved = resolved_string(scope.path());
     let own = claude_folder_name(&resolved);
-    (own, under.then(|| under_prefix(&resolved)))
+    let prefix = matches!(scope, SessionScope::Under(_)).then(|| under_prefix(&resolved));
+    (own, prefix)
 }
 
 /// Whether `cwd` (as Claude records it: resolved) is `root` or inside it. The
@@ -645,57 +696,6 @@ fn sessions_under_in(base: &Path, path: &str, limit: usize) -> Vec<ClaudeSession
     sessions
 }
 
-/// [`refresh_one`] for a session listed under a workspace: found in any of
-/// the workspace's folders, and kept only while it is still recorded inside.
-pub fn refresh_one_under(path: &str, session_id: &str) -> Option<ClaudeSession> {
-    refresh_one_under_in(&claude_projects_dir(), path, session_id)
-}
-
-fn refresh_one_under_in(base: &Path, path: &str, session_id: &str) -> Option<ClaudeSession> {
-    let resolved = resolved_string(path);
-    let name = format!("{session_id}.jsonl");
-    let file = under_dirs(base, &resolved)
-        .into_iter()
-        .map(|dir| dir.join(&name))
-        .find(|file| file.exists())?;
-    let modified = std::fs::metadata(&file).and_then(|m| m.modified()).ok()?;
-    parse_cached(&file, modified)
-        .filter(|session| under_owns(base, &resolved, &file, session.cwd.as_deref()))
-}
-
-/// The transcript of `session_id` if it is listed under the workspace at
-/// `path` — found in any of its folders, the way [`sessions_under_in`]
-/// found it, and checked against the file itself before anything acts on it.
-fn owned_transcript_under_in(base: &Path, path: &str, session_id: &str) -> Result<PathBuf, String> {
-    let resolved = resolved_string(path);
-    let name = format!("{session_id}.jsonl");
-    let file = under_dirs(base, &resolved)
-        .into_iter()
-        .map(|dir| dir.join(&name))
-        .find(|file| file.exists())
-        .ok_or_else(|| "Session transcript no longer exists".to_string())?;
-    if !under_owns(base, &resolved, &file, recorded_cwd(&file).as_deref()) {
-        return Err("Session belongs to another directory".to_string());
-    }
-    Ok(file)
-}
-
-/// [`rename_session`] for a session listed under a workspace.
-pub fn rename_session_under(path: &str, session_id: &str, name: &str) -> Result<(), String> {
-    let file = owned_transcript_under_in(&claude_projects_dir(), path, session_id)?;
-    rename_transcript(&file, session_id, name)
-}
-
-/// [`delete_session`] for a session listed under a workspace.
-pub fn delete_session_under(path: &str, session_id: &str) -> Result<(), String> {
-    delete_session_under_in(&claude_projects_dir(), path, session_id)
-}
-
-fn delete_session_under_in(base: &Path, path: &str, session_id: &str) -> Result<(), String> {
-    let file = owned_transcript_under_in(base, path, session_id)?;
-    std::fs::remove_file(&file).map_err(|error| error.to_string())
-}
-
 /// The cache key a workspace's whole-tree listing is kept under.
 fn tree_key(path: &str) -> String {
     format!("\0tree:{path}")
@@ -739,8 +739,12 @@ fn sessions_tree_in(
         if sessions.iter().any(|s| &s.id == id) {
             continue;
         }
-        let found = refresh_one_under_in(base, path, id)
-            .or_else(|| worktrees.iter().find_map(|w| refresh_one_in(base, w, id)));
+        let found =
+            refresh_one_in(base, &SessionScope::Under(path.to_string()), id).or_else(|| {
+                worktrees
+                    .iter()
+                    .find_map(|w| refresh_one_in(base, &SessionScope::Exact(w.clone()), id))
+            });
         if let Some(session) = found {
             sessions.push(session);
         }
@@ -772,26 +776,20 @@ pub fn peek_sessions_tree(path: &str, limit: usize) -> Option<Vec<ClaudeSession>
 /// This is the per-card refresh: five transcripts re-read concurrently answer
 /// far sooner than one walk of a directory that may hold dozens, and each card
 /// updates the moment its own read lands rather than all of them together.
-pub fn refresh_one(path: &str, session_id: &str) -> Option<ClaudeSession> {
-    refresh_one_in(&claude_projects_dir(), path, session_id)
+pub fn refresh_one(scope: &SessionScope, session_id: &str) -> Option<ClaudeSession> {
+    refresh_one_in(&claude_projects_dir(), scope, session_id)
 }
 
 /// [`refresh_one`] under a given projects directory.
-fn refresh_one_in(base: &Path, path: &str, session_id: &str) -> Option<ClaudeSession> {
-    let resolved = resolved_string(path);
-    let file = locate_transcript(base, &resolved, session_id)?;
-    // Through the cache: this runs for every card on screen on a ten-second
-    // timer, and a transcript nobody has written to parses to what it did
+fn refresh_one_in(base: &Path, scope: &SessionScope, session_id: &str) -> Option<ClaudeSession> {
+    let resolved = resolved_string(scope.path());
+    let file = scope.locate(base, &resolved, session_id)?;
+    // Through the cache: this runs for every card on screen on every return to
+    // forestui, and a transcript nobody has written to parses to what it did
     // before. One of them is 60 MB.
     let modified = std::fs::metadata(&file).and_then(|m| m.modified()).ok()?;
-    parse_cached(&file, modified).filter(|session| {
-        owns(
-            &resolved,
-            &own_dir(base, &resolved),
-            &file,
-            session.cwd.as_deref(),
-        )
-    })
+    parse_cached(&file, modified)
+        .filter(|session| scope.holds(base, &resolved, &file, session.cwd.as_deref()))
 }
 
 /// Directory-scoped form of [`get_sessions_for_path`], for testing.
@@ -1146,8 +1144,8 @@ pub fn parse_session_file(file_path: &Path) -> Option<ClaudeSession> {
 /// the resumed UI itself — and the sync plugin could not heal it, because the
 /// title it compares against the window was already correct, so it never
 /// pushed the runtime rename that would have rewritten the agent name.
-pub fn rename_session(path: &str, session_id: &str, name: &str) -> Result<(), String> {
-    let file = owned_transcript_in(&claude_projects_dir(), path, session_id)?;
+pub fn rename_session(scope: &SessionScope, session_id: &str, name: &str) -> Result<(), String> {
+    let file = owned_transcript_in(&claude_projects_dir(), scope, session_id)?;
     rename_transcript(&file, session_id, name)
 }
 
@@ -1200,13 +1198,13 @@ fn append_records(file: &Path, records: &[serde_json::Value]) -> Result<(), Stri
 }
 
 /// Delete a session's transcript. Permanent — the caller has already asked.
-pub fn delete_session(path: &str, session_id: &str) -> Result<(), String> {
-    delete_session_in(&claude_projects_dir(), path, session_id)
+pub fn delete_session(scope: &SessionScope, session_id: &str) -> Result<(), String> {
+    delete_session_in(&claude_projects_dir(), scope, session_id)
 }
 
 /// [`delete_session`] under a given projects directory.
-fn delete_session_in(base: &Path, path: &str, session_id: &str) -> Result<(), String> {
-    let file = owned_transcript_in(base, path, session_id)?;
+fn delete_session_in(base: &Path, scope: &SessionScope, session_id: &str) -> Result<(), String> {
+    let file = owned_transcript_in(base, scope, session_id)?;
     std::fs::remove_file(&file).map_err(|error| error.to_string())
 }
 
@@ -1400,6 +1398,14 @@ pub fn migrate_dirs(old_dir: &Path, new_dir: &Path, keep: Option<&dyn Fn(&Path) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exact(path: &str) -> SessionScope {
+        SessionScope::Exact(path.to_string())
+    }
+
+    fn under(path: &str) -> SessionScope {
+        SessionScope::Under(path.to_string())
+    }
 
     /// The peek is what the panel renders on selection change while the scan
     /// re-runs behind it (#29): whatever the last scan produced, instantly.
@@ -1924,8 +1930,8 @@ mod tests {
         }
 
         // A missing transcript is an error, not a new file.
-        assert!(rename_session("/nowhere/forestui-rename-test", "ghost", "x").is_err());
-        assert!(delete_session("/nowhere/forestui-rename-test", "ghost").is_err());
+        assert!(rename_session(&exact("/nowhere/forestui-rename-test"), "ghost", "x").is_err());
+        assert!(delete_session(&exact("/nowhere/forestui-rename-test"), "ghost").is_err());
     }
 
     /// A transcript whose last line was torn mid-write (no trailing newline)
@@ -2086,8 +2092,8 @@ mod tests {
         // keeps trusting its own folder, as it always has (`owns`).
         assert_eq!(ids(sessions_in(&base, &ws_path, 10)), ["misfiled", "root"]);
         // A pinned session is found in whichever folder below it sits.
-        assert!(refresh_one_under_in(&base, &ws_path, "deep").is_some());
-        assert!(refresh_one_under_in(&base, &ws_path, "sibling").is_none());
+        assert!(refresh_one_in(&base, &under(&ws_path), "deep").is_some());
+        assert!(refresh_one_in(&base, &under(&ws_path), "sibling").is_none());
     }
 
     /// A workspace's list is its whole tree (issue #74 R7): sessions at its
@@ -2162,10 +2168,10 @@ mod tests {
         // relocated transcript): its own cwd's folder does not hold it.
         transcript(&folder(&ws), "moved", &s(&api));
         transcript(&folder(&ws), "outsider", &s(&other));
-        assert!(owned_transcript_in(&base, &s(&api), "moved").is_err());
-        assert!(owned_transcript_under_in(&base, &s(&ws), "moved").is_ok());
-        assert!(owned_transcript_under_in(&base, &s(&ws), "outsider").is_err());
-        delete_session_under_in(&base, &s(&ws), "moved").unwrap();
+        assert!(owned_transcript_in(&base, &exact(&s(&api)), "moved").is_err());
+        assert!(owned_transcript_in(&base, &under(&s(&ws)), "moved").is_ok());
+        assert!(owned_transcript_in(&base, &under(&s(&ws)), "outsider").is_err());
+        delete_session_in(&base, &under(&s(&ws)), "moved").unwrap();
         assert!(!folder(&ws).join("moved.jsonl").exists());
     }
 
@@ -2236,13 +2242,13 @@ mod tests {
 
         assert_eq!(ids(sessions_in(&base, &underscore, 10)), ["mine"]);
         assert_eq!(ids(sessions_in(&base, &dash, 10)), ["theirs"]);
-        assert!(refresh_one_in(&base, &underscore, "mine").is_some());
-        assert!(refresh_one_in(&base, &underscore, "theirs").is_none());
+        assert!(refresh_one_in(&base, &exact(&underscore), "mine").is_some());
+        assert!(refresh_one_in(&base, &exact(&underscore), "theirs").is_none());
 
         // Deleting is permanent, so it re-checks the file, not the list.
-        assert!(delete_session_in(&base, &underscore, "theirs").is_err());
+        assert!(delete_session_in(&base, &exact(&underscore), "theirs").is_err());
         assert!(shared.join("theirs.jsonl").exists());
-        delete_session_in(&base, &underscore, "mine").unwrap();
+        delete_session_in(&base, &exact(&underscore), "mine").unwrap();
         assert!(!shared.join("mine.jsonl").exists());
     }
 
@@ -2398,9 +2404,9 @@ mod tests {
         assert_eq!(ids(sessions_in(&base, &a, 10)), ["a1", "a_old"]);
         assert_eq!(ids(sessions_in(&base, &b, 10)), ["b1", "b_old"]);
         // Found in a borrowed folder, not only listed from it.
-        assert!(refresh_one_in(&base, &a, "a_old").is_some());
-        assert!(refresh_one_in(&base, &a, "b_old").is_none());
-        assert!(delete_session_in(&base, &a, "b_old").is_err());
+        assert!(refresh_one_in(&base, &exact(&a), "a_old").is_some());
+        assert!(refresh_one_in(&base, &exact(&a), "b_old").is_none());
+        assert!(delete_session_in(&base, &exact(&a), "b_old").is_err());
 
         let renamed = long.join("renamed");
         std::fs::rename(&a, &renamed).unwrap();
@@ -2452,7 +2458,7 @@ mod tests {
         assert_eq!(ids(sessions_in(&base, &underscore, 10)), ["mine", "theirs"]);
         std::fs::create_dir(&dash).unwrap();
         assert_eq!(ids(sessions_in(&base, &underscore, 10)), ["mine"]);
-        assert!(refresh_one_in(&base, &underscore, "theirs").is_none());
+        assert!(refresh_one_in(&base, &exact(&underscore), "theirs").is_none());
         std::fs::remove_dir(&dash).unwrap();
         assert_eq!(ids(sessions_in(&base, &underscore, 10)), ["mine", "theirs"]);
     }
