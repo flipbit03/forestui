@@ -50,9 +50,8 @@ pub fn count_line(count: usize) -> String {
 
 impl App {
     pub(super) fn fold_workspace_scan_failed(&mut self, id: Uuid) {
-        self.workspace_scans_in_flight.remove(&id);
         // A change asked for since still gets its look.
-        if self.workspace_rescan.remove(&id) {
+        if self.scans.workspaces.finish(&id) {
             self.scan_workspace(id);
         }
     }
@@ -123,8 +122,7 @@ impl App {
         let Some(workspace) = self.state.find_workspace(id) else {
             return;
         };
-        if !self.workspace_scans_in_flight.insert(id) {
-            self.workspace_rescan.insert(id);
+        if !self.scans.workspaces.request(&id) {
             return;
         }
         let path = crate::util::expanduser(&workspace.path);
@@ -150,9 +148,8 @@ impl App {
     /// Fold a workspace scan: hide a workspace whose folder went away, show
     /// one that came back, and keep its child list current.
     pub(super) fn fold_workspace_scanned(&mut self, id: Uuid, children: Option<Vec<String>>) {
-        self.workspace_scans_in_flight.remove(&id);
+        let owed = self.scans.workspaces.finish(&id);
         if self.state.find_workspace(id).is_none() {
-            self.workspace_rescan.remove(&id);
             return;
         }
         // The folder changed again while this scan ran: look once more. A
@@ -161,7 +158,7 @@ impl App {
         // the selection — but a listing is: it is never worse than the one
         // on screen, and a workspace whose children keep changing must not
         // sit at "Scanning…" for ever.
-        if self.workspace_rescan.remove(&id) {
+        if owed {
             self.scan_workspace(id);
             if children.is_none() {
                 return;
@@ -1256,22 +1253,22 @@ mod tests {
     async fn transcript_changes_are_throttled() {
         let (_dir, mut app, _, _) = with_workspace();
         let path = app.state.selected_path().unwrap();
-        app.sessions_in_flight.clear();
+        app.scans.sessions.forget_running();
         app.transcript_changed();
         assert!(
-            app.sessions_in_flight.contains(&path),
+            app.scans.sessions.is_running(&path),
             "the first runs at once"
         );
-        app.sessions_in_flight.clear();
+        app.scans.sessions.forget_running();
         app.transcript_changed();
         app.transcript_changed();
-        assert!(app.sessions_in_flight.is_empty(), "inside the gap it waits");
+        assert!(app.scans.sessions.is_idle(), "inside the gap it waits");
         app.watch_tick();
-        assert!(app.sessions_in_flight.is_empty(), "not owed yet");
+        assert!(app.scans.sessions.is_idle(), "not owed yet");
         app.watch.sessions_due = Some(std::time::Instant::now());
         app.watch_tick();
         assert!(
-            app.sessions_in_flight.contains(&path),
+            app.scans.sessions.is_running(&path),
             "the trailing scan runs"
         );
         assert!(app.watch.sessions_due.is_none());
@@ -1315,8 +1312,8 @@ mod tests {
     #[tokio::test]
     async fn a_superseded_missing_result_hides_nothing() {
         let (_dir, mut app, id, _) = with_workspace();
-        app.workspace_scans_in_flight.insert(id);
-        app.workspace_rescan.insert(id);
+        assert!(app.scans.workspaces.request(&id));
+        app.scans.workspaces.defer(&id);
         app.fold_workspace_scanned(id, None);
         assert!(!app.state.hidden_workspaces.contains(&id));
         assert_eq!(
@@ -1324,10 +1321,7 @@ mod tests {
             Selection::Workspace(id),
             "selection kept"
         );
-        assert!(
-            app.workspace_scans_in_flight.contains(&id),
-            "the newer scan runs"
-        );
+        assert!(app.scans.workspaces.is_running(&id), "the newer scan runs");
     }
 
     /// Where exits cannot be watched, the tick re-checks liveness while a
@@ -1347,16 +1341,16 @@ mod tests {
         // The first tick also notes the heartbeat folder's mtime; only the
         // ticks after it can show what the liveness re-check does.
         app.agents_tick();
-        app.live_scan_in_flight = false;
+        app.scans.live.forget_running();
         app.agents_tick();
         assert!(
-            !app.live_scan_in_flight,
+            !app.scans.live.is_running(&()),
             "where exits are watched, nothing re-checks on a clock"
         );
         app.exits_unwatched = true;
         app.agents_tick();
         assert!(
-            app.live_scan_in_flight,
+            app.scans.live.is_running(&()),
             "where they are not, a working agent elsewhere is re-checked"
         );
     }
@@ -1556,14 +1550,14 @@ mod tests {
     async fn a_listing_is_applied_even_with_a_newer_scan_queued() {
         let (_dir, mut app, id, _) = with_workspace();
         app.workspace_children.remove(&id);
-        app.workspace_rescan.insert(id);
+        app.scans.workspaces.defer(&id);
         app.fold_workspace_scanned(id, Some(vec!["api".into()]));
         assert_eq!(
             app.workspace_children.get(&id),
             Some(&vec!["api".to_string()])
         );
         assert!(
-            app.workspace_scans_in_flight.contains(&id),
+            app.scans.workspaces.is_running(&id),
             "the newer scan runs too"
         );
     }
@@ -1572,10 +1566,10 @@ mod tests {
     #[tokio::test]
     async fn a_failed_check_is_not_a_missing_folder() {
         let (_dir, mut app, id, _) = with_workspace();
-        app.workspace_scans_in_flight.insert(id);
+        assert!(app.scans.workspaces.request(&id));
         app.handle_event(crate::event::AppEvent::WorkspaceScanFailed { id });
         assert!(!app.state.hidden_workspaces.contains(&id));
-        assert!(!app.workspace_scans_in_flight.contains(&id));
+        assert!(!app.scans.workspaces.is_running(&id));
         assert_eq!(app.state.selection, Selection::Workspace(id));
     }
 
@@ -1632,21 +1626,18 @@ mod tests {
         use ratatui::crossterm::event::Event;
         let (_dir, mut app, id, _) = with_workspace();
         app.handle_event(crate::event::AppEvent::Term(Event::FocusGained));
-        app.workspace_scans_in_flight.clear();
+        app.scans.workspaces.forget_running();
         app.handle_event(crate::event::AppEvent::Term(Event::FocusGained));
         assert!(
-            !app.workspace_scans_in_flight.contains(&id),
+            !app.scans.workspaces.is_running(&id),
             "a second return shares it"
         );
         app.run_binding('r');
-        assert!(
-            app.workspace_scans_in_flight.contains(&id),
-            "r always reconciles"
-        );
-        app.workspace_scans_in_flight.clear();
+        assert!(app.scans.workspaces.is_running(&id), "r always reconciles");
+        app.scans.workspaces.forget_running();
         app.handle_event(crate::event::AppEvent::FsLost(None));
         assert!(
-            app.workspace_scans_in_flight.contains(&id),
+            app.scans.workspaces.is_running(&id),
             "lost events always do"
         );
     }
@@ -1654,11 +1645,11 @@ mod tests {
     #[tokio::test]
     async fn focus_return_rescans_workspaces() {
         let (_dir, mut app, id, _) = with_workspace();
-        app.workspace_scans_in_flight.clear();
+        app.scans.workspaces.forget_running();
         app.handle_event(crate::event::AppEvent::Term(
             ratatui::crossterm::event::Event::FocusGained,
         ));
-        assert!(app.workspace_scans_in_flight.contains(&id));
+        assert!(app.scans.workspaces.is_running(&id));
     }
 
     /// Issue #74 D21: a watcher that cannot start, or cannot watch a folder,
@@ -1678,11 +1669,11 @@ mod tests {
     #[tokio::test]
     async fn lost_events_reconcile_everything() {
         let (_dir, mut app, id, _) = with_workspace();
-        app.workspace_scans_in_flight.clear();
-        app.worktree_scans_in_flight.clear();
+        app.scans.workspaces.forget_running();
+        app.scans.worktrees.forget_running();
         app.handle_event(crate::event::AppEvent::FsLost(None));
-        assert!(app.workspace_scans_in_flight.contains(&id));
-        assert!(!app.worktree_scans_in_flight.is_empty());
+        assert!(app.scans.workspaces.is_running(&id));
+        assert!(!app.scans.worktrees.is_idle());
     }
 
     /// A file written in a workspace's root costs nothing; a folder coming or
@@ -1691,27 +1682,24 @@ mod tests {
     async fn only_folders_in_a_workspace_root_rescan_it() {
         let (_dir, mut app, id, root) = with_workspace();
         std::fs::write(root.join("build.log"), "x").unwrap();
-        app.workspace_scans_in_flight.clear();
+        app.scans.workspaces.forget_running();
         app.fold_fs(vec![root.join("build.log")]);
-        assert!(
-            !app.workspace_scans_in_flight.contains(&id),
-            "a file rescanned"
-        );
+        assert!(!app.scans.workspaces.is_running(&id), "a file rescanned");
         std::fs::create_dir(root.join("infra")).unwrap();
         app.fold_fs(vec![root.join("infra")]);
-        assert!(app.workspace_scans_in_flight.contains(&id));
+        assert!(app.scans.workspaces.is_running(&id));
         // A removed entry rescans only if it was known to be a folder: a
         // listed repository, say — not a temp file renamed away.
-        app.workspace_scans_in_flight.clear();
+        app.scans.workspaces.forget_running();
         app.fold_fs(vec![root.join("tmp-123")]);
         assert!(
-            !app.workspace_scans_in_flight.contains(&id),
+            !app.scans.workspaces.is_running(&id),
             "a gone file rescanned"
         );
         std::fs::remove_dir_all(root.join("api")).unwrap();
         app.fold_fs(vec![root.join("api")]);
         assert!(
-            app.workspace_scans_in_flight.contains(&id),
+            app.scans.workspaces.is_running(&id),
             "a removed repository rescans"
         );
     }

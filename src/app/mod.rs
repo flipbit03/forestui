@@ -12,6 +12,7 @@ pub mod detail;
 mod keys;
 mod mouse;
 mod pane;
+mod scan_queue;
 mod sessions;
 mod sidebar;
 mod startup;
@@ -22,6 +23,7 @@ mod worktrees;
 pub use detail::{Action, DetailItem, Field};
 pub use keys::bindings_for;
 pub use mouse::{Direction, Hit, HitTarget, ModalClick, ScrollbarGeom};
+use scan_queue::ScanQueue;
 pub use sidebar::SidebarRow;
 
 use crate::event::{AppEvent, DetailMeta, EventTx, Severity};
@@ -63,6 +65,20 @@ pub struct Notification {
     pub created: Instant,
 }
 
+/// Every kind of background scan, each at most one at a time per target.
+#[derive(Debug, Default)]
+struct Scans {
+    /// The sessions of a folder, by its path.
+    sessions: ScanQueue<String>,
+    /// `git worktree list`, by repository. These also wait while forestui
+    /// itself is creating a worktree there (`App::creates_in_flight`).
+    worktrees: ScanQueue<Uuid>,
+    /// A workspace's folder.
+    workspaces: ScanQueue<Uuid>,
+    /// Where every Claude session on the machine runs.
+    live: ScanQueue<()>,
+}
+
 pub struct App {
     pub state: AppState,
     pub settings: Settings,
@@ -92,24 +108,18 @@ pub struct App {
     pub spinner_index: usize,
     pub last_issue_refresh: Instant,
     pub should_quit: bool,
-    /// Paths with an issue fetch / session scan already running. Selection
-    /// changes arrive far faster than the subprocess chains behind these
-    /// panels; without the guard, bouncing across the sidebar stacks
-    /// concurrent duplicate fetches for identical results.
+    /// The background scans running and owed.
+    scans: Scans,
+    /// Repositories with an issue fetch already running. Selection changes
+    /// arrive far faster than the subprocess chain behind the panel; without
+    /// the guard, bouncing across the sidebar stacks concurrent duplicate
+    /// fetches for identical results.
     issues_in_flight: std::collections::HashSet<String>,
-    sessions_in_flight: std::collections::HashSet<String>,
     /// Each workspace's child repositories from its last scan (issue #74
     /// D12); absent while the first scan runs.
     pub workspace_children: std::collections::HashMap<Uuid, Vec<String>>,
-    /// Workspaces with a folder scan already running.
-    workspace_scans_in_flight: std::collections::HashSet<Uuid>,
-    /// Scans asked for while one for the same target was already running.
-    /// Nothing re-checks on a timer any more, so a change that lands mid-scan
-    /// must queue one more scan rather than be dropped by the in-flight guard
-    /// — the last event of a burst would otherwise be lost for good.
-    sessions_rescan: std::collections::HashSet<String>,
     /// forestui's own worktree creates still running, per repository. Their
-    /// scans wait (queued in `worktree_rescan`) until the create has folded.
+    /// scans wait (deferred in `scans`) until the create has folded.
     pub(super) creates_in_flight: std::collections::HashMap<Uuid, usize>,
     /// Sessions whose Resume was checked or started and whose new Claude the
     /// live map does not show yet. A second Resume of one of them is ignored:
@@ -128,8 +138,6 @@ pub struct App {
     pub(super) resume_checks: std::collections::HashSet<String>,
     /// When the legacy-tmux liveness check last ran; see `LEGACY_LIVE_SCAN`.
     last_legacy_live_scan: Option<Instant>,
-    worktree_rescan: std::collections::HashSet<Uuid>,
-    workspace_rescan: std::collections::HashSet<Uuid>,
     /// For the selected workspace: its resolved root, and the listed
     /// sessions whose folder no longer exists — worked out when the list
     /// changes, never while drawing, which must not touch the disk.
@@ -141,9 +149,6 @@ pub struct App {
     pub missing_homes: std::collections::HashSet<String>,
     /// The filesystem watcher and what it watches (`app/watch.rs`).
     pub(crate) watch: watch::WatchState,
-    /// Repositories with a `git worktree list` scan already running — the same
-    /// duplicate-work guard as above, keyed by repository.
-    worktree_scans_in_flight: std::collections::HashSet<Uuid>,
     /// Session ids being re-read right now. Each one draws a spinner on its own
     /// card, so a slow transcript is visibly working rather than silently old.
     pub sessions_refreshing: std::collections::HashSet<String>,
@@ -151,8 +156,6 @@ pub struct App {
     /// stamped tmux window or, via the plugin's heartbeat, anywhere else on
     /// the machine. A card whose id is here has a running Claude somewhere.
     pub live_sessions: std::collections::HashMap<String, crate::services::live::LiveSession>,
-    /// One live scan at a time — it shells out to tmux once per sweep.
-    live_scan_in_flight: bool,
     /// One exit watch per live claude process (`services/pid_watch.rs`):
     /// its exit — a crash and `kill -9` included — is a live scan at once.
     /// Each carries the watch's own number, so a late exit of a watch that
@@ -299,26 +302,20 @@ impl App {
             spinner_index: 0,
             last_issue_refresh: Instant::now(),
             should_quit: false,
+            scans: Scans::default(),
             issues_in_flight: std::collections::HashSet::new(),
-            sessions_in_flight: std::collections::HashSet::new(),
-            worktree_scans_in_flight: std::collections::HashSet::new(),
             workspace_children: std::collections::HashMap::new(),
-            workspace_scans_in_flight: std::collections::HashSet::new(),
-            sessions_rescan: std::collections::HashSet::new(),
             creates_in_flight: std::collections::HashMap::new(),
             resumes_in_flight: std::collections::HashMap::new(),
             resume_stale_windows: std::collections::HashMap::new(),
             resume_checks: std::collections::HashSet::new(),
             last_legacy_live_scan: None,
-            worktree_rescan: std::collections::HashSet::new(),
-            workspace_rescan: std::collections::HashSet::new(),
             workspace_root: None,
             workspace_worktree_labels: Vec::new(),
             missing_homes: std::collections::HashSet::new(),
             watch: watch::WatchState::default(),
             sessions_refreshing: std::collections::HashSet::new(),
             live_sessions: std::collections::HashMap::new(),
-            live_scan_in_flight: false,
             exit_watches: std::collections::HashMap::new(),
             exit_watch_seq: 0,
             exits_unwatched: false,
@@ -816,17 +813,17 @@ mod tests {
             ratatui::crossterm::event::Event::FocusGained,
         ));
         assert!(
-            !app.worktree_scans_in_flight.is_empty(),
+            !app.scans.worktrees.is_idle(),
             "focus return did not start a scan"
         );
 
         // No periodic sweep any more: git's admin folders are watched.
-        app.worktree_scans_in_flight.clear();
+        app.scans.worktrees.forget_running();
         for _ in 0..400 {
             app.handle_event(AppEvent::Tick);
         }
         assert!(
-            app.worktree_scans_in_flight.is_empty(),
+            app.scans.worktrees.is_idle(),
             "the tick must not sweep worktrees"
         );
     }

@@ -14,8 +14,7 @@ impl App {
     pub(super) fn scan_sessions(&mut self, path: &str) {
         // One scan per path at a time: bouncing across the sidebar must not
         // stack duplicate directory walks for content the cache already shows.
-        if !self.sessions_in_flight.insert(path.to_string()) {
-            self.sessions_rescan.insert(path.to_string());
+        if !self.scans.sessions.request(&path.to_string()) {
             return;
         }
         let tx = self.tx.clone();
@@ -58,12 +57,12 @@ impl App {
     }
 
     /// Ask where every Claude session is running — stamped tmux windows plus
-    /// plugin heartbeats — off the loop.
-    pub(super) fn scan_live_sessions(&mut self) {
-        if self.live_scan_in_flight {
+    /// plugin heartbeats — off the loop: now, or right after the scan already
+    /// running, whose picture may miss what prompted this.
+    pub(super) fn request_live_scan(&mut self) {
+        if !self.scans.live.request(&()) {
             return;
         }
-        self.live_scan_in_flight = true;
         // A real scan reads the machine's processes and sweeps stale
         // heartbeats in the real home: unit tests fold scans by hand.
         if cfg!(test) {
@@ -144,17 +143,12 @@ impl App {
     /// that ask whether something started one.
     #[cfg(test)]
     pub(super) fn live_scan_in_flight_for_test(&mut self, reset: bool) -> bool {
-        std::mem::replace(&mut self.live_scan_in_flight, reset)
-    }
-
-    /// A live scan now, or right after the one already running — a heartbeat
-    /// written mid-scan must not be lost to the in-flight guard.
-    pub(super) fn request_live_scan(&mut self) {
-        if self.live_scan_in_flight {
-            self.agents.rescan = true;
-        } else {
-            self.scan_live_sessions();
+        let running = self.scans.live.is_running(&());
+        self.scans.live.forget_running();
+        if reset {
+            let _ = self.scans.live.request(&());
         }
+        running
     }
 
     /// Which session card the focused detail control belongs to, if any.
@@ -321,9 +315,9 @@ impl App {
 
     pub(super) fn fold_sessions(&mut self, path: String, sessions: Option<Vec<ClaudeSession>>) {
         // Release the guard even for a result the checks below drop.
-        self.sessions_in_flight.remove(&path);
+        let owed = self.scans.sessions.finish(&path);
         // Something changed while this scan ran: look once more.
-        if self.sessions_rescan.remove(&path) && path == self.meta.path {
+        if owed && path == self.meta.path {
             self.scan_sessions(&path);
         }
         // A failed scan (None) keeps whatever the cache painted; an
@@ -345,11 +339,11 @@ impl App {
     }
 
     pub(super) fn fold_live_sessions(&mut self, sessions: Option<Vec<LiveSession>>) {
-        self.live_scan_in_flight = false;
+        let owed = self.scans.live.finish(&());
         let Some(sessions) = sessions else {
-            // Nothing was learned; a rescan owed meanwhile still runs.
-            if std::mem::take(&mut self.agents.rescan) {
-                self.scan_live_sessions();
+            // Nothing was learned; a scan asked for meanwhile still runs.
+            if owed {
+                self.request_live_scan();
             }
             return;
         };
@@ -381,6 +375,9 @@ impl App {
             self.redraw = true;
         }
         self.agents_fold_live();
+        if owed {
+            self.request_live_scan();
+        }
         self.sync_exit_watches();
     }
 
@@ -480,7 +477,7 @@ mod tests {
         // The tick re-checks nothing: transcripts are watched (issue #74),
         // and no number of ticks starts a scan or raises a spinner.
         app.sessions_refreshing.clear();
-        app.sessions_in_flight.clear();
+        app.scans.sessions.forget_running();
         for _ in 0..200 {
             app.handle_event(AppEvent::Tick);
         }
@@ -489,7 +486,7 @@ mod tests {
             "the tick must not raise per-card spinners"
         );
         assert!(
-            app.sessions_in_flight.is_empty(),
+            app.scans.sessions.is_idle(),
             "the tick must not scan sessions; folder events do"
         );
     }
@@ -698,29 +695,29 @@ mod tests {
     async fn a_change_during_a_scan_queues_one_more() {
         let (_dir, mut app) = app_with_fixture();
         let repo_id = app.state.repositories()[0].id;
-        app.worktree_scans_in_flight.clear();
+        app.scans.worktrees.forget_running();
         app.scan_worktrees(repo_id);
         app.scan_worktrees(repo_id);
-        assert!(app.worktree_rescan.contains(&repo_id));
+        assert!(app.scans.worktrees.is_owed(&repo_id));
         app.handle_event(AppEvent::WorktreesScanned {
             repo_id,
             epoch: 0,
             listed: None,
         });
-        assert!(app.worktree_scans_in_flight.contains(&repo_id), "rescanned");
-        assert!(!app.worktree_rescan.contains(&repo_id));
+        assert!(app.scans.worktrees.is_running(&repo_id), "rescanned");
+        assert!(!app.scans.worktrees.is_owed(&repo_id));
 
         let path = app.state.selected_path().expect("a selection");
         app.meta.path = path.clone();
-        app.sessions_in_flight.clear();
+        app.scans.sessions.forget_running();
         app.scan_sessions(&path);
         app.scan_sessions(&path);
         app.handle_event(AppEvent::Sessions {
             path: path.clone(),
             sessions: None,
         });
-        assert!(app.sessions_in_flight.contains(&path), "rescanned");
-        assert!(!app.sessions_rescan.contains(&path));
+        assert!(app.scans.sessions.is_running(&path), "rescanned");
+        assert!(!app.scans.sessions.is_owed(&path));
     }
 
     #[tokio::test]

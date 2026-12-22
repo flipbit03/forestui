@@ -181,8 +181,6 @@ pub struct Agents {
     /// Bytes for forestui's own terminal (the OSC 9;4 passthrough), written
     /// by the main loop after the next frame.
     terminal_out: String,
-    /// A report landed while a scan was already running; scan again after.
-    pub(super) rescan: bool,
     /// The heartbeat directory's mtime, for the fallback that only runs while
     /// the folder watch is unavailable.
     live_dir_mtime: Option<std::time::SystemTime>,
@@ -717,9 +715,6 @@ impl App {
         self.agents_sync();
         if changed {
             self.redraw = true;
-        }
-        if std::mem::take(&mut self.agents.rescan) {
-            self.scan_live_sessions();
         }
     }
 

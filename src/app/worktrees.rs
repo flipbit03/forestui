@@ -28,10 +28,11 @@ impl App {
         let Some(repo) = self.state.find_repository(repo_id) else {
             return;
         };
-        if self.creates_in_flight.contains_key(&repo_id)
-            || !self.worktree_scans_in_flight.insert(repo_id)
-        {
-            self.worktree_rescan.insert(repo_id);
+        if self.creates_in_flight.contains_key(&repo_id) {
+            self.scans.worktrees.defer(&repo_id);
+            return;
+        }
+        if !self.scans.worktrees.request(&repo_id) {
             return;
         }
         let source = repo.source_path.clone();
@@ -127,7 +128,7 @@ impl App {
                 self.creates_in_flight.remove(&repo_id);
                 // A scan the create held back runs now, after the
                 // create's own entry (and its epoch bump) landed.
-                if self.worktree_rescan.remove(&repo_id) {
+                if self.scans.worktrees.take_owed(&repo_id) {
                     self.scan_worktrees(repo_id);
                 }
             }
@@ -174,19 +175,19 @@ impl App {
         listed: Option<Vec<git::WorktreeInfo>>,
     ) {
         // Release the guard even for a result the checks below drop.
-        self.worktree_scans_in_flight.remove(&repo_id);
+        let owed = self.scans.worktrees.finish(&repo_id);
         // A listing that lands while forestui is creating a worktree
         // in this repository may show the half-made tree: drop it and
         // list again once the create has folded. That covers a scan
         // that was already running when the create began, which the
         // hold in `scan_worktrees` cannot.
         if self.creates_in_flight.contains_key(&repo_id) {
-            self.worktree_rescan.insert(repo_id);
+            self.scans.worktrees.defer(&repo_id);
             return;
         }
         // Something changed while git ran: list once more. The epoch
         // check below still decides what this listing may change.
-        if self.worktree_rescan.remove(&repo_id) {
+        if owed {
             self.scan_worktrees(repo_id);
         }
         // A failed listing keeps state as-is: "could not list" must
@@ -739,7 +740,7 @@ mod tests {
             listed: Some(listed),
         });
         assert_eq!(before, names(&app), "nothing folded during the create");
-        assert!(app.worktree_rescan.contains(&repo_id), "re-queued");
+        assert!(app.scans.worktrees.is_owed(&repo_id), "re-queued");
     }
 
     /// The hold is released however the create task ends — a panic
@@ -769,17 +770,14 @@ mod tests {
     async fn scans_wait_for_a_create_to_fold() {
         let (_dir, mut app) = app_with_fixture();
         let repo_id = app.state.repositories()[0].id;
-        app.worktree_scans_in_flight.clear();
+        app.scans.worktrees.forget_running();
         app.creates_in_flight.insert(repo_id, 1);
         app.scan_worktrees(repo_id);
-        assert!(!app.worktree_scans_in_flight.contains(&repo_id), "held");
-        assert!(app.worktree_rescan.contains(&repo_id), "and queued");
+        assert!(!app.scans.worktrees.is_running(&repo_id), "held");
+        assert!(app.scans.worktrees.is_owed(&repo_id), "and queued");
         app.handle_event(AppEvent::WorktreeCreateEnded { repo_id });
         assert!(app.creates_in_flight.is_empty());
-        assert!(
-            app.worktree_scans_in_flight.contains(&repo_id),
-            "runs after"
-        );
+        assert!(app.scans.worktrees.is_running(&repo_id), "runs after");
     }
 
     /// When a scan corrects the branch of the worktree on screen, the rename
