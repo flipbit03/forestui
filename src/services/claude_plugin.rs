@@ -10,7 +10,6 @@
 //! enable|disable`), which is why nothing here edits `enabledPlugins`.
 
 use crate::util;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 pub const PLUGIN_NAME: &str = "forestui-integration";
@@ -36,13 +35,15 @@ const ASSETS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The list of events that call the scripts.
+const HOOKS: &str = "hooks/hooks.json";
+
 /// The files that have to be executable — Claude runs them as commands.
 const EXECUTABLES: &[&str] = &["hooks/tmux-title.sh", "hooks/heartbeat.sh"];
 
 /// Bumped whenever a shipped file changes, so an install by an older forestui
-/// is recognised as old rather than reported as the user having edited it.
-/// Skipping the bump also makes two builds with different bytes overwrite each
-/// other's install on every start: each sees the other's files as drifted.
+/// is recognised as old. Skipping the bump makes two builds with different
+/// bytes overwrite each other's install on every start.
 const SHIPPED_VERSION: &str = "8";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,16 +51,13 @@ pub enum Status {
     NotInstalled,
     /// Every shipped file is present and byte-identical to this build's copy.
     Installed,
-    /// An older forestui installed this. Upgrading is not overwriting the
-    /// user's work, so it needs no confirmation — which is the whole reason
-    /// this is a separate state from drift.
+    /// An older forestui installed this.
     Outdated {
         installed: String,
     },
-    /// Installed at this build's version, but these files differ from what it
-    /// ships: a hand edit, or a source build's copy. `auto_action` puts the
-    /// shipped files back at startup; keeping an edit means uninstalling.
-    Drifted(Vec<String>),
+    /// This build's version, but not its files: one is missing or holds
+    /// something else. The files are forestui's own, so it puts them back.
+    Damaged,
     /// A *newer* forestui installed this — the user is running two builds,
     /// say a branch beside a release. Not outdated: "upgrading" from here
     /// would install the older hooks over the newer ones. Left alone unless
@@ -77,7 +75,7 @@ impl Status {
             Status::Outdated { installed } => {
                 format!("Installed at version {installed}, this build ships {SHIPPED_VERSION}")
             }
-            Status::Drifted(files) => format!("Installed, {} file(s) modified", files.len()),
+            Status::Damaged => "Needs reinstalling".to_string(),
             Status::Newer { installed } => {
                 format!(
                     "Installed at version {installed}, newer than this build's {SHIPPED_VERSION}"
@@ -107,8 +105,8 @@ pub const AUTO_INSTALL_ENV: &str = "FORESTUI_PLUGIN_AUTO_INSTALL";
 /// - a source build: never, unless [`AUTO_INSTALL_ENV`] opts it in — a
 ///   `cargo run` in a checkout must not rewrite the user's real install;
 /// - not installed: install, unless the user uninstalled it (`opted_out`);
-/// - an older forestui's install, or files that differ from this build's:
-///   update — a hand edit is overwritten;
+/// - an older forestui's install, or files that are not this build's:
+///   update;
 /// - current, or installed by a *newer* forestui: leave it. Two builds side
 ///   by side must not take turns overwriting each other.
 pub fn auto_action(
@@ -124,7 +122,7 @@ pub fn auto_action(
     match status {
         Status::NotInstalled if opted_out => AutoAction::Nothing,
         Status::NotInstalled => AutoAction::Install,
-        Status::Outdated { .. } | Status::Drifted(_) => AutoAction::Update,
+        Status::Outdated { .. } | Status::Damaged => AutoAction::Update,
         Status::Installed | Status::Newer { .. } => AutoAction::Nothing,
     }
 }
@@ -226,21 +224,40 @@ pub fn auto_install() -> Result<Option<String>, String> {
                 .to_string()
         }
         AutoAction::Update => {
+            // Asked before the files it is about are replaced.
+            let restart = needs_restart(&plugin_dir());
             install(true)?;
-            match status {
-                Status::Drifted(files) => format!(
-                    "Claude integration: your edits to {} were replaced with this \
-                     build's files — restart running Claude sessions to pick them up",
-                    files.join(", ")
-                ),
-                _ => format!(
-                    "Claude integration updated to version {SHIPPED_VERSION} — restart \
-                     running Claude sessions to pick it up"
-                ),
-            }
+            update_message(&status, restart)
         }
     };
     Ok(Some(message))
+}
+
+/// Whether replacing the install in `dir` leaves running Claudes behind. They
+/// run the scripts from disk, so a new one counts from the next turn on; but
+/// the list of events that call them is read once, when a session starts.
+fn needs_restart(dir: &Path) -> bool {
+    let events = |raw: &str| serde_json::from_str::<serde_json::Value>(raw).ok();
+    let shipped = ASSETS
+        .iter()
+        .find(|(rel, _)| *rel == HOOKS)
+        .and_then(|(_, contents)| events(contents));
+    let installed = std::fs::read_to_string(dir.join(HOOKS))
+        .ok()
+        .and_then(|raw| events(&raw));
+    installed != shipped
+}
+
+fn update_message(was: &Status, restart: bool) -> String {
+    let done = match was {
+        Status::Damaged => "Claude integration repaired".to_string(),
+        _ => format!("Claude integration upgraded (to v{SHIPPED_VERSION})"),
+    };
+    if restart {
+        format!("{done}, restart running Claudes to get all of it")
+    } else {
+        done
+    }
 }
 
 /// Where Claude Code keeps its configuration. `CLAUDE_CONFIG_DIR` wins so that
@@ -274,20 +291,13 @@ pub fn status_in(dir: &Path) -> Status {
         return Status::Outdated { installed };
     }
 
-    let drifted: Vec<String> = ASSETS
-        .iter()
-        .filter(|(rel, shipped)| {
-            std::fs::read_to_string(dir.join(rel))
-                .map(|found| digest(&found) != digest(shipped))
-                .unwrap_or(true)
-        })
-        .map(|(rel, _)| (*rel).to_string())
-        .collect();
-
-    if drifted.is_empty() {
+    let intact = ASSETS.iter().all(|(rel, shipped)| {
+        std::fs::read(dir.join(rel)).is_ok_and(|found| found == shipped.as_bytes())
+    });
+    if intact {
         Status::Installed
     } else {
-        Status::Drifted(drifted)
+        Status::Damaged
     }
 }
 
@@ -324,25 +334,17 @@ pub fn asset_names() -> Vec<&'static str> {
     ASSETS.iter().map(|(rel, _)| *rel).collect()
 }
 
-pub fn install(overwrite_drift: bool) -> Result<(), String> {
-    install_in(&plugin_dir(), overwrite_drift)
+/// Write this build's plugin. `replace_newer` lets it take the place of one a
+/// newer forestui installed.
+pub fn install(replace_newer: bool) -> Result<(), String> {
+    install_in(&plugin_dir(), replace_newer)
 }
 
 /// Directory-scoped form of [`install`], for testing.
-pub fn install_in(dir: &Path, overwrite_drift: bool) -> Result<(), String> {
-    if let Status::Drifted(files) = status_in(dir)
-        && !overwrite_drift
-    {
-        return Err(format!(
-            "{} was modified after forestui installed it ({}). Re-install to overwrite those edits.",
-            dir.display(),
-            files.join(", ")
-        ));
-    }
-    // Installing over a newer build's hooks is a downgrade — the same
-    // "only when explicitly asked" as overwriting a hand edit.
+pub fn install_in(dir: &Path, replace_newer: bool) -> Result<(), String> {
+    // Installing over a newer build's hooks is a downgrade: only when asked.
     if let Status::Newer { installed } = status_in(dir)
-        && !overwrite_drift
+        && !replace_newer
     {
         return Err(format!(
             "{} was installed by a newer forestui (version {installed}). Re-install to replace it with this build's.",
@@ -407,12 +409,6 @@ pub fn jq_available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn digest(contents: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(contents.as_bytes());
-    hasher.finalize().into()
-}
-
 #[cfg(unix)]
 fn make_executable(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
@@ -452,10 +448,8 @@ mod tests {
         uninstall_in(&dir).expect("second uninstall");
     }
 
-    /// An install by an older forestui is not the user's work. Reporting it as
-    /// drift would make every upgrade look like something to be careful about.
     #[test]
-    fn an_older_install_is_outdated_not_drifted() {
+    fn an_older_install_is_outdated() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join(PLUGIN_NAME);
         install_in(&dir, false).unwrap();
@@ -470,7 +464,6 @@ mod tests {
             Status::Outdated { installed } => assert_eq!(installed, "1"),
             other => panic!("expected Outdated, got {other:?}"),
         }
-        // Upgrading is not clobbering, so it needs no overwrite flag.
         install_in(&dir, false).expect("an upgrade installs without confirmation");
         assert_eq!(status_in(&dir), Status::Installed);
     }
@@ -507,36 +500,74 @@ mod tests {
         assert!(is_newer("10", "9") && !is_newer("9", "10") && !is_newer("x", "1"));
     }
 
-    /// A hand-edited hook is the user's work. Reporting it and stopping is the
-    /// whole point of hashing the files.
+    /// The files are forestui's own: whatever happened to one, an install puts
+    /// it back without asking.
     #[test]
-    fn a_hand_edited_file_is_drift_and_is_not_clobbered() {
+    fn a_changed_or_missing_file_is_put_back() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join(PLUGIN_NAME);
         install_in(&dir, false).unwrap();
 
         let script = dir.join(EXECUTABLES[0]);
-        std::fs::write(&script, "#!/bin/sh\n# my own version\n").unwrap();
-
-        match status_in(&dir) {
-            Status::Drifted(files) => assert_eq!(files, vec![EXECUTABLES[0].to_string()]),
-            other => panic!("expected drift, got {other:?}"),
+        for damage in [
+            || Some("#!/bin/sh\n# something else\n"),
+            || None::<&'static str>,
+        ] {
+            match damage() {
+                Some(text) => std::fs::write(&script, text).unwrap(),
+                None => std::fs::remove_file(&script).unwrap(),
+            }
+            assert_eq!(status_in(&dir), Status::Damaged);
+            assert_eq!(
+                auto_action(&Status::Damaged, false, true, false, false),
+                AutoAction::Update
+            );
+            install_in(&dir, false).expect("no confirmation needed");
+            assert_eq!(status_in(&dir), Status::Installed);
         }
+    }
 
-        let refused = install_in(&dir, false).expect_err("install must refuse to clobber");
-        assert!(refused.contains(EXECUTABLES[0]));
-        assert!(
-            std::fs::read_to_string(&script)
-                .unwrap()
-                .contains("my own version")
+    /// A restart is mentioned only when it changes something: the scripts are
+    /// read from disk at every event, the list of events is not.
+    #[test]
+    fn an_upgrade_mentions_a_restart_only_for_new_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(PLUGIN_NAME);
+        install_in(&dir, false).unwrap();
+        let old = Status::Outdated {
+            installed: "1".into(),
+        };
+        let message = || update_message(&old, needs_restart(&dir));
+
+        std::fs::write(dir.join(EXECUTABLES[0]), "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            message(),
+            format!("Claude integration upgraded (to v{SHIPPED_VERSION})")
         );
+        let hooks = dir.join(HOOKS);
+        let same: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks).unwrap()).unwrap();
+        std::fs::write(&hooks, same.to_string()).unwrap();
+        assert!(!needs_restart(&dir), "the same events, spelled differently");
 
-        install_in(&dir, true).expect("an explicit overwrite is allowed");
-        assert_eq!(status_in(&dir), Status::Installed);
+        std::fs::write(&hooks, r#"{"hooks":{"Stop":[]}}"#).unwrap();
+        assert_eq!(
+            message(),
+            format!(
+                "Claude integration upgraded (to v{SHIPPED_VERSION}), \
+                 restart running Claudes to get all of it"
+            )
+        );
+        std::fs::remove_file(&hooks).unwrap();
+        assert!(needs_restart(&dir));
+        assert_eq!(
+            update_message(&Status::Damaged, false),
+            "Claude integration repaired"
+        );
     }
 
     /// The whole automatic-install table (issue #76): install when missing
-    /// unless opted out, update when outdated or edited, leave current and
+    /// unless opted out, update when outdated or damaged, leave current and
     /// newer installs alone — and never at all without Claude, or from a
     /// source build that was not opted in.
     #[test]
@@ -545,7 +576,6 @@ mod tests {
         let outdated = Status::Outdated {
             installed: "3".into(),
         };
-        let drifted = Status::Drifted(vec!["heartbeat.sh".into()]);
         let newer = Status::Newer {
             installed: "99".into(),
         };
@@ -554,7 +584,7 @@ mod tests {
         assert_eq!(release(&Status::NotInstalled, false), Install);
         assert_eq!(release(&Status::NotInstalled, true), Nothing, "opted out");
         assert_eq!(release(&outdated, false), Update);
-        assert_eq!(release(&drifted, false), Update);
+        assert_eq!(release(&Status::Damaged, false), Update);
         assert_eq!(release(&Status::Installed, false), Nothing);
         assert_eq!(release(&newer, false), Nothing);
 
@@ -564,7 +594,7 @@ mod tests {
             Nothing
         );
         // A source build leaves the real install alone…
-        for status in [&Status::NotInstalled, &outdated, &drifted] {
+        for status in [&Status::NotInstalled, &outdated, &Status::Damaged] {
             assert_eq!(auto_action(status, false, true, true, false), Nothing);
         }
         // …unless the sandbox opts it in.

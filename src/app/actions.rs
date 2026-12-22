@@ -78,7 +78,7 @@ impl App {
         }
     }
 
-    /// Install, upgrade, overwrite or remove the plugin, then leave the dialog
+    /// Install, upgrade or remove the plugin, then leave the dialog
     /// showing what happened.
     ///
     /// Synchronous on purpose: this writes three small files inside the user's
@@ -92,15 +92,11 @@ impl App {
                 claude_plugin::install(false)
                     .map(|()| "Sessions started from now on are named after their tab.".to_string())
             }
-            // Reinstall writes the same bytes back; overwrite is the only path
-            // that discards a hand edit, and it is only reachable from a dialog
-            // whose button says so.
             IntegrationAction::Reinstall => {
                 claude_plugin::install(false).map(|()| "Shipped files rewritten.".to_string())
             }
-            IntegrationAction::Overwrite => {
-                claude_plugin::install(true).map(|()| "Local edits replaced.".to_string())
-            }
+            IntegrationAction::Downgrade => claude_plugin::install(true)
+                .map(|()| "Replaced with this build's files.".to_string()),
             IntegrationAction::Uninstall => claude_plugin::uninstall()
                 .map(|()| "Removed. Sessions already running keep their names.".to_string()),
             IntegrationAction::Close => return,

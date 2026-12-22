@@ -64,7 +64,7 @@ pub enum ModalOutcome {
 pub enum ModalEffect {
     /// `git fetch` in the given repository, then refresh the branch list.
     Fetch(String),
-    /// Install, upgrade, overwrite or remove the Claude Code integration. The
+    /// Install, upgrade or remove the Claude Code integration. The
     /// dialog stays open and re-reads its status, so the result of the action
     /// is visible where the action was taken.
     ClaudePlugin(IntegrationAction),
@@ -74,12 +74,11 @@ pub enum ModalEffect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegrationAction {
     Install,
-    /// An older forestui installed it; upgrading is not overwriting anyone's
-    /// work, so it is offered plainly rather than as a warning.
+    /// An older forestui installed it.
     Upgrade,
     Reinstall,
-    /// The shipped files were edited by hand. Only ever reached deliberately.
-    Overwrite,
+    /// A newer forestui installed it. Only ever reached deliberately.
+    Downgrade,
     Uninstall,
     Close,
 }
@@ -90,7 +89,7 @@ impl IntegrationAction {
             IntegrationAction::Install => "Install",
             IntegrationAction::Upgrade => "Upgrade",
             IntegrationAction::Reinstall => "Reinstall",
-            IntegrationAction::Overwrite => "Overwrite my edits",
+            IntegrationAction::Downgrade => "Downgrade",
             IntegrationAction::Uninstall => "Uninstall",
             IntegrationAction::Close => "Close",
         }
@@ -99,7 +98,7 @@ impl IntegrationAction {
     pub fn is_destructive(self) -> bool {
         matches!(
             self,
-            IntegrationAction::Uninstall | IntegrationAction::Overwrite
+            IntegrationAction::Uninstall | IntegrationAction::Downgrade
         )
     }
 }

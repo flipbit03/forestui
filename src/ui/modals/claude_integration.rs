@@ -8,17 +8,12 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 
 pub(super) fn draw(frame: &mut Frame, modal: &ClaudeIntegrationModal, area: Rect, hits: &mut Hits) {
-    use crate::services::claude_plugin::{self, Status};
+    use crate::services::claude_plugin;
 
     let names = claude_plugin::asset_names();
-    let drifted = match &modal.status {
-        Status::Drifted(files) => files.len(),
-        _ => 0,
-    };
     let height = CHROME
         + 14
         + names.len() as u16
-        + drifted as u16
         + modal.message.is_some() as u16
         + if claude_plugin::jq_available() { 0 } else { 3 };
     let rect = widgets::centered_rect(WIDTH, height, area);
@@ -41,11 +36,6 @@ pub(super) fn draw(frame: &mut Frame, modal: &ClaudeIntegrationModal, area: Rect
     );
     column.gap();
     column.text(frame, modal.status.label(), theme::primary());
-    if let Status::Drifted(files) = &modal.status {
-        for file in files {
-            column.text(frame, format!("  edited: {file}"), theme::muted());
-        }
-    }
     if let Some(message) = &modal.message {
         column.text(frame, message.clone(), theme::muted());
     }
