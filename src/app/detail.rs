@@ -164,14 +164,14 @@ pub fn content(app: &App) -> Vec<DetailNode> {
 }
 
 /// The focusable items a node sequence contains, in order. Test-only: the
-/// running app consumes [`drawn`] via the `App::drawn_items` snapshot.
+/// running app consumes [`drawn`] via the `App::pane.drawn` snapshot.
 #[cfg(test)]
 pub fn items(nodes: &[DetailNode]) -> Vec<DetailItem> {
     drawn(nodes).into_iter().map(|(item, _)| item).collect()
 }
 
 /// [`items`] paired with whether each control can actually run. This is what
-/// the renderer snapshots onto `App::drawn_items`: activation resolves against
+/// the renderer snapshots onto `App::pane.drawn`: activation resolves against
 /// the frame the user saw, and a disabled control must not fire at all.
 pub fn drawn(nodes: &[DetailNode]) -> Vec<(DetailItem, bool)> {
     let mut items = Vec::new();
@@ -344,7 +344,7 @@ fn worktree(nodes: &mut Vec<DetailNode>, app: &App) {
     let branch = selected.map(|(_, w)| w.branch.as_str()).unwrap_or_default();
     let archived = selected.map(|(_, w)| w.is_archived).unwrap_or(false);
     let deleting = selected
-        .map(|(_, w)| app.removals_in_flight.contains(&w.id))
+        .map(|(_, w)| app.worktrees.is_removing(&w.id))
         .unwrap_or(false);
 
     nodes.push(DetailNode::Section("WORKTREE"));
@@ -511,7 +511,7 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
     let path = app.state.selected_path().unwrap_or_default();
     // Every card is spaced away from what precedes it — the header included.
     for (index, session) in list.iter().enumerate() {
-        let live = app.live_sessions.get(&session.id);
+        let live = app.live.sessions.get(&session.id);
         let pinned = app.state.is_pinned(&path, &session.id);
         nodes.push(DetailNode::Blank);
         // Unpadded: the card's own top and bottom blanks cost two rows per
@@ -647,7 +647,7 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
         // sits at its old turn count and then changes with no explanation.
         let count = session.message_count;
         let msgs = if count == 1 { "msg" } else { "msgs" };
-        let mut meta = if app.sessions_refreshing.contains(&session.id) {
+        let mut meta = if app.scans.cards.contains(&session.id) {
             format!(
                 "{} refreshing • {count} {msgs}",
                 SPINNER[app.spinner_index % SPINNER.len()],

@@ -887,12 +887,12 @@ mod tests {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         use ratatui::{Terminal, backend::TestBackend};
         let (_dir, mut app, _, _) = with_workspace();
-        app.sidebar_width = 60;
+        app.divider.width = 60;
         app.settings.sidebar_width = 60;
         let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
-        assert_eq!(app.sidebar_rect.width, 40, "drawn at half the body");
-        let divider = app.sidebar_rect.right() - 1;
+        assert_eq!(app.frame.sidebar.width, 40, "drawn at half the body");
+        let divider = app.frame.sidebar.right() - 1;
         let at = |kind| MouseEvent {
             kind,
             column: divider,
@@ -901,7 +901,7 @@ mod tests {
         };
         app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left)));
         app.handle_mouse(at(MouseEventKind::Up(MouseButton::Left)));
-        assert_eq!(app.sidebar_width, 60, "the choice is kept");
+        assert_eq!(app.divider.width, 60, "the choice is kept");
         assert_eq!(app.settings.sidebar_width, 60, "nothing saved");
     }
 
@@ -910,14 +910,14 @@ mod tests {
     async fn a_lost_release_never_leaves_the_divider_dragging() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         let (_dir, mut app, _, _) = with_workspace();
-        app.divider_drag = true;
+        app.divider.dragging = true;
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 80,
             row: 5,
             modifiers: KeyModifiers::NONE,
         });
-        assert!(!app.divider_drag);
+        assert!(!app.divider.dragging);
     }
 
     /// Where each card of a workspace says it ran (R7): a folder below the
@@ -1086,7 +1086,7 @@ mod tests {
         let (_dir, mut app, _, _) = with_workspace();
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
-        let divider = app.sidebar_rect.right() - 1;
+        let divider = app.frame.sidebar.right() - 1;
         let at = |kind, column| MouseEvent {
             kind,
             column,
@@ -1094,31 +1094,31 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left), divider));
-        assert!(app.divider_drag);
+        assert!(app.divider.dragging);
         app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 49));
-        assert_eq!(app.sidebar_width, 50);
+        assert_eq!(app.divider.width, 50);
         assert_eq!(app.settings.sidebar_width, 35, "not saved mid-drag");
         // Past the limits the divider holds at them.
         app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 2));
-        assert_eq!(app.sidebar_width, 20);
+        assert_eq!(app.divider.width, 20);
         app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 119));
-        assert_eq!(app.sidebar_width, 60);
+        assert_eq!(app.divider.width, 60);
         // Released anywhere — here over the detail pane — the drag ends.
         app.handle_mouse(at(MouseEventKind::Up(MouseButton::Left), 44));
-        assert!(!app.divider_drag);
-        assert_eq!(app.sidebar_width, 45);
+        assert!(!app.divider.dragging);
+        assert_eq!(app.divider.width, 45);
         assert_eq!(app.settings.sidebar_width, 45, "saved on release");
 
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
-        let divider = app.sidebar_rect.right() - 1;
+        let divider = app.frame.sidebar.right() - 1;
         assert_eq!(divider, 44);
-        app.divider_last_press = None;
+        app.divider.last_press = None;
         app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left), divider));
         app.handle_mouse(at(MouseEventKind::Up(MouseButton::Left), divider));
         app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left), divider));
-        assert_eq!(app.sidebar_width, 35, "a double-click resets");
+        assert_eq!(app.divider.width, 35, "a double-click resets");
         assert_eq!(app.settings.sidebar_width, 35);
-        assert!(!app.divider_drag);
+        assert!(!app.divider.dragging);
 
         let settings: crate::models::Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.sidebar_width, 35);
@@ -1188,7 +1188,7 @@ mod tests {
         ] {
             let mut live = LiveSession::new(id, LivePlace::Elsewhere { pid: 1 });
             live.cwd = cwd.to_string_lossy().to_string();
-            app.live_sessions.insert(id.into(), live);
+            app.live.sessions.insert(id.into(), live);
             app.agents
                 .tracker
                 .observe(id, crate::agent_status::AgentState::Working, 1, false);
@@ -1340,7 +1340,7 @@ mod tests {
         let (_dir, mut app, _, root) = with_workspace();
         let mut live = LiveSession::new("w1", LivePlace::Elsewhere { pid: 1 });
         live.cwd = root.to_string_lossy().to_string();
-        app.live_sessions.insert("w1".into(), live);
+        app.live.sessions.insert("w1".into(), live);
         app.agents
             .tracker
             .observe("w1", crate::agent_status::AgentState::Working, 1, false);
@@ -1354,7 +1354,7 @@ mod tests {
             !app.scans.live.is_running(&()),
             "where exits are watched, nothing re-checks on a clock"
         );
-        app.exits_unwatched = true;
+        app.live.exits_unwatched = true;
         app.agents_tick();
         assert!(
             app.scans.live.is_running(&()),
@@ -1395,11 +1395,11 @@ mod tests {
             ..check
         };
         let before = app.notifications.len();
-        app.resume_checks.insert("s1".into());
+        app.resumes.begin_check("s1");
         app.handle_event(crate::event::AppEvent::ResumeChecked(Box::new(gone)));
         assert!(app.modals.is_empty());
         assert!(
-            !app.resumes_in_flight.contains_key("s1") && !app.resume_checks.contains("s1"),
+            !app.resumes.is_held("s1") && !app.resumes.is_checking("s1"),
             "a resume that could not start frees the next click"
         );
         assert!(app.notifications.len() > before);
@@ -1438,9 +1438,8 @@ mod tests {
             },
         );
         live.cwd = root.to_string_lossy().to_string();
-        app.live_sessions.insert("s1".into(), live);
-        app.resumes_in_flight
-            .insert("s1".into(), std::time::Instant::now());
+        app.live.sessions.insert("s1".into(), live);
+        app.resumes.hold("s1");
         let path = app.state.selected_path().unwrap();
         assert!(app.guard_open_session(0, &path, false, None), "handled");
         assert!(app.modals.is_empty(), "no second check, no Switch offer");
@@ -1452,7 +1451,7 @@ mod tests {
         );
         // Even once the live scan has dropped the crashed session, a resume
         // already under way still holds the next click off.
-        app.live_sessions.clear();
+        app.live.sessions.clear();
         assert!(app.guard_open_session(0, &path, false, None), "still held");
         // The hold ends when the live map shows the resumed session: from
         // then on the map itself guards it (Switch to it).
@@ -1465,7 +1464,7 @@ mod tests {
                 },
             )]),
         });
-        assert!(!app.resumes_in_flight.contains_key("s1"), "hold released");
+        assert!(!app.resumes.is_held("s1"), "hold released");
     }
 
     /// A Resume whose "is it gone?" check is running ignores a second click
@@ -1489,7 +1488,7 @@ mod tests {
             cwd: Some(root.to_string_lossy().to_string()),
         }]);
         let path = app.state.selected_path().unwrap();
-        app.resume_checks.insert("s1".into());
+        app.resumes.begin_check("s1");
         app.handle_event(crate::event::AppEvent::LiveSessions {
             sessions: Some(Vec::new()),
         });
@@ -1504,10 +1503,9 @@ mod tests {
         );
 
         // The hold of a started resume, and the crashed window it replaces.
-        app.resume_checks.clear();
-        app.resumes_in_flight
-            .insert("s1".into(), std::time::Instant::now());
-        app.resume_stale_windows.insert("s1".into(), "@3".into());
+        app.resumes.end_check("s1");
+        app.resumes.hold("s1");
+        app.resumes.note_stale_place("s1", "@3".into());
         let at = |window: &str| {
             vec![LiveSession::new(
                 "s1",
@@ -1520,10 +1518,7 @@ mod tests {
         app.handle_event(crate::event::AppEvent::LiveSessions {
             sessions: Some(at("@3")),
         });
-        assert!(
-            app.resumes_in_flight.contains_key("s1"),
-            "the old window says nothing"
-        );
+        assert!(app.resumes.is_held("s1"), "the old window says nothing");
         // A check that lands now must not start a second Claude.
         let check = crate::event::ResumeCheck {
             found: Some(None),
@@ -1543,11 +1538,8 @@ mod tests {
         app.handle_event(crate::event::AppEvent::LiveSessions {
             sessions: Some(at("@9")),
         });
-        assert!(
-            !app.resumes_in_flight.contains_key("s1"),
-            "the new window ends it"
-        );
-        assert!(app.resume_stale_windows.is_empty());
+        assert!(!app.resumes.is_held("s1"), "the new window ends it");
+        assert!(!app.resumes.has_stale_places());
     }
 
     /// A listing that lands while a newer scan is queued is still applied

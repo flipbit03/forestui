@@ -142,7 +142,7 @@ impl App {
         }
         // A repository or worktree that came or went changes which row each
         // live session belongs to.
-        if !self.live_sessions.is_empty() {
+        if !self.live.sessions.is_empty() {
             self.agents_index_owners();
         }
     }

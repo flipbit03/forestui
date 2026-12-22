@@ -12,6 +12,7 @@ pub mod detail;
 mod keys;
 mod mouse;
 mod pane;
+mod resume;
 mod scan_queue;
 mod sessions;
 mod sidebar;
@@ -22,16 +23,20 @@ mod worktrees;
 
 pub use detail::{Action, DetailItem, Field};
 pub use keys::bindings_for;
-pub use mouse::{Direction, Hit, HitTarget, ModalClick, ScrollbarGeom};
+pub use mouse::{Direction, Divider, Frame, HitTarget, ModalClick, ScrollbarGeom};
+pub use pane::{Pane, RenameFields};
+use resume::Resumes;
 use scan_queue::ScanQueue;
+pub use sessions::Live;
 pub use sidebar::SidebarRow;
+use worktrees::WorktreeChanges;
 
 use crate::event::{AppEvent, DetailMeta, EventTx, Severity};
 use crate::modal::Modal;
 use crate::models::{ClaudeSession, GitHubIssue, Settings};
 use crate::services::{github, settings as settings_service};
 use crate::state::AppState;
-use crate::ui::widgets::TextInput;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -39,7 +44,7 @@ use uuid::Uuid;
 pub const NOTIFICATION_TTL: Duration = Duration::from_secs(5);
 pub const ISSUE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// The longest a session's Resume shuts out a second one; see
-/// [`App::resumes_in_flight`]. The hold normally ends sooner, the moment the
+/// [`Resumes`]. The hold normally ends sooner, the moment the
 /// live map shows the resumed session.
 pub const RESUME_GAP: Duration = Duration::from_secs(30);
 /// How often the live map is re-checked under tmux older than 3.2, which
@@ -71,24 +76,32 @@ struct Scans {
     /// The sessions of a folder, by its path.
     sessions: ScanQueue<String>,
     /// `git worktree list`, by repository. These also wait while forestui
-    /// itself is creating a worktree there (`App::creates_in_flight`).
+    /// itself is creating a worktree there ([`WorktreeChanges`]).
     worktrees: ScanQueue<Uuid>,
     /// A workspace's folder.
     workspaces: ScanQueue<Uuid>,
     /// Where every Claude session on the machine runs.
     live: ScanQueue<()>,
+    /// Repositories with an issue fetch already running, by path. Selection
+    /// changes arrive far faster than the subprocess chain behind the panel;
+    /// without the guard, bouncing across the sidebar stacks concurrent
+    /// duplicate fetches for identical results. Nothing is owed to a dropped
+    /// one: issues have their own refresh interval.
+    issues: HashSet<String>,
+    /// Session ids being re-read right now. Each one draws a spinner on its own
+    /// card, so a slow transcript is visibly working rather than silently old.
+    cards: HashSet<String>,
 }
 
 pub struct App {
     pub state: AppState,
     pub settings: Settings,
-    pub tx: EventTx,
-    pub version: String,
+    tx: EventTx,
+    version: String,
 
     pub focus: Focus,
     pub rows: Vec<SidebarRow>,
     pub sidebar_index: usize,
-    pub detail_index: usize,
 
     /// `None` while the background load is still running.
     pub sessions: Option<Vec<ClaudeSession>>,
@@ -102,140 +115,57 @@ pub struct App {
     /// it exits, so the title bar says so for as long as that is true. (A
     /// cargo install's notice comes back on the next launch too, until the
     /// user runs `cargo install` — that is still true as well.)
-    pub pending_update: Option<crate::version_check::UpdateStatus>,
+    pending_update: Option<crate::version_check::UpdateStatus>,
     pub modals: Vec<Modal>,
     pub notifications: Vec<Notification>,
-    pub spinner_index: usize,
-    pub last_issue_refresh: Instant,
+    spinner_index: usize,
+    last_issue_refresh: Instant,
     pub should_quit: bool,
     /// The background scans running and owed.
     scans: Scans,
-    /// Repositories with an issue fetch already running. Selection changes
-    /// arrive far faster than the subprocess chain behind the panel; without
-    /// the guard, bouncing across the sidebar stacks concurrent duplicate
-    /// fetches for identical results.
-    issues_in_flight: std::collections::HashSet<String>,
     /// Each workspace's child repositories from its last scan (issue #74
     /// D12); absent while the first scan runs.
-    pub workspace_children: std::collections::HashMap<Uuid, Vec<String>>,
-    /// forestui's own worktree creates still running, per repository. Their
-    /// scans wait (deferred in `scans`) until the create has folded.
-    pub(super) creates_in_flight: std::collections::HashMap<Uuid, usize>,
-    /// Sessions whose Resume was checked or started and whose new Claude the
-    /// live map does not show yet. A second Resume of one of them is ignored:
-    /// until the new Claude reports, nothing else would stop another Claude
-    /// starting on the same conversation. The hold ends when a live scan
-    /// shows the session (the normal guard takes over: Switch to it), or at
-    /// `RESUME_GAP` at the latest — a Claude that never came up frees it.
-    pub(super) resumes_in_flight: std::collections::HashMap<String, Instant>,
-    /// Where a held session was last seen before its resume (`LivePlace::
-    /// key`): a scan already in flight may still show it there, and that
-    /// sighting must not release the hold.
-    pub(super) resume_stale_windows: std::collections::HashMap<String, String>,
-    /// Sessions whose "is its Claude gone?" check is running. A second
-    /// Resume meanwhile is ignored — independently of the hold above, which
-    /// a live scan may release while the check runs.
-    pub(super) resume_checks: std::collections::HashSet<String>,
-    /// When the legacy-tmux liveness check last ran; see `LEGACY_LIVE_SCAN`.
-    last_legacy_live_scan: Option<Instant>,
+    workspace_children: HashMap<Uuid, Vec<String>>,
+    /// What forestui itself is changing about worktrees.
+    worktrees: WorktreeChanges,
+    /// The sessions being resumed.
+    resumes: Resumes,
     /// For the selected workspace: its resolved root, and the listed
     /// sessions whose folder no longer exists — worked out when the list
     /// changes, never while drawing, which must not touch the disk.
-    pub workspace_root: Option<std::path::PathBuf>,
+    workspace_root: Option<std::path::PathBuf>,
     /// The selected workspace's repository worktrees, resolved the way
     /// Claude records a `cwd`, with the label their cards carry (`api:feat`).
     /// Worked out on selection so drawing never touches the disk.
-    pub workspace_worktree_labels: Vec<(std::path::PathBuf, String)>,
-    pub missing_homes: std::collections::HashSet<String>,
+    workspace_worktree_labels: Vec<(std::path::PathBuf, String)>,
+    missing_homes: HashSet<String>,
     /// The filesystem watcher and what it watches (`app/watch.rs`).
-    pub(crate) watch: watch::WatchState,
-    /// Session ids being re-read right now. Each one draws a spinner on its own
-    /// card, so a slow transcript is visibly working rather than silently old.
-    pub sessions_refreshing: std::collections::HashSet<String>,
-    /// Where each Claude session is running, from the last live scan — a
-    /// stamped tmux window or, via the plugin's heartbeat, anywhere else on
-    /// the machine. A card whose id is here has a running Claude somewhere.
-    pub live_sessions: std::collections::HashMap<String, crate::services::live::LiveSession>,
-    /// One exit watch per live claude process (`services/pid_watch.rs`):
-    /// its exit — a crash and `kill -9` included — is a live scan at once.
-    /// Each carries the watch's own number, so a late exit of a watch that
-    /// was replaced (a reused pid) cannot drop its successor.
-    exit_watches: std::collections::HashMap<u32, (u64, tokio::task::AbortHandle)>,
-    exit_watch_seq: u64,
-    /// Exits cannot be watched here: the agent engine re-checks liveness on
-    /// a clock instead (`LIVENESS_CHECK`).
-    pub(super) exits_unwatched: bool,
+    watch: watch::WatchState,
+    /// Where every Claude session runs.
+    pub live: Live,
     /// What to call forestui's own tmux window, applied once the tmux
     /// connection is up.
     pub own_window_name: Option<String>,
     /// The agent status engine: what every Claude session is doing, and what
     /// tmux and the panes show for it (see `app/agents.rs`).
     pub agents: agents::Agents,
-    /// Per-repository worktree mutation counter; see
-    /// [`AppEvent::WorktreesScanned`]. Missing means 0 — repositories only
-    /// enter the map once something about their worktrees changes.
-    worktree_epochs: std::collections::HashMap<Uuid, u64>,
-    /// Worktrees with a directory or branch rename running. Like
-    /// [`App::removals_in_flight`], the reconcile must not act on what a
-    /// listing says about these — it may describe the half-done rename.
-    renames_in_flight: std::collections::HashSet<Uuid>,
-    /// Worktrees with a removal running in the background. Guards duplicate
-    /// removals, disables the Delete control, and holds quit until the results
-    /// are folded (an orphaned git child would remove the tree on disk after
-    /// the config was last saved).
-    pub removals_in_flight: std::collections::HashSet<Uuid>,
     /// Quit was requested while removals were in flight; honoured when the
     /// last one folds. A second request quits immediately.
-    pub quit_pending: bool,
+    quit_pending: bool,
 
-    /// Clickable regions recorded by the renderers for the current frame.
-    pub hits: Vec<Hit>,
-    /// What the pointer is currently over, so controls can light up under it.
-    pub hovered: Option<HitTarget>,
-    /// Where the pointer last reported, so the hover can be re-resolved when
-    /// the layout moves under a still pointer.
-    pub pointer: Option<(u16, u16)>,
+    /// What the last frame drew, for the mouse.
+    pub frame: Frame,
     /// Set by anything that changes what the next frame looks like. Pointer
     /// motion that does not change `hovered` leaves it alone, which is what
     /// keeps a moving mouse from repainting the app on every report.
     pub redraw: bool,
 
-    /// Where the two panes were drawn, so the wheel can be routed to whichever
-    /// one the pointer is over rather than to whichever one has focus.
-    pub sidebar_rect: ratatui::layout::Rect,
-    pub detail_rect: ratatui::layout::Rect,
-    /// Both panes together, for the divider's arithmetic.
-    pub body_rect: ratatui::layout::Rect,
-    /// The sidebar width chosen by dragging the divider (issue #74 R12),
-    /// live while a drag is under way; `settings.sidebar_width` is what was
-    /// last saved.
-    pub sidebar_width: u16,
-    /// A drag of the divider is under way.
-    pub divider_drag: bool,
-    /// The drag under way has moved the divider from where it was drawn:
-    /// only then does its release save — a plain click on it must not save
-    /// a width clamped by a narrow terminal.
-    pub divider_moved: bool,
-    /// At the press: the width drawn and the width chosen. A release with no
-    /// move puts the chosen one back, so widening the terminal later still
-    /// brings it back.
-    pub divider_grab: Option<(u16, u16)>,
-    /// When the divider was last pressed, to tell a double-click.
-    pub divider_last_press: Option<Instant>,
-
-    /// First visible line of the detail pane.
-    pub detail_scroll: u16,
-    /// Set when the cursor moves by keyboard, so the next frame scrolls the
-    /// focused control back into view. The wheel and the scrollbar deliberately
-    /// do not set it.
-    pub detail_follow_focus: bool,
-    /// The scrollbar as the last frame drew it, or `None` when the content fits.
-    pub scrollbar: Option<ScrollbarGeom>,
-    /// Rows between the top of the thumb and where the pointer grabbed it, held
-    /// for the duration of a drag so the thumb does not jump under the cursor.
-    pub scroll_drag: Option<u16>,
+    /// The border between the panes, and the sidebar width it sets.
+    pub divider: Divider,
+    /// The detail pane's cursor, scroll and last drawn controls.
+    pub pane: Pane,
     /// Repositories folded shut in the sidebar.
-    pub collapsed: std::collections::HashSet<Uuid>,
+    collapsed: HashSet<Uuid>,
     /// Whether to check for a newer release at startup; `--no-self-update`
     /// clears it.
     pub self_update: bool,
@@ -246,22 +176,10 @@ pub struct App {
     /// has to turn it off again on the way out.
     focus_events_owned: bool,
 
-    /// The detail items as the last frame drew them, each with whether it was
-    /// enabled. Activation — a click or Enter — resolves against this snapshot
-    /// rather than re-deriving the list, because a background event drained in
-    /// the same batch (issues finishing, sessions landing) can grow or shrink
-    /// the live list before the click is handled, silently remapping the index
-    /// the user aimed at onto a different control. The snapshot is what was on
-    /// screen, which is what the user acted on.
-    pub drawn_items: Vec<(DetailItem, bool)>,
-
-    pub name_input: TextInput,
-    pub branch_input: TextInput,
-    /// Worktree the rename inputs belong to, so a selection change resets them.
-    pub(crate) rename_target: Option<Uuid>,
+    pub rename: RenameFields,
     /// Issue whose modal is waiting on a branch list to finish loading.
     /// The issue a Create-WT click captured, held across the branch load.
-    pub(crate) pending_issue: Option<crate::models::GitHubIssue>,
+    pending_issue: Option<crate::models::GitHubIssue>,
 }
 
 impl App {
@@ -291,7 +209,6 @@ impl App {
             focus: Focus::Sidebar,
             rows: Vec::new(),
             sidebar_index: 0,
-            detail_index: 0,
             sessions: None,
             issues: None,
             meta: DetailMeta::default(),
@@ -303,52 +220,26 @@ impl App {
             last_issue_refresh: Instant::now(),
             should_quit: false,
             scans: Scans::default(),
-            issues_in_flight: std::collections::HashSet::new(),
-            workspace_children: std::collections::HashMap::new(),
-            creates_in_flight: std::collections::HashMap::new(),
-            resumes_in_flight: std::collections::HashMap::new(),
-            resume_stale_windows: std::collections::HashMap::new(),
-            resume_checks: std::collections::HashSet::new(),
-            last_legacy_live_scan: None,
+            workspace_children: HashMap::new(),
             workspace_root: None,
             workspace_worktree_labels: Vec::new(),
-            missing_homes: std::collections::HashSet::new(),
+            missing_homes: HashSet::new(),
             watch: watch::WatchState::default(),
-            sessions_refreshing: std::collections::HashSet::new(),
-            live_sessions: std::collections::HashMap::new(),
-            exit_watches: std::collections::HashMap::new(),
-            exit_watch_seq: 0,
-            exits_unwatched: false,
-            worktree_epochs: std::collections::HashMap::new(),
-            renames_in_flight: std::collections::HashSet::new(),
-            removals_in_flight: std::collections::HashSet::new(),
             quit_pending: false,
-            hits: Vec::new(),
-            hovered: None,
-            pointer: None,
             redraw: true,
-            sidebar_rect: ratatui::layout::Rect::default(),
-            body_rect: ratatui::layout::Rect::default(),
-            sidebar_width,
-            divider_drag: false,
-            divider_moved: false,
-            divider_grab: None,
-            divider_last_press: None,
-            detail_rect: ratatui::layout::Rect::default(),
-            detail_scroll: 0,
-            detail_follow_focus: true,
-            scrollbar: None,
-            scroll_drag: None,
-            collapsed: std::collections::HashSet::new(),
+            divider: Divider::new(sidebar_width),
+            pane: Pane::default(),
+            frame: Frame::default(),
+            rename: RenameFields::default(),
+            worktrees: WorktreeChanges::default(),
+            resumes: Resumes::default(),
+            live: Live::default(),
+            collapsed: HashSet::new(),
             self_update: true,
             input_modes: crate::terminal::InputModes::default(),
             focus_events_owned: false,
             agents: agents::Agents::default(),
             own_window_name: None,
-            drawn_items: Vec::new(),
-            name_input: TextInput::new(""),
-            branch_input: TextInput::new(""),
-            rename_target: None,
             pending_issue: None,
         };
         app.rebuild_rows();
@@ -372,7 +263,7 @@ impl App {
     /// never folded, so the saved config keeps a phantom entry. A second
     /// request forces the quit anyway.
     pub(super) fn request_quit(&mut self) {
-        if self.removals_in_flight.is_empty() || self.quit_pending {
+        if !self.worktrees.any_removing() || self.quit_pending {
             self.should_quit = true;
         } else {
             self.quit_pending = true;
@@ -437,13 +328,14 @@ impl App {
         // live map is re-checked on a slow timer as it always was.
         if crate::services::tmux_control::legacy()
             && self
-                .last_legacy_live_scan
+                .live
+                .last_legacy_scan
                 .is_none_or(|at| at.elapsed() >= LEGACY_LIVE_SCAN)
         {
-            self.last_legacy_live_scan = Some(Instant::now());
+            self.live.last_legacy_scan = Some(Instant::now());
             self.request_live_scan();
         }
-        if self.issue_spinner_visible() || !self.sessions_refreshing.is_empty() {
+        if self.issue_spinner_visible() || !self.scans.cards.is_empty() {
             self.redraw = true;
         }
 
@@ -571,7 +463,7 @@ impl App {
                 outcome,
             } => self.on_worktree_remove_result(worktree_id, outcome),
             AppEvent::WorktreeRenameAborted { worktree_id } => {
-                self.renames_in_flight.remove(&worktree_id);
+                self.worktrees.end_rename(&worktree_id);
             }
             AppEvent::ReloadDetail => self.reload_detail(),
         }
@@ -765,7 +657,7 @@ pub(crate) mod test_support {
     /// What the renderer does each frame: snapshot the drawn items that
     /// activation resolves against.
     pub fn snapshot_drawn(app: &mut App) {
-        app.drawn_items = detail::drawn(&detail::content(app));
+        app.pane.drawn = detail::drawn(&detail::content(app));
     }
 
     pub fn click(column: u16, row: u16) -> ratatui::crossterm::event::MouseEvent {

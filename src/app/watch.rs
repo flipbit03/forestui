@@ -25,7 +25,7 @@ use super::App;
 use crate::event::{AppEvent, EventTx, Severity};
 use crate::services::claude_session::{self, SessionScope};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
@@ -42,7 +42,7 @@ pub struct WatchState {
     /// Paths with a watch in place, as they were registered.
     watched: HashSet<PathBuf>,
     /// Each repository's git common dir, once resolved.
-    pub git_common: std::collections::HashMap<Uuid, PathBuf>,
+    pub git_common: HashMap<Uuid, PathBuf>,
     /// Repositories whose git common dir is being looked up right now, so a
     /// second trigger (a listing landing first, a reconcile) spawns no
     /// duplicate `git rev-parse`.
@@ -60,7 +60,7 @@ pub struct WatchState {
     /// When the last full reconcile ran, to merge near-simultaneous triggers.
     last_reconcile: Option<std::time::Instant>,
     /// The inode each watched folder had when its watch was added.
-    inodes: std::collections::HashMap<PathBuf, u64>,
+    inodes: HashMap<PathBuf, u64>,
     /// A plan is being worked out off the loop; another was asked for since
     /// (and whether either asked for a full resync).
     plan_in_flight: bool,
@@ -243,7 +243,7 @@ pub struct Plan {
     /// Each wanted folder's inode, read with the plan (off the loop): an
     /// inotify watch follows the inode, so a folder whose inode changed (or
     /// that is gone) holds a dead watch, and one with the same inode does not.
-    pub inodes: std::collections::HashMap<PathBuf, u64>,
+    pub inodes: HashMap<PathBuf, u64>,
 }
 
 /// A folder's inode, or `None` when it cannot be read.

@@ -27,7 +27,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) -> Option<HoverReveal>
     // is the thing that actually moves.
     // Lit while the pointer rests on it or drags it, so the divider reads
     // as something to grab (issue #74 R13.4).
-    let divider = if app.divider_drag || app.hovered == Some(HitTarget::Divider) {
+    let divider = if app.divider.dragging || app.frame.hovered == Some(HitTarget::Divider) {
         theme::accent()
     } else {
         theme::border()
@@ -53,7 +53,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) -> Option<HoverReveal>
         return None;
     }
 
-    let hovered = match app.hovered {
+    let hovered = match app.frame.hovered {
         Some(HitTarget::SidebarRow(index)) | Some(HitTarget::SidebarToggle(index)) => Some(index),
         _ => None,
     };

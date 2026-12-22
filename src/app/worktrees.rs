@@ -6,8 +6,93 @@ use crate::event::{AppEvent, Severity};
 use crate::modal::Modal;
 use crate::models::Worktree;
 use crate::services::git;
-use crate::ui::widgets::TextInput;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
+
+/// The changes forestui itself is making to worktrees, and the count of the
+/// ones already folded: what a `git worktree list` answer has to be held
+/// against before it may change anything.
+#[derive(Debug, Default)]
+pub(super) struct WorktreeChanges {
+    /// Per-repository mutation counter; see [`AppEvent::WorktreesScanned`].
+    /// Missing means 0 — repositories only enter the map once something about
+    /// their worktrees changes.
+    epochs: HashMap<Uuid, u64>,
+    /// Creates still running, per repository. Their scans wait (deferred in
+    /// `App::scans`) until the create has folded.
+    creates: HashMap<Uuid, usize>,
+    /// Worktrees with a directory or branch rename running. A listing may
+    /// describe the half-done rename.
+    renames: HashSet<Uuid>,
+    /// Worktrees with a removal running in the background. Guards duplicate
+    /// removals, disables the Delete control, and holds quit until the results
+    /// are folded (an orphaned git child would remove the tree on disk after
+    /// the config was last saved).
+    removals: HashSet<Uuid>,
+}
+
+impl WorktreeChanges {
+    fn epoch(&self, repo_id: Uuid) -> u64 {
+        self.epochs.get(&repo_id).copied().unwrap_or(0)
+    }
+
+    fn bump_epoch(&mut self, repo_id: Uuid) {
+        let counter = self.epochs.entry(repo_id).or_insert(0);
+        *counter = counter.wrapping_add(1);
+    }
+
+    pub fn begin_create(&mut self, repo_id: Uuid) {
+        *self.creates.entry(repo_id).or_insert(0) += 1;
+    }
+
+    fn is_creating(&self, repo_id: &Uuid) -> bool {
+        self.creates.contains_key(repo_id)
+    }
+
+    /// One create ended. `true` when it was the repository's last one.
+    fn end_create(&mut self, repo_id: Uuid) -> bool {
+        let Some(count) = self.creates.get_mut(&repo_id) else {
+            return false;
+        };
+        *count = count.saturating_sub(1);
+        if *count > 0 {
+            return false;
+        }
+        self.creates.remove(&repo_id);
+        true
+    }
+
+    pub fn begin_rename(&mut self, worktree_id: Uuid) {
+        self.renames.insert(worktree_id);
+    }
+
+    pub fn end_rename(&mut self, worktree_id: &Uuid) {
+        self.renames.remove(worktree_id);
+    }
+
+    /// `false` when the worktree is already being removed.
+    pub fn begin_removal(&mut self, worktree_id: Uuid) -> bool {
+        self.removals.insert(worktree_id)
+    }
+
+    fn end_removal(&mut self, worktree_id: &Uuid) {
+        self.removals.remove(worktree_id);
+    }
+
+    pub fn is_removing(&self, worktree_id: &Uuid) -> bool {
+        self.removals.contains(worktree_id)
+    }
+
+    pub fn any_removing(&self) -> bool {
+        !self.removals.is_empty()
+    }
+
+    /// Worktrees a listing must not judge: a rename or removal of them is
+    /// still running.
+    fn in_flight(&self) -> HashSet<Uuid> {
+        self.removals.union(&self.renames).copied().collect()
+    }
+}
 
 impl App {
     /// Reconcile every repository against `git worktree list`. One cheap git
@@ -28,7 +113,7 @@ impl App {
         let Some(repo) = self.state.find_repository(repo_id) else {
             return;
         };
-        if self.creates_in_flight.contains_key(&repo_id) {
+        if self.worktrees.is_creating(&repo_id) {
             self.scans.worktrees.defer(&repo_id);
             return;
         }
@@ -49,14 +134,13 @@ impl App {
     }
 
     pub(super) fn worktree_epoch(&self, repo_id: Uuid) -> u64 {
-        self.worktree_epochs.get(&repo_id).copied().unwrap_or(0)
+        self.worktrees.epoch(repo_id)
     }
 
     /// Record that a repository's worktrees changed, so any scan spawned
     /// before this moment is folded as stale rather than reconciled.
     pub(super) fn bump_worktree_epoch(&mut self, repo_id: Uuid) {
-        let counter = self.worktree_epochs.entry(repo_id).or_insert(0);
-        *counter = counter.wrapping_add(1);
+        self.worktrees.bump_epoch(repo_id);
     }
 
     /// Bump the epoch of whichever repository owns a worktree, for the folds
@@ -76,9 +160,9 @@ impl App {
         worktree_id: Uuid,
         outcome: Result<git::RemoveOutcome, String>,
     ) {
-        self.removals_in_flight.remove(&worktree_id);
+        self.worktrees.end_removal(&worktree_id);
         // A quit that waited on this removal can go through now.
-        if self.quit_pending && self.removals_in_flight.is_empty() {
+        if self.quit_pending && !self.worktrees.any_removing() {
             self.should_quit = true;
         }
         // The entry may have been removed by other means while git ran.
@@ -120,16 +204,10 @@ impl App {
     }
 
     pub(super) fn fold_worktree_create_ended(&mut self, repo_id: Uuid) {
-        if let Some(count) = self.creates_in_flight.get_mut(&repo_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.creates_in_flight.remove(&repo_id);
-                // A scan the create held back runs now, after the
-                // create's own entry (and its epoch bump) landed.
-                if self.scans.worktrees.take_owed(&repo_id) {
-                    self.scan_worktrees(repo_id);
-                }
-            }
+        // A scan the create held back runs now, after the create's own entry
+        // (and its epoch bump) landed.
+        if self.worktrees.end_create(repo_id) && self.scans.worktrees.take_owed(&repo_id) {
+            self.scan_worktrees(repo_id);
         }
     }
 
@@ -177,7 +255,7 @@ impl App {
         // list again once the create has folded. That covers a scan
         // that was already running when the create began, which the
         // hold in `scan_worktrees` cannot.
-        if self.creates_in_flight.contains_key(&repo_id) {
+        if self.worktrees.is_creating(&repo_id) {
             self.scans.worktrees.defer(&repo_id);
             return;
         }
@@ -207,11 +285,7 @@ impl App {
         }
         // Mutations still in flight are not the listing's to judge
         // either way; their own fold lands the truth.
-        let protected: std::collections::HashSet<Uuid> = self
-            .removals_in_flight
-            .union(&self.renames_in_flight)
-            .copied()
-            .collect();
+        let protected = self.worktrees.in_flight();
         let selected = self.state.selection;
         let Some(outcome) = self.state.reconcile_worktrees(repo_id, &listed, &protected) else {
             return;
@@ -248,16 +322,14 @@ impl App {
             self.watch_sync();
         }
         if self.state.selection != selected {
-            self.rename_target = None;
+            self.rename.target = None;
             self.reload_detail();
         } else if selected
             .worktree_id()
             .is_some_and(|id| outcome.branch_updated.contains(&id))
             && let Some((_, worktree)) = self.state.selected_worktree()
         {
-            self.rename_target = Some(worktree.id);
-            self.name_input = TextInput::new(worktree.name.clone());
-            self.branch_input = TextInput::new(worktree.branch.clone());
+            self.rename.seed(worktree);
         }
         let mut parts: Vec<String> = Vec::new();
         match outcome.added.as_slice() {
@@ -282,7 +354,7 @@ impl App {
     }
 
     pub(super) fn fold_worktree_renamed(&mut self, worktree_id: Uuid, name: String, path: String) {
-        self.renames_in_flight.remove(&worktree_id);
+        self.worktrees.end_rename(&worktree_id);
         self.bump_worktree_epoch_for(worktree_id);
         self.state.update_worktree(worktree_id, |worktree| {
             worktree.name = name;
@@ -293,17 +365,17 @@ impl App {
         // showed — the pre-rename name, if the user navigated away and
         // back while the task ran. Pressing Enter would then rename the
         // worktree straight back.
-        self.rename_target = None;
+        self.rename.target = None;
         self.refresh_sidebar_and_detail();
         self.report_save_error();
     }
 
     pub(super) fn fold_worktree_branch_renamed(&mut self, worktree_id: Uuid, branch: String) {
-        self.renames_in_flight.remove(&worktree_id);
+        self.worktrees.end_rename(&worktree_id);
         self.bump_worktree_epoch_for(worktree_id);
         self.state
             .update_worktree(worktree_id, |worktree| worktree.branch = branch);
-        self.rename_target = None;
+        self.rename.target = None;
         self.refresh_sidebar_and_detail();
         self.report_save_error();
     }
@@ -323,14 +395,14 @@ mod tests {
         // Select the first worktree, which seeds the rename fields from it.
         app.handle_key(key(KeyCode::Down));
         let worktree_id = app.state.selection.worktree_id().expect("a worktree");
-        let old_name = app.name_input.value().to_string();
+        let old_name = app.rename.name.value().to_string();
 
         // The rename runs off the event loop now, and the user is free to move
         // around while it does. Coming back re-seeds the field from the state
         // as it still is — the old name.
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Up));
-        assert_eq!(app.name_input.value(), old_name);
+        assert_eq!(app.rename.name.value(), old_name);
 
         // Now the task lands.
         app.handle_event(AppEvent::WorktreeRenamed {
@@ -340,7 +412,7 @@ mod tests {
         });
 
         assert_eq!(
-            app.name_input.value(),
+            app.rename.name.value(),
             "renamed",
             "the field still holds the pre-rename name; pressing Enter would rename it back"
         );
@@ -387,7 +459,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('y')));
         assert!(app.modals.is_empty());
         // The forced removal is now in flight; the entry waits for the fold.
-        assert!(app.removals_in_flight.contains(&worktree_id));
+        assert!(app.worktrees.is_removing(&worktree_id));
         assert!(app.state.find_worktree(worktree_id).is_some());
     }
 
@@ -421,7 +493,7 @@ mod tests {
             .worktree_id()
             .expect("worktree selected");
 
-        app.removals_in_flight.insert(worktree_id);
+        app.worktrees.begin_removal(worktree_id);
         app.handle_key(key(KeyCode::Char('d')));
         assert!(
             app.modals.is_empty(),
@@ -438,7 +510,7 @@ mod tests {
             .selection
             .worktree_id()
             .expect("worktree selected");
-        app.removals_in_flight.insert(worktree_id);
+        app.worktrees.begin_removal(worktree_id);
 
         app.handle_key(key(KeyCode::Char('q')));
         assert!(!app.should_quit, "quit must wait for the fold");
@@ -460,7 +532,7 @@ mod tests {
             .selection
             .worktree_id()
             .expect("worktree selected");
-        app.removals_in_flight.insert(worktree_id);
+        app.worktrees.begin_removal(worktree_id);
 
         app.handle_key(key(KeyCode::Char('q')));
         assert!(!app.should_quit);
@@ -695,7 +767,7 @@ mod tests {
         let (_dir, mut app) = app_with_fixture();
         let repo_id = app.state.repositories()[0].id;
         let worktree_id = app.state.repositories()[0].worktrees[0].id;
-        app.removals_in_flight.insert(worktree_id);
+        app.worktrees.begin_removal(worktree_id);
 
         let mut listed = scan_listing(&app, &[]);
         let removed_path = app.state.repositories()[0].worktrees[0].path.clone();
@@ -724,7 +796,7 @@ mod tests {
                 .collect()
         };
         let before = names(&app);
-        app.creates_in_flight.insert(repo_id, 1);
+        app.worktrees.begin_create(repo_id);
         app.handle_event(AppEvent::WorktreesScanned {
             repo_id,
             epoch: 0,
@@ -748,9 +820,9 @@ mod tests {
         assert!(task.await.is_err(), "the task panicked");
         let event = rx.try_recv().expect("the guard sent its release");
         assert!(matches!(event, AppEvent::WorktreeCreateEnded { repo_id: id } if id == repo_id));
-        app.creates_in_flight.insert(repo_id, 1);
+        app.worktrees.begin_create(repo_id);
         app.handle_event(event);
-        assert!(app.creates_in_flight.is_empty());
+        assert!(!app.worktrees.is_creating(&repo_id));
     }
 
     /// While forestui creates a worktree, its repository's scans wait: git
@@ -762,12 +834,12 @@ mod tests {
         let (_dir, mut app) = app_with_fixture();
         let repo_id = app.state.repositories()[0].id;
         app.scans.worktrees.forget_running();
-        app.creates_in_flight.insert(repo_id, 1);
+        app.worktrees.begin_create(repo_id);
         app.scan_worktrees(repo_id);
         assert!(!app.scans.worktrees.is_running(&repo_id), "held");
         assert!(app.scans.worktrees.is_owed(&repo_id), "and queued");
         app.handle_event(AppEvent::WorktreeCreateEnded { repo_id });
-        assert!(app.creates_in_flight.is_empty());
+        assert!(!app.worktrees.is_creating(&repo_id));
         assert!(app.scans.worktrees.is_running(&repo_id), "runs after");
     }
 
@@ -801,7 +873,7 @@ mod tests {
         let event = scanned(&app, repo_id, listed);
         app.handle_event(event);
         assert_eq!(
-            app.branch_input.value(),
+            app.rename.branch.value(),
             "feat/drifted",
             "the rename input still shows the branch git no longer has"
         );

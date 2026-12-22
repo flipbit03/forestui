@@ -85,7 +85,7 @@ impl App {
         // keypress — the snapshot is also what Enter and the mouse act on.
         if self.focus == Focus::Detail
             && let Some((DetailItem::Field(field), _)) =
-                self.drawn_items.get(self.detail_index).cloned()
+                self.pane.drawn.get(self.pane.index).cloned()
             && self.handle_field_key(field, key)
         {
             return;
@@ -98,15 +98,15 @@ impl App {
                     Focus::Detail => Focus::Sidebar,
                 };
                 // Entering the pane should show where the cursor landed.
-                self.detail_follow_focus = true;
+                self.pane.follow_focus = true;
                 return;
             }
             KeyCode::Up => {
                 match self.focus {
                     Focus::Sidebar => self.move_sidebar(-1),
                     Focus::Detail => {
-                        self.detail_index = self.detail_index.saturating_sub(1);
-                        self.detail_follow_focus = true;
+                        self.pane.index = self.pane.index.saturating_sub(1);
+                        self.pane.follow_focus = true;
                     }
                 }
                 return;
@@ -115,11 +115,11 @@ impl App {
                 match self.focus {
                     Focus::Sidebar => self.move_sidebar(1),
                     Focus::Detail => {
-                        let len = self.drawn_items.len();
+                        let len = self.pane.drawn.len();
                         if len > 0 {
-                            self.detail_index = (self.detail_index + 1).min(len - 1);
+                            self.pane.index = (self.pane.index + 1).min(len - 1);
                         }
-                        self.detail_follow_focus = true;
+                        self.pane.follow_focus = true;
                     }
                 }
                 return;
@@ -148,7 +148,7 @@ impl App {
                         // path: act on what the user saw, and never fire a
                         // control the frame showed as disabled.
                         if let Some((DetailItem::Action(action), enabled)) =
-                            self.drawn_items.get(self.detail_index).cloned()
+                            self.pane.drawn.get(self.pane.index).cloned()
                             && enabled
                         {
                             self.run_action(action);
@@ -259,16 +259,16 @@ impl App {
         }
 
         let input = match field {
-            Field::WorktreeName => &mut self.name_input,
-            Field::BranchName => &mut self.branch_input,
+            Field::WorktreeName => &mut self.rename.name,
+            Field::BranchName => &mut self.rename.branch,
         };
         input.apply_edit_key(key)
     }
 
     fn reset_rename_fields(&mut self) {
         if let Some((_repo, worktree)) = self.state.selected_worktree() {
-            self.name_input = TextInput::new(worktree.name.clone());
-            self.branch_input = TextInput::new(worktree.branch.clone());
+            self.rename.name = TextInput::new(worktree.name.clone());
+            self.rename.branch = TextInput::new(worktree.branch.clone());
         }
     }
 }
@@ -355,17 +355,17 @@ mod tests {
             .iter()
             .position(|item| *item == DetailItem::Field(Field::WorktreeName))
             .expect("rename field present");
-        app.detail_index = index;
-        let original = app.name_input.value().to_string();
+        app.pane.index = index;
+        let original = app.rename.name.value().to_string();
 
         // 'q' would otherwise quit.
         app.handle_key(key(KeyCode::Char('q')));
         assert!(!app.should_quit);
-        assert!(app.name_input.value().ends_with('q'));
+        assert!(app.rename.name.value().ends_with('q'));
 
         // Escape undoes the edit and hands focus back, so hotkeys work again.
         app.handle_key(key(KeyCode::Esc));
-        assert_eq!(app.name_input.value(), original);
+        assert_eq!(app.rename.name.value(), original);
         assert_eq!(app.focus, Focus::Sidebar);
         app.handle_key(key(KeyCode::Char('q')));
         assert!(app.should_quit);

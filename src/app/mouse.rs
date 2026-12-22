@@ -7,9 +7,110 @@
 //! covers.
 
 use super::{App, DetailItem, Focus, SCROLL_STEP, SidebarRow};
+use ratatui::layout::Rect;
+use std::time::Instant;
 
 /// Two presses on the divider this close together are a double-click.
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// The sidebar's right border, and a drag of it under way.
+#[derive(Debug)]
+pub struct Divider {
+    /// The sidebar width chosen by dragging (issue #74 R12), live while a drag
+    /// is under way; `settings.sidebar_width` is what was last saved.
+    pub width: u16,
+    pub dragging: bool,
+    /// The drag under way has moved the divider from where it was drawn: only
+    /// then does its release save — a plain click on it must not save a width
+    /// clamped by a narrow terminal.
+    moved: bool,
+    /// At the press: the width drawn and the width chosen. A release with no
+    /// move puts the chosen one back, so widening the terminal later still
+    /// brings it back.
+    grab: Option<(u16, u16)>,
+    /// When it was last pressed, to tell a double-click.
+    pub(super) last_press: Option<Instant>,
+}
+
+impl Divider {
+    pub(super) fn new(width: u16) -> Self {
+        Self {
+            width,
+            dragging: false,
+            moved: false,
+            grab: None,
+            last_press: None,
+        }
+    }
+
+    /// The button went down on it, `drawn` columns from the left edge. `true`
+    /// for a double-click, which puts the default width back for the caller to
+    /// save.
+    fn press(&mut self, drawn: u16) -> bool {
+        let now = Instant::now();
+        if self
+            .last_press
+            .is_some_and(|at| now.duration_since(at) <= DOUBLE_CLICK)
+        {
+            self.last_press = None;
+            self.dragging = false;
+            self.width = crate::models::DEFAULT_SIDEBAR_WIDTH;
+            return true;
+        }
+        self.last_press = Some(now);
+        self.dragging = true;
+        self.moved = false;
+        self.grab = Some((drawn, self.width));
+        false
+    }
+
+    /// The pointer asks for `width`. Whether that changed anything.
+    fn drag_to(&mut self, width: u16, drawn_now: u16) -> bool {
+        // Moved means away from where it was *drawn*: on a terminal too
+        // narrow for the chosen width, the divider sits short of it, and a
+        // press there is not a choice of that clamped width.
+        let drawn = self.grab.map_or(drawn_now, |(drawn, _)| drawn);
+        if !self.moved && width == drawn {
+            return false;
+        }
+        self.moved = true;
+        let changed = width != self.width;
+        self.width = width;
+        changed
+    }
+
+    /// The button came up. Whether the width is the caller's to save.
+    fn release(&mut self) -> bool {
+        self.dragging = false;
+        let grab = self.grab.take();
+        if std::mem::take(&mut self.moved) {
+            return true;
+        }
+        if let Some((_, chosen)) = grab {
+            self.width = chosen;
+        }
+        false
+    }
+}
+
+/// What the renderers recorded of the last frame: where things are, and which
+/// of them answer the pointer.
+#[derive(Debug, Default)]
+pub struct Frame {
+    /// Clickable regions, in drawing order.
+    pub hits: Vec<Hit>,
+    /// What the pointer is currently over, so controls can light up under it.
+    pub hovered: Option<HitTarget>,
+    /// Where the pointer last reported, so the hover can be re-resolved when
+    /// the layout moves under a still pointer.
+    pub(super) pointer: Option<(u16, u16)>,
+    /// Where the two panes were drawn, so the wheel can be routed to whichever
+    /// one the pointer is over rather than to whichever one has focus.
+    pub sidebar: Rect,
+    pub detail: Rect,
+    /// Both panes together, for the divider's arithmetic.
+    pub body: Rect,
+}
 
 /// Where the detail pane's scrollbar was drawn, and the arithmetic that maps
 /// between a thumb position and a scroll offset.
@@ -143,11 +244,11 @@ impl App {
 
     /// Drop the previous frame's clickable regions. Called at the start of draw.
     pub fn clear_hits(&mut self) {
-        self.hits.clear();
+        self.frame.hits.clear();
     }
 
     pub fn push_hit(&mut self, rect: ratatui::layout::Rect, target: HitTarget) {
-        self.hits.push(Hit { rect, target });
+        self.frame.hits.push(Hit { rect, target });
     }
 
     /// Topmost target at a cell. Later hits win, so a modal drawn over the panes
@@ -155,7 +256,8 @@ impl App {
     pub fn hit_at(&self, column: u16, row: u16) -> Option<HitTarget> {
         // `contains` saturates, so a region touching the terminal's far edge
         // cannot overflow `u16` and panic in a debug build.
-        self.hits
+        self.frame
+            .hits
             .iter()
             .rev()
             .find(|hit| contains(hit.rect, column, row))
@@ -177,8 +279,8 @@ impl App {
     }
 
     fn set_hovered(&mut self, target: Option<HitTarget>) {
-        if target != self.hovered {
-            self.hovered = target;
+        if target != self.frame.hovered {
+            self.frame.hovered = target;
             self.redraw = true;
         }
     }
@@ -189,7 +291,7 @@ impl App {
     /// cell, not the control that used to be there. Changing it asks for one
     /// more frame; an unchanged hover costs nothing.
     pub fn refresh_hover(&mut self) {
-        if let Some((column, row)) = self.pointer {
+        if let Some((column, row)) = self.frame.pointer {
             self.set_hovered(self.hover_target(column, row));
         }
     }
@@ -197,7 +299,7 @@ impl App {
     pub fn handle_mouse(&mut self, mouse: ratatui::crossterm::event::MouseEvent) {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind};
 
-        self.pointer = Some((mouse.column, mouse.row));
+        self.frame.pointer = Some((mouse.column, mouse.row));
 
         // A modal owns the pointer, not just the click. The panes behind it are
         // still drawn — and so still hit-testable — so without this the wheel
@@ -240,7 +342,7 @@ impl App {
             // mid-drag, so this is not gated on where it currently is — only on
             // a drag having started there.
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.divider_drag {
+                if self.divider.dragging {
                     self.drag_divider(mouse.column);
                 } else if !modal_open {
                     self.drag_scrollbar(mouse.row);
@@ -254,7 +356,7 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => {
                 // Wherever the button comes up, the drag ends there — and the
                 // width is saved once, now, not on every motion report.
-                if self.divider_drag {
+                if self.divider.dragging {
                     self.drag_divider(mouse.column);
                     self.release_divider();
                     return;
@@ -262,14 +364,14 @@ impl App {
                 if !modal_open {
                     self.drag_scrollbar(mouse.row);
                 }
-                self.scroll_drag = None;
+                self.pane.scroll_drag = None;
                 return;
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 // A release that never arrived (the button let go outside
                 // the terminal) must not leave the divider following every
                 // later drag: the next press ends that drag where it stood.
-                if self.divider_drag {
+                if self.divider.dragging {
                     self.release_divider();
                 }
                 if !modal_open && self.hit_at(mouse.column, mouse.row) == Some(HitTarget::Divider) {
@@ -316,15 +418,15 @@ impl App {
                 // its slot but a click on it is inert entirely — taking focus
                 // would paint it with the full accent style, indistinguishable
                 // from an enabled control that just ran.
-                let Some((item, enabled)) = self.drawn_items.get(index).cloned() else {
+                let Some((item, enabled)) = self.pane.drawn.get(index).cloned() else {
                     return;
                 };
                 if !enabled {
                     return;
                 }
                 self.focus = Focus::Detail;
-                self.detail_index = index;
-                self.detail_follow_focus = true;
+                self.pane.index = index;
+                self.pane.follow_focus = true;
                 if let DetailItem::Action(action) = item {
                     self.run_action(action);
                 }
@@ -342,22 +444,9 @@ impl App {
     /// A press on the divider: start dragging it — or, a second press within
     /// [`DOUBLE_CLICK`], put the width back to the default and save it.
     fn grab_divider(&mut self) {
-        let now = std::time::Instant::now();
-        if self
-            .divider_last_press
-            .is_some_and(|at| now.duration_since(at) <= DOUBLE_CLICK)
-        {
-            self.divider_last_press = None;
-            self.divider_drag = false;
-            self.sidebar_width = crate::models::DEFAULT_SIDEBAR_WIDTH;
+        if self.divider.press(self.frame.sidebar.width) {
             self.save_sidebar_width();
-            self.redraw = true;
-            return;
         }
-        self.divider_last_press = Some(now);
-        self.divider_drag = true;
-        self.divider_moved = false;
-        self.divider_grab = Some((self.sidebar_rect.width, self.sidebar_width));
         self.redraw = true;
     }
 
@@ -366,32 +455,17 @@ impl App {
     /// the divider at the limit rather than letting it run ahead of the
     /// pointer's return.
     fn drag_divider(&mut self, column: u16) {
-        let wanted = column.saturating_sub(self.body_rect.x).saturating_add(1);
-        let width = crate::ui::sidebar_width_for(wanted, self.body_rect.width);
-        // Moved means away from where it was *drawn*: on a terminal too
-        // narrow for the chosen width, the divider sits short of it, and a
-        // press there is not a choice of that clamped width.
-        let drawn = self
-            .divider_grab
-            .map_or(self.sidebar_rect.width, |(drawn, _)| drawn);
-        if !self.divider_moved && width == drawn {
-            return;
-        }
-        self.divider_moved = true;
-        if width != self.sidebar_width {
-            self.sidebar_width = width;
+        let wanted = column.saturating_sub(self.frame.body.x).saturating_add(1);
+        let width = crate::ui::sidebar_width_for(wanted, self.frame.body.width);
+        if self.divider.drag_to(width, self.frame.sidebar.width) {
             self.redraw = true;
         }
     }
 
     /// The button came up: the drag is over, and its width is kept.
     fn release_divider(&mut self) {
-        self.divider_drag = false;
-        let grab = self.divider_grab.take();
-        if std::mem::take(&mut self.divider_moved) {
+        if self.divider.release() {
             self.save_sidebar_width();
-        } else if let Some((_, chosen)) = grab {
-            self.sidebar_width = chosen;
         }
         self.redraw = true;
     }
@@ -399,10 +473,10 @@ impl App {
     /// Write the sidebar width to the settings file, if it changed. Once per
     /// drag or reset, never per motion report.
     fn save_sidebar_width(&mut self) {
-        if self.settings.sidebar_width == self.sidebar_width {
+        if self.settings.sidebar_width == self.divider.width {
             return;
         }
-        self.settings.sidebar_width = self.sidebar_width;
+        self.settings.sidebar_width = self.divider.width;
         // Unit tests drive drags too, and must never write the real
         // settings file.
         if cfg!(test) {
@@ -468,9 +542,9 @@ impl App {
     /// The pointer is the thing the user is aiming with, so a pane the
     /// mouse is nowhere near must not move.
     fn scroll_at(&mut self, column: u16, row: u16, delta: isize) {
-        if contains(self.sidebar_rect, column, row) {
+        if contains(self.frame.sidebar, column, row) {
             self.scroll_sidebar(delta);
-        } else if contains(self.detail_rect, column, row) {
+        } else if contains(self.frame.detail, column, row) {
             self.scroll_detail(delta);
         }
     }
@@ -490,33 +564,33 @@ impl App {
         // behind. Releases can go missing — the pointer leaving the terminal
         // mid-drag is enough — and a stale offset would make the next drag
         // anywhere in the pane scroll it with no bar held.
-        let Some(geom) = self.scrollbar else {
-            self.scroll_drag = None;
+        let Some(geom) = self.pane.scrollbar else {
+            self.pane.scroll_drag = None;
             return false;
         };
         if !contains(geom.track, column, row) {
-            self.scroll_drag = None;
+            self.pane.scroll_drag = None;
             return false;
         }
 
         let local = row - geom.track.y;
-        let top = geom.thumb_top(self.detail_scroll);
+        let top = geom.thumb_top(self.pane.scroll);
         let grab = if local >= top && local < top.saturating_add(geom.thumb) {
             local - top
         } else {
             let middle = geom.thumb / 2;
-            self.detail_scroll = geom.offset_at(local.saturating_sub(middle));
+            self.pane.scroll = geom.offset_at(local.saturating_sub(middle));
             middle.min(local)
         };
 
-        self.scroll_drag = Some(grab);
+        self.pane.scroll_drag = Some(grab);
         true
     }
 
     /// Continue a scrollbar drag. Silent unless a drag is actually in progress,
     /// so a drag begun anywhere else cannot move the pane.
     fn drag_scrollbar(&mut self, row: u16) {
-        let (Some(geom), Some(grab)) = (self.scrollbar, self.scroll_drag) else {
+        let (Some(geom), Some(grab)) = (self.pane.scrollbar, self.pane.scroll_drag) else {
             return;
         };
         // Above the track this saturates to the top; below it, clamping to the
@@ -525,8 +599,8 @@ impl App {
             .saturating_sub(geom.track.y)
             .min(geom.track.height.saturating_sub(1));
         let next = geom.offset_at(local.saturating_sub(grab));
-        if next != self.detail_scroll {
-            self.detail_scroll = next;
+        if next != self.pane.scroll {
+            self.pane.scroll = next;
             self.redraw = true;
         }
     }
@@ -534,10 +608,10 @@ impl App {
     /// Scroll the detail pane's viewport. Deliberately independent of the focus
     /// ring: reading something is not the same as aiming at it.
     pub(super) fn scroll_detail(&mut self, delta: isize) {
-        let next = (self.detail_scroll as isize + delta * SCROLL_STEP).max(0);
+        let next = (self.pane.scroll as isize + delta * SCROLL_STEP).max(0);
         // The upper bound depends on content height, which only the renderer
         // knows; it clamps there and writes the value back.
-        self.detail_scroll = next as u16;
+        self.pane.scroll = next as u16;
     }
 
     fn scroll_sidebar(&mut self, delta: isize) {
@@ -626,19 +700,19 @@ mod tests {
         snapshot_drawn(&mut app);
 
         app.focus = Focus::Detail;
-        app.detail_index = app
+        app.pane.index = app
             .detail_items()
             .iter()
             .position(|item| *item == DetailItem::Field(Field::WorktreeName))
             .expect("rename field present");
-        let name = app.name_input.value().to_string();
+        let name = app.rename.name.value().to_string();
 
         app.push_hit(rect(0, 40, 10, 1), HitTarget::FooterKey('s'));
         app.handle_mouse(click(2, 40));
 
         assert_eq!(app.modals.len(), 1, "the settings dialog never opened");
         assert_eq!(
-            app.name_input.value(),
+            app.rename.name.value(),
             name,
             "the click was typed into the rename field"
         );
@@ -661,7 +735,7 @@ mod tests {
     #[tokio::test]
     async fn an_open_modal_owns_the_wheel_as_well_as_the_click() {
         let (_dir, mut app) = app_with_fixture();
-        app.sidebar_rect = rect(0, 0, 30, 20);
+        app.frame.sidebar = rect(0, 0, 30, 20);
         let before = app.state.selection;
 
         // The panes are still drawn behind a modal, so they are still
@@ -705,7 +779,7 @@ mod tests {
         app.handle_mouse(click(45, 5));
 
         assert_eq!(app.focus, Focus::Detail);
-        assert_eq!(app.detail_index, index);
+        assert_eq!(app.pane.index, index);
         // The fixture's directories do not exist, so the action refuses loudly
         // rather than silently opening a window somewhere else.
         assert_eq!(app.notifications.len(), 1);
@@ -731,7 +805,7 @@ mod tests {
             .iter()
             .position(|item| *item == DetailItem::Action(Action::Sync))
             .expect("sync control present");
-        assert!(!app.drawn_items[index].1, "sync should be drawn disabled");
+        assert!(!app.pane.drawn[index].1, "sync should be drawn disabled");
 
         app.push_hit(rect(40, 5, 12, 1), HitTarget::DetailItem(index));
         app.handle_mouse(click(45, 5));
@@ -739,7 +813,7 @@ mod tests {
         assert_eq!(app.focus, Focus::Sidebar, "the click focused the control");
 
         app.focus = Focus::Detail;
-        app.detail_index = index;
+        app.pane.index = index;
         app.handle_key(key(KeyCode::Enter));
         assert!(app.notifications.is_empty(), "Enter ran the action");
     }
@@ -810,7 +884,7 @@ mod tests {
         app.push_hit(rect(40, 9, 20, 1), HitTarget::DetailItem(index));
         app.handle_mouse(click(42, 9));
 
-        assert_eq!(app.detail_index, index);
+        assert_eq!(app.pane.index, index);
         assert!(app.notifications.is_empty(), "a field is not an action");
     }
 
@@ -983,8 +1057,8 @@ mod tests {
     async fn scroll_wheel_follows_the_pointer_not_the_focus() {
         use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
         let (_dir, mut app) = app_with_fixture();
-        app.sidebar_rect = rect(0, 0, 35, 40);
-        app.detail_rect = rect(35, 0, 115, 40);
+        app.frame.sidebar = rect(0, 0, 35, 40);
+        app.frame.detail = rect(35, 0, 115, 40);
         let wheel = |kind, column| MouseEvent {
             kind,
             column,
@@ -1003,12 +1077,12 @@ mod tests {
         assert_eq!(app.focus, Focus::Sidebar);
         app.handle_mouse(wheel(MouseEventKind::ScrollDown, 90));
         assert_eq!(app.sidebar_index, 0, "the wheel moved the wrong pane");
-        assert_eq!(app.detail_scroll, SCROLL_STEP as u16);
+        assert_eq!(app.pane.scroll, SCROLL_STEP as u16);
 
         // And it never scrolls above the top.
         app.handle_mouse(wheel(MouseEventKind::ScrollUp, 90));
         app.handle_mouse(wheel(MouseEventKind::ScrollUp, 90));
-        assert_eq!(app.detail_scroll, 0);
+        assert_eq!(app.pane.scroll, 0);
     }
 
     /// Dragging the scrollbar thumb scrolls the pane, and picking the thumb up
@@ -1021,8 +1095,8 @@ mod tests {
         // max offset 100.
         let geom = ScrollbarGeom::new(rect(148, 2, 2, 20), 120).expect("content overflows");
         assert_eq!((geom.thumb, geom.travel, geom.max_offset), (3, 17, 100));
-        app.scrollbar = Some(geom);
-        app.detail_scroll = 0;
+        app.pane.scrollbar = Some(geom);
+        app.pane.scroll = 0;
 
         let at = |kind, row| MouseEvent {
             kind,
@@ -1033,30 +1107,30 @@ mod tests {
 
         // Grab the thumb one row below its top; the offset must not move yet.
         app.handle_mouse(at(MouseEventKind::Down(MouseButton::Left), 3));
-        assert_eq!(app.scroll_drag, Some(1));
-        assert_eq!(app.detail_scroll, 0, "grabbing the thumb moved the pane");
+        assert_eq!(app.pane.scroll_drag, Some(1));
+        assert_eq!(app.pane.scroll, 0, "grabbing the thumb moved the pane");
 
         // Drag down ten rows: the thumb top follows the grab point, not the
         // pointer, so it lands at row 10 of the track.
         app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 13));
-        assert_eq!(app.detail_scroll, geom.offset_at(10));
+        assert_eq!(app.pane.scroll, geom.offset_at(10));
 
         // Past the bottom of the track it pins to the end rather than running on.
         app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 200));
-        assert_eq!(app.detail_scroll, geom.max_offset);
+        assert_eq!(app.pane.scroll, geom.max_offset);
 
         // Above the top it pins to the start.
         app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 0));
-        assert_eq!(app.detail_scroll, 0);
+        assert_eq!(app.pane.scroll, 0);
 
         // The release applies its own position before ending the gesture, so a
         // flick that ends past the last drag report is not thrown away.
         app.handle_mouse(at(MouseEventKind::Up(MouseButton::Left), 9));
-        assert_eq!(app.detail_scroll, geom.offset_at(9 - 2 - 1));
-        assert_eq!(app.scroll_drag, None);
-        app.detail_scroll = 0;
+        assert_eq!(app.pane.scroll, geom.offset_at(9 - 2 - 1));
+        assert_eq!(app.pane.scroll_drag, None);
+        app.pane.scroll = 0;
         app.handle_mouse(at(MouseEventKind::Drag(MouseButton::Left), 18));
-        assert_eq!(app.detail_scroll, 0, "the pane scrolled after the release");
+        assert_eq!(app.pane.scroll, 0, "the pane scrolled after the release");
     }
 
     /// Pressing the bare track pages to the pointer instead of doing nothing.
@@ -1065,8 +1139,8 @@ mod tests {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         let (_dir, mut app) = app_with_fixture();
         let geom = ScrollbarGeom::new(rect(148, 2, 2, 20), 120).expect("content overflows");
-        app.scrollbar = Some(geom);
-        app.detail_scroll = 0;
+        app.pane.scrollbar = Some(geom);
+        app.pane.scroll = 0;
         let focus_before = app.focus;
 
         // Row 14 of the track, well below the resting thumb.
@@ -1077,8 +1151,11 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
 
-        assert_eq!(app.detail_scroll, geom.offset_at(14 - geom.thumb / 2));
-        assert!(app.scroll_drag.is_some(), "the press did not begin a drag");
+        assert_eq!(app.pane.scroll, geom.offset_at(14 - geom.thumb / 2));
+        assert!(
+            app.pane.scroll_drag.is_some(),
+            "the press did not begin a drag"
+        );
         assert_eq!(app.focus, focus_before, "the scrollbar stole focus");
     }
 
@@ -1087,8 +1164,8 @@ mod tests {
     async fn a_drag_outside_the_scrollbar_does_not_scroll() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         let (_dir, mut app) = app_with_fixture();
-        app.scrollbar = Some(ScrollbarGeom::new(rect(148, 2, 2, 20), 120).expect("overflows"));
-        app.detail_scroll = 7;
+        app.pane.scrollbar = Some(ScrollbarGeom::new(rect(148, 2, 2, 20), 120).expect("overflows"));
+        app.pane.scroll = 7;
 
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Drag(MouseButton::Left),
@@ -1097,7 +1174,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
 
-        assert_eq!(app.detail_scroll, 7);
+        assert_eq!(app.pane.scroll, 7);
     }
 
     /// The thumb the renderer draws and the offset a drag computes have to be
@@ -1129,14 +1206,14 @@ mod tests {
             row: 0,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(app.hovered, Some(HitTarget::SidebarRow(0)));
+        assert_eq!(app.frame.hovered, Some(HitTarget::SidebarRow(0)));
 
         // The next frame puts a different row under the pointer.
         app.clear_hits();
         app.push_hit(rect(0, 0, 10, 1), HitTarget::SidebarRow(1));
         app.redraw = false;
         app.refresh_hover();
-        assert_eq!(app.hovered, Some(HitTarget::SidebarRow(1)));
+        assert_eq!(app.frame.hovered, Some(HitTarget::SidebarRow(1)));
         assert!(app.redraw, "the new highlight needs a frame");
 
         app.redraw = false;
@@ -1160,7 +1237,7 @@ mod tests {
 
         app.redraw = false;
         app.handle_mouse(moved(2, 0));
-        assert_eq!(app.hovered, Some(HitTarget::SidebarRow(0)));
+        assert_eq!(app.frame.hovered, Some(HitTarget::SidebarRow(0)));
         assert!(app.redraw, "entering a control has to repaint it");
 
         // Moving within the same control changes nothing on screen.
@@ -1170,7 +1247,7 @@ mod tests {
 
         app.redraw = false;
         app.handle_mouse(moved(50, 30));
-        assert_eq!(app.hovered, None);
+        assert_eq!(app.frame.hovered, None);
         assert!(app.redraw, "leaving a control has to repaint it");
     }
 

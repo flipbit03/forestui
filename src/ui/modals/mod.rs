@@ -51,7 +51,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // Only the top of the stack is drawn: Settings → Custom Buttons → Edit
     // Button nests, and a half-covered parent behind the child is just noise.
     // Only the top is clickable either, for the same reason.
-    let hovered = match app.hovered {
+    let hovered = match app.frame.hovered {
         Some(HitTarget::ModalControl { index, click }) => Some((index, click)),
         _ => None,
     };

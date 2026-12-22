@@ -94,7 +94,7 @@ pub enum AppEvent {
     /// is stale until the next scan.
     ClaudeExited {
         pid: u32,
-        /// Which watch fired (see `App::exit_watches`).
+        /// Which watch fired (see `Live::exit_watches`).
         watch: u64,
     },
     /// A transcript deletion finished. Folded on the main loop so the list,

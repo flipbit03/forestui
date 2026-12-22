@@ -653,7 +653,8 @@ impl App {
     fn agents_mark_seen(&mut self) -> bool {
         let mut cleared = false;
         let viewed: Vec<String> = self
-            .live_sessions
+            .live
+            .sessions
             .values()
             .filter_map(|live| match &live.place {
                 LivePlace::Window { window_id, .. } if self.agents.viewed(window_id) => {
@@ -673,7 +674,8 @@ impl App {
     pub(super) fn agents_fold_live(&mut self) {
         let mut changed = false;
         let reports: Vec<(String, crate::agent_status::AgentState, u64, bool)> = self
-            .live_sessions
+            .live
+            .sessions
             .values()
             .map(|live| {
                 // Somewhere forestui cannot see — another tmux, an editor's
@@ -703,7 +705,7 @@ impl App {
             }
             changed |= self.agents.tracker.observe(&session, state, seq, viewed);
         }
-        let live = &self.live_sessions;
+        let live = &self.live.sessions;
         self.agents.tracker.retain(|id| live.contains_key(id));
         self.agents
             .report_times
@@ -774,7 +776,7 @@ impl App {
         // Where exits cannot be watched, a crash while something displayed
         // is working or waiting would go unnoticed: nothing on disk changes.
         // Re-check liveness, slowly.
-        if self.exits_unwatched
+        if self.live.exits_unwatched
             && due(self.agents.last_liveness_check, LIVENESS_CHECK)
             && self.agents_any_active()
         {
@@ -800,7 +802,8 @@ impl App {
     /// row owns (the row, its cards). A session running elsewhere under no
     /// tracked repository shows nowhere.
     fn agents_displayed(&self) -> impl Iterator<Item = Indicator> + '_ {
-        self.live_sessions
+        self.live
+            .sessions
             .values()
             .filter(|live| {
                 matches!(live.place, LivePlace::Window { .. })
@@ -826,7 +829,7 @@ impl App {
 
     /// Whether any live session forestui displays is working or waiting.
     fn agents_any_active(&self) -> bool {
-        self.live_sessions.values().any(|live| {
+        self.live.sessions.values().any(|live| {
             self.agents.tracker.active(&live.session_id)
                 && (matches!(live.place, LivePlace::Window { .. })
                     || self.agents.owners.contains_key(&live.session_id))
@@ -841,7 +844,8 @@ impl App {
                 .is_some_and(|at| at.elapsed() < RECENT_REPORT)
         };
         let targets: Vec<(String, String)> = self
-            .live_sessions
+            .live
+            .sessions
             .values()
             // A stopped Claude's pane shows its last frame (a spinner line
             // included) above a shell prompt: reading it would make work of
@@ -940,7 +944,8 @@ impl App {
             .map(|w| (resolved(&w.path), w.id))
             .collect();
         self.agents.owners = self
-            .live_sessions
+            .live
+            .sessions
             .values()
             .filter_map(|live| {
                 let cwd = resolved(&live.cwd);
@@ -984,7 +989,7 @@ impl App {
         let mut desired: HashMap<String, Desired> = HashMap::new();
         let mut everywhere: Vec<Indicator> = Vec::new();
         let own = self.agents.own_window.as_deref();
-        for live in self.live_sessions.values() {
+        for live in self.live.sessions.values() {
             let LivePlace::Window { window_id, .. } = &live.place else {
                 continue;
             };
@@ -1436,7 +1441,8 @@ mod tests {
             window_name: id.into(),
         };
         let add = |app: &mut App, id: &str, place: LivePlace, states: &[AgentState]| {
-            app.live_sessions
+            app.live
+                .sessions
                 .insert(id.into(), LiveSession::new(id, place));
             for (seq, state) in states.iter().enumerate() {
                 app.agents
@@ -1493,7 +1499,7 @@ mod tests {
         let (_dir, mut app) = crate::app::test_support::app_with_fixture();
         app.agents.own_window = Some("@1".into());
         for (id, window) in [("in-own", "@1"), ("in-tab", "@2")] {
-            app.live_sessions.insert(
+            app.live.sessions.insert(
                 id.into(),
                 LiveSession::new(
                     id,
@@ -1528,7 +1534,7 @@ mod tests {
         app.agents.tags.insert("@5".into(), "edit".into());
         app.agents.tags.insert("@6".into(), "yolo".into());
         for (id, window) in [("tagged", "@6"), ("by-hand", "@7")] {
-            app.live_sessions.insert(
+            app.live.sessions.insert(
                 id.into(),
                 LiveSession::new(
                     id,
@@ -1595,7 +1601,7 @@ mod tests {
         );
 
         // Both Claudes leave.
-        app.live_sessions.clear();
+        app.live.sessions.clear();
         let (commands, _) = app.agents_window_commands();
         assert!(
             commands.contains(&ts::unset_window("@7", "window-status-format")),
@@ -1688,7 +1694,7 @@ mod tests {
     #[tokio::test]
     async fn a_tab_setting_resends_only_what_changed() {
         let (_dir, mut app) = engine();
-        app.live_sessions.clear();
+        app.live.sessions.clear();
         let _ = app.agents_window_commands();
         let (again, _) = app.agents_window_commands();
         assert!(again.is_empty(), "nothing changed, nothing sent: {again:?}");

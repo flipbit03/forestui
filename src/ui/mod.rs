@@ -47,15 +47,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     draw_header(frame, app, header_area);
 
-    let sidebar_width = sidebar_width_for(app.sidebar_width, body_area.width);
+    let sidebar_width = sidebar_width_for(app.divider.width, body_area.width);
     let [sidebar_area, detail_area] =
         Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(0)])
             .areas(body_area);
 
     // Remembered so the wheel can be routed to the pane under the pointer.
-    app.sidebar_rect = sidebar_area;
-    app.detail_rect = detail_area;
-    app.body_rect = body_area;
+    app.frame.sidebar = sidebar_area;
+    app.frame.detail = detail_area;
+    app.frame.body = body_area;
 
     let hover_reveal = sidebar::draw(frame, app, sidebar_area);
     // The divider is the sidebar's right border, the whole body tall: a
@@ -161,7 +161,7 @@ fn draw_footer(frame: &mut Frame, app: &mut App, area: Rect) {
     // the entries reflow, and the hit regions are recorded from this same
     // loop, so a click lands on what is drawn.
     for (key, label) in crate::app::bindings_for(app.state.selection_kind()) {
-        let hovered = app.hovered == Some(HitTarget::FooterKey(key));
+        let hovered = app.frame.hovered == Some(HitTarget::FooterKey(key));
         let badge = format!(" {key} ");
         // `{label} `, not ` {label}  `: the badge already carries a
         // space inside its own background on each side, so the key sits one
@@ -430,7 +430,8 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
 
         assert!(
-            app.hits
+            app.frame
+                .hits
                 .iter()
                 .any(|hit| hit.target == HitTarget::Notification),
             "the toast drew but claimed no cells"
@@ -504,7 +505,7 @@ mod tests {
             "an un-hovered overlong row must clip at the divider"
         );
 
-        app.hovered = Some(HitTarget::SidebarRow(1));
+        app.frame.hovered = Some(HitTarget::SidebarRow(1));
         terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
         let revealed = row_text(&terminal, worktree_row);
         let end = revealed

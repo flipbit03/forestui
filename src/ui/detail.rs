@@ -58,18 +58,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let nodes = crate::app::detail::content(app);
     // Snapshot what this frame shows, enabled bits included: clicks and Enter
     // resolve against the frame the user saw, not a list a background event
-    // may have reshaped since (see `App::drawn_items`).
-    app.drawn_items = crate::app::detail::drawn(&nodes);
+    // may have reshaped since (see `App::pane.drawn`).
+    app.pane.drawn = crate::app::detail::drawn(&nodes);
     // The pane can shrink under the cursor — the issue auto-refresh returning
     // fewer issues than last time is enough — and an index left past the end
     // resolves to nothing: the focus ring disappears and Enter does nothing
     // until the user presses Down. Clamped here because this is the one place
     // both consumers of the snapshot agree on its length.
-    if app.detail_index >= app.drawn_items.len() {
-        app.detail_index = app.drawn_items.len().saturating_sub(1);
+    if app.pane.index >= app.pane.drawn.len() {
+        app.pane.index = app.pane.drawn.len().saturating_sub(1);
     }
     if nodes.is_empty() {
-        app.scrollbar = None;
+        app.pane.scrollbar = None;
         empty_state(frame, area);
         return;
     }
@@ -80,7 +80,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Published for the drag handler, which needs the same geometry the bar was
     // drawn with rather than its own copy of the arithmetic.
-    app.scrollbar = if inner.width > SCROLLBAR_WIDTH {
+    app.pane.scrollbar = if inner.width > SCROLLBAR_WIDTH {
         ScrollbarGeom::new(
             Rect {
                 x: inner.x + inner.width - SCROLLBAR_WIDTH,
@@ -93,7 +93,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         None
     };
-    draw_scrollbar(frame, app.scrollbar, offset);
+    draw_scrollbar(frame, app.pane.scrollbar, offset);
 
     // The scroll offset decides which line ends up on which screen row, so this
     // is the earliest the clickable regions can be worked out.
@@ -136,11 +136,11 @@ fn build(app: &App, width: u16) -> Option<Pane> {
 /// Interpret a node list into a laid-out pane.
 fn render_nodes(app: &App, nodes: Vec<DetailNode>, width: u16) -> Pane {
     let focused = match app.focus {
-        Focus::Detail => Some(app.detail_index),
+        Focus::Detail => Some(app.pane.index),
         Focus::Sidebar => None,
     };
     // A hover only means something for the pane's own controls.
-    let hovered = match app.hovered {
+    let hovered = match app.frame.hovered {
         Some(HitTarget::DetailItem(index)) => Some(index),
         _ => None,
     };
@@ -173,8 +173,8 @@ fn render_node(pane: &mut Pane, app: &App, node: DetailNode) {
         DetailNode::CardBody { left, rows } => card_body(pane, left, rows),
         DetailNode::Field { field, label } => {
             let input = match field {
-                Field::WorktreeName => &app.name_input,
-                Field::BranchName => &app.branch_input,
+                Field::WorktreeName => &app.rename.name,
+                Field::BranchName => &app.rename.branch,
             };
             rename_field(pane, label, input);
         }
@@ -456,12 +456,12 @@ impl Pane {
     /// been built — can clamp it, so the clamp happens here and is written back.
     fn resolve_offset(&self, app: &mut App, height: u16) -> u16 {
         let max = as_u16(self.lines.len()).saturating_sub(height);
-        let mut offset = app.detail_scroll.min(max);
+        let mut offset = app.pane.scroll.min(max);
 
         // Keyboard navigation drags the viewport along so the cursor stays
         // visible. The wheel does not set this flag, which is what lets the user
         // scroll away from the focused control and read.
-        if app.detail_follow_focus
+        if app.pane.follow_focus
             && let Some(item) = self.focused.and_then(|index| self.items.get(index))
         {
             let top = item.line;
@@ -475,8 +475,8 @@ impl Pane {
             offset = offset.min(max);
         }
 
-        app.detail_follow_focus = false;
-        app.detail_scroll = offset;
+        app.pane.follow_focus = false;
+        app.pane.scroll = offset;
         offset
     }
 }
@@ -821,7 +821,8 @@ mod tests {
     }
 
     fn detail_hits(app: &App) -> usize {
-        app.hits
+        app.frame
+            .hits
             .iter()
             .filter(|hit| matches!(hit.target, HitTarget::DetailItem(_)))
             .count()
@@ -979,7 +980,7 @@ mod tests {
         };
         app.sessions = Some(vec![session]);
         app.state.toggle_pin(&path, "abc");
-        app.live_sessions.insert(
+        app.live.sessions.insert(
             "abc".into(),
             crate::services::live::LiveSession::new(
                 "abc",
@@ -1025,7 +1026,7 @@ mod tests {
             .expect("Del renders");
         render_buffer(&mut app, 100, TALL);
         assert_eq!(
-            app.drawn_items.get(del).map(|(_, enabled)| *enabled),
+            app.pane.drawn.get(del).map(|(_, enabled)| *enabled),
             Some(false),
             "Del must not fire on a live session"
         );
@@ -1033,7 +1034,7 @@ mod tests {
         // A window named exactly after the session — the designed steady
         // state — is not worth repeating: the badge alone says live.
         if let crate::services::live::LivePlace::Window { window_name, .. } =
-            &mut app.live_sessions.get_mut("abc").unwrap().place
+            &mut app.live.sessions.get_mut("abc").unwrap().place
         {
             *window_name = "Refactor the detail pane".to_string();
         }
@@ -1045,12 +1046,12 @@ mod tests {
         assert!(!screen.contains("● live in"), "{screen}");
 
         // No window at all: no badge, Del enabled again.
-        app.live_sessions.clear();
+        app.live.sessions.clear();
         let screen = render(&mut app);
         assert!(!screen.contains("● live"), "{screen}");
         render_buffer(&mut app, 100, TALL);
         assert_eq!(
-            app.drawn_items.get(del).map(|(_, enabled)| *enabled),
+            app.pane.drawn.get(del).map(|(_, enabled)| *enabled),
             Some(true)
         );
     }
@@ -1072,7 +1073,8 @@ mod tests {
         };
         let actions = |app: &mut App| -> Vec<(Action, bool)> {
             render_buffer(app, 100, TALL);
-            app.drawn_items
+            app.pane
+                .drawn
                 .iter()
                 .filter_map(|(item, enabled)| match item {
                     DetailItem::Action(
@@ -1100,7 +1102,8 @@ mod tests {
         );
 
         // Live in a forestui tab: one way there, no launcher.
-        app.live_sessions
+        app.live
+            .sessions
             .insert("abc".into(), LiveSession::new("abc", window("@3")));
         assert_eq!(actions(&mut app), vec![(go("@3"), true)]);
         let screen = render(&mut app);
@@ -1108,14 +1111,14 @@ mod tests {
         assert!(screen.contains("· ● live"), "{screen}");
 
         // Suspended: the badge says so; the tab is still where to go.
-        app.live_sessions.get_mut("abc").unwrap().suspended = true;
+        app.live.sessions.get_mut("abc").unwrap().suspended = true;
         let screen = render(&mut app);
         assert!(screen.contains("● Suspended (Ctrl-Z)"), "{screen}");
         assert!(!screen.contains("● live"), "{screen}");
         assert_eq!(actions(&mut app), vec![(go("@3"), true)]);
 
         // Live elsewhere: a disabled box and nothing else.
-        app.live_sessions.insert(
+        app.live.sessions.insert(
             "abc".into(),
             LiveSession::new("abc", LivePlace::Elsewhere { pid: 77 }),
         );
@@ -1139,7 +1142,7 @@ mod tests {
             pane: "%8".into(),
             suspended: false,
         });
-        app.live_sessions.insert("abc".into(), twice.clone());
+        app.live.sessions.insert("abc".into(), twice.clone());
         assert_eq!(actions(&mut app), vec![(go("@3"), true), (go("@8"), true)]);
         let screen = render(&mut app);
         assert!(screen.contains("Go to tab 2"), "{screen}");
@@ -1151,7 +1154,7 @@ mod tests {
 
         // Twice, once here and once elsewhere: the tab, and the disabled box.
         twice.others[0].place = LivePlace::Elsewhere { pid: 9 };
-        app.live_sessions.insert("abc".into(), twice);
+        app.live.sessions.insert("abc".into(), twice);
         assert_eq!(
             actions(&mut app),
             vec![(go("@3"), true), (Action::LiveElsewhere(0), false)]
@@ -1171,7 +1174,7 @@ mod tests {
             pane: "%9".into(),
             suspended: false,
         });
-        app.live_sessions.insert("abc".into(), split);
+        app.live.sessions.insert("abc".into(), split);
         assert_eq!(actions(&mut app), vec![(go("@3"), true)]);
     }
 
@@ -1336,21 +1339,21 @@ mod tests {
         app.sessions = Some(vec![a_session(), a_session(), a_session()]);
         app.issues = Some(vec![an_issue(), an_issue()]);
         app.focus = Focus::Detail;
-        app.detail_index = app.detail_items().len() - 1;
+        app.pane.index = app.detail_items().len() - 1;
 
-        app.detail_follow_focus = true;
+        app.pane.follow_focus = true;
         let pane = build(&app, 100).expect("repository pane");
-        let row = pane.items[app.detail_index].line;
+        let row = pane.items[app.pane.index].line;
         let offset = pane.resolve_offset(&mut app, 20);
         assert!(
             row >= offset && row < offset + 20,
             "row {row}, offset {offset}"
         );
         // Following is a one-shot: it must not fight the wheel on later frames.
-        assert!(!app.detail_follow_focus);
+        assert!(!app.pane.follow_focus);
     }
 
-    /// `draw` is the only thing that ever writes `App::drawn_items`, and every
+    /// `draw` is the only thing that ever writes `App::pane.drawn`, and every
     /// activation — Enter and click alike — resolves against it. Delete that one
     /// line and the whole pane goes inert while every other test stays green,
     /// because they all snapshot it by hand.
@@ -1361,13 +1364,13 @@ mod tests {
         with_repository(&mut app);
         app.sessions = Some(vec![a_session()]);
         app.issues = Some(vec![an_issue()]);
-        app.drawn_items.clear();
+        app.pane.drawn.clear();
 
         render_buffer(&mut app, 100, TALL);
 
-        assert!(!app.drawn_items.is_empty(), "the frame snapshotted nothing");
+        assert!(!app.pane.drawn.is_empty(), "the frame snapshotted nothing");
         assert_eq!(
-            app.drawn_items,
+            app.pane.drawn,
             crate::app::detail::drawn(&crate::app::detail::content(&app)),
             "the snapshot is not what the frame drew"
         );
@@ -1384,7 +1387,7 @@ mod tests {
         app.sessions = Some(vec![a_session()]);
         app.issues = Some(vec![an_issue(), an_issue(), an_issue()]);
         app.focus = Focus::Detail;
-        app.detail_index = app.detail_items().len() - 1;
+        app.pane.index = app.detail_items().len() - 1;
         render_buffer(&mut app, 100, TALL);
 
         // One issue was closed on GitHub since the last refresh.
@@ -1392,13 +1395,13 @@ mod tests {
         render_buffer(&mut app, 100, TALL);
 
         assert!(
-            app.detail_index < app.drawn_items.len(),
+            app.pane.index < app.pane.drawn.len(),
             "index {} is past the end of {} items",
-            app.detail_index,
-            app.drawn_items.len()
+            app.pane.index,
+            app.pane.drawn.len()
         );
         assert!(
-            app.drawn_items.get(app.detail_index).is_some(),
+            app.pane.drawn.get(app.pane.index).is_some(),
             "the focused slot resolves to nothing, so Enter is dead"
         );
     }
@@ -1414,8 +1417,8 @@ mod tests {
         app.issues = Some(vec![an_issue(), an_issue()]);
         app.focus = Focus::Sidebar;
 
-        app.detail_scroll = 6;
-        app.detail_follow_focus = false;
+        app.pane.scroll = 6;
+        app.pane.follow_focus = false;
         let pane = build(&app, 100).expect("repository pane");
         assert_eq!(pane.resolve_offset(&mut app, 20), 6);
     }
@@ -1427,14 +1430,14 @@ mod tests {
         let mut app = test_app(&dir);
         with_repository(&mut app);
         app.focus = Focus::Sidebar;
-        app.detail_scroll = u16::MAX;
-        app.detail_follow_focus = false;
+        app.pane.scroll = u16::MAX;
+        app.pane.follow_focus = false;
 
         let pane = build(&app, 100).expect("repository pane");
         let total = as_u16(pane.lines.len());
         let offset = pane.resolve_offset(&mut app, 20);
         assert_eq!(offset, total.saturating_sub(20));
-        assert_eq!(app.detail_scroll, offset, "the clamp is written back");
+        assert_eq!(app.pane.scroll, offset, "the clamp is written back");
     }
 
     /// Clicking a control has to reach the item drawn under the pointer, which

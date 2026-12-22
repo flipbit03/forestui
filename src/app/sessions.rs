@@ -6,6 +6,62 @@ use crate::event::{AppEvent, Severity};
 use crate::models::ClaudeSession;
 use crate::services::claude_session::{self, SessionScope};
 use crate::services::live::LiveSession;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+/// Where every Claude session runs, and the watch on each one's exit.
+#[derive(Debug, Default)]
+pub struct Live {
+    /// Where each Claude session is running, from the last live scan — a
+    /// stamped tmux window or, via the plugin's heartbeat, anywhere else on
+    /// the machine. A card whose id is here has a running Claude somewhere.
+    pub sessions: HashMap<String, LiveSession>,
+    exit_watches: ExitWatches,
+    /// Exits cannot be watched here: the agent engine re-checks liveness on
+    /// a clock instead (`LIVENESS_CHECK`).
+    pub(super) exits_unwatched: bool,
+    /// When the legacy-tmux liveness check last ran; see `LEGACY_LIVE_SCAN`.
+    pub(super) last_legacy_scan: Option<Instant>,
+}
+
+/// One exit watch per live claude process (`services/pid_watch.rs`): its exit
+/// — a crash and `kill -9` included — is a live scan at once. Each carries the
+/// watch's own number, so a late exit of a watch that was replaced (a reused
+/// pid) cannot drop its successor.
+#[derive(Debug, Default)]
+struct ExitWatches {
+    by_pid: HashMap<u32, (u64, tokio::task::AbortHandle)>,
+    last: u64,
+}
+
+impl ExitWatches {
+    fn has(&self, pid: u32) -> bool {
+        self.by_pid.contains_key(&pid)
+    }
+
+    /// Start a watch; `start` gets the number its exit event must carry.
+    fn add(&mut self, pid: u32, start: impl FnOnce(u64) -> tokio::task::AbortHandle) {
+        self.last += 1;
+        self.by_pid.insert(pid, (self.last, start(self.last)));
+    }
+
+    /// Stop watching every process not in `pids`.
+    fn keep_only(&mut self, pids: &HashSet<u32>) {
+        self.by_pid.retain(|pid, (_, handle)| {
+            let keep = pids.contains(pid);
+            if !keep {
+                handle.abort();
+            }
+            keep
+        });
+    }
+
+    fn fired(&mut self, pid: u32, watch: u64) {
+        if self.by_pid.get(&pid).is_some_and(|(seq, _)| *seq == watch) {
+            self.by_pid.remove(&pid);
+        }
+    }
+}
 
 impl App {
     /// Kick a directory walk for one path's sessions. This is what finds
@@ -78,46 +134,38 @@ impl App {
     /// watch is asked for is a scan now; a platform that cannot watch exits
     /// says so once and leaves the clock to it.
     fn sync_exit_watches(&mut self) {
-        let pids: std::collections::HashSet<u32> = self
-            .live_sessions
+        let pids: HashSet<u32> = self
+            .live
+            .sessions
             .values()
             .flat_map(|live| live.copies().map(|copy| copy.pid))
             .filter(|pid| *pid > 1)
             .collect();
-        self.exit_watches.retain(|pid, (_, handle)| {
-            let keep = pids.contains(pid);
-            if !keep {
-                handle.abort();
-            }
-            keep
-        });
+        self.live.exit_watches.keep_only(&pids);
         // Unit tests have no runtime to spawn on and no process to watch.
-        if cfg!(test) || self.exits_unwatched {
+        if cfg!(test) || self.live.exits_unwatched {
             return;
         }
         let mut gone = false;
         for pid in pids {
-            if self.exit_watches.contains_key(&pid) {
+            if self.live.exit_watches.has(pid) {
                 continue;
             }
             match crate::services::pid_watch::watch(pid) {
                 Ok(crate::services::pid_watch::Watch::Pending(fd)) => {
                     let tx = self.tx.clone();
-                    self.exit_watch_seq += 1;
-                    let watch = self.exit_watch_seq;
-                    let task = tokio::spawn(async move {
-                        crate::services::pid_watch::exited(fd).await;
-                        tx.send(AppEvent::ClaudeExited { pid, watch });
+                    self.live.exit_watches.add(pid, |watch| {
+                        tokio::spawn(async move {
+                            crate::services::pid_watch::exited(fd).await;
+                            tx.send(AppEvent::ClaudeExited { pid, watch });
+                        })
+                        .abort_handle()
                     });
-                    self.exit_watches.insert(pid, (watch, task.abort_handle()));
                 }
                 Ok(crate::services::pid_watch::Watch::Exited) => gone = true,
                 Err(crate::services::pid_watch::Unavailable(reason)) => {
-                    self.exits_unwatched = true;
-                    for (_, handle) in self.exit_watches.values() {
-                        handle.abort();
-                    }
-                    self.exit_watches.clear();
+                    self.live.exits_unwatched = true;
+                    self.live.exit_watches.keep_only(&HashSet::new());
                     self.notify(
                         format!(
                             "Claude exits cannot be watched here ({reason}); forestui \
@@ -149,7 +197,7 @@ impl App {
     /// Which session card the focused detail control belongs to, if any.
     /// Read from the drawn snapshot, like every other act on the focus.
     fn focused_session_index(&self) -> Option<usize> {
-        match self.drawn_items.get(self.detail_index)? {
+        match self.pane.drawn.get(self.pane.index)? {
             (
                 DetailItem::Action(
                     Action::ResumeSession(index)
@@ -198,10 +246,10 @@ impl App {
         // Every card carries the same controls, so the moved card's slots sit
         // exactly one card-width away and the cursor can ride along.
         let per_card = 5 + self.settings.custom_buttons.len();
-        let target = self.detail_index as isize + delta * per_card as isize;
+        let target = self.pane.index as isize + delta * per_card as isize;
         if target >= 0 {
-            self.detail_index = target as usize;
-            self.detail_follow_focus = true;
+            self.pane.index = target as usize;
+            self.pane.follow_focus = true;
         }
         self.report_save_error();
         self.redraw = true;
@@ -246,7 +294,7 @@ impl App {
             .map(|s| (s.id.clone(), self.session_scope(&path, s)))
             .collect();
         for (id, scope) in scopes {
-            if !self.sessions_refreshing.insert(id.clone()) {
+            if !self.scans.cards.insert(id.clone()) {
                 continue;
             }
             let read_id = id.clone();
@@ -283,7 +331,7 @@ impl App {
         id: String,
         session: Option<ClaudeSession>,
     ) {
-        self.sessions_refreshing.remove(&id);
+        self.scans.cards.remove(&id);
         // A result for a selection the user has already left is not
         // wrong, just irrelevant — and folding it would put another
         // path's conversation into this pane. Keyed on the pane's own
@@ -344,27 +392,17 @@ impl App {
         // whose Claude exited stays out (that session is free again —
         // holding it hostage to a shell prompt helped nobody), and a
         // heartbeat only survives while its claude process does.
-        let fresh: std::collections::HashMap<String, crate::services::live::LiveSession> = sessions
+        let fresh: HashMap<String, crate::services::live::LiveSession> = sessions
             .into_iter()
             .map(|session| (session.session_id.clone(), session))
             .collect();
         // A resumed session the live map now shows is guarded by the
-        // map itself (Go to tab); its hold is no longer needed —
-        // unless the map still only shows it where the Claude that
-        // just exited was (a scan already in flight), which says
-        // nothing about the new one.
-        let stale = &self.resume_stale_windows;
-        self.resumes_in_flight.retain(|id, _| match fresh.get(id) {
-            None => true,
-            Some(live) => stale.get(id) == Some(&live.place.key()),
-        });
-        let held = &self.resumes_in_flight;
-        self.resume_stale_windows
-            .retain(|id, _| held.contains_key(id));
+        // map itself (Go to tab); its hold is no longer needed.
+        self.resumes.settle(&fresh);
         // Claims its own repaint: a live scan usually finds exactly
         // the map it replaced.
-        if fresh != self.live_sessions {
-            self.live_sessions = fresh;
+        if fresh != self.live.sessions {
+            self.live.sessions = fresh;
             self.redraw = true;
         }
         self.agents_fold_live();
@@ -375,13 +413,7 @@ impl App {
     }
 
     pub(super) fn fold_claude_exited(&mut self, pid: u32, watch: u64) {
-        if self
-            .exit_watches
-            .get(&pid)
-            .is_some_and(|(seq, _)| *seq == watch)
-        {
-            self.exit_watches.remove(&pid);
-        }
+        self.live.exit_watches.fired(pid, watch);
         self.request_live_scan();
     }
 
@@ -460,20 +492,20 @@ mod tests {
         ));
 
         assert_eq!(
-            app.sessions_refreshing.len(),
+            app.scans.cards.len(),
             2,
             "focus return did not re-read the cards on screen"
         );
 
         // The tick re-checks nothing: transcripts are watched (issue #74),
         // and no number of ticks starts a scan or raises a spinner.
-        app.sessions_refreshing.clear();
+        app.scans.cards.clear();
         app.scans.sessions.forget_running();
         for _ in 0..200 {
             app.handle_event(AppEvent::Tick);
         }
         assert!(
-            app.sessions_refreshing.is_empty(),
+            app.scans.cards.is_empty(),
             "the tick must not raise per-card spinners"
         );
         assert!(
@@ -522,7 +554,7 @@ mod tests {
         let mut older = a_session("one");
         older.last_timestamp = chrono::Utc::now() - chrono::Duration::hours(2);
         app.sessions = Some(vec![a_session("two"), older]);
-        app.sessions_refreshing.insert("one".to_string());
+        app.scans.cards.insert("one".to_string());
 
         let mut moved_on = a_session("one");
         moved_on.title = "renamed while we were away".to_string();
@@ -533,7 +565,7 @@ mod tests {
             session: Box::new(Some(moved_on)),
         });
 
-        assert!(app.sessions_refreshing.is_empty(), "spinner never cleared");
+        assert!(app.scans.cards.is_empty(), "spinner never cleared");
         let list = app.sessions.as_ref().expect("sessions");
         assert_eq!(list.len(), 2, "a refresh must not add or drop cards");
         assert_eq!(list[0].id, "one", "the session that just moved is newest");
@@ -549,7 +581,7 @@ mod tests {
         let path = app.state.selected_path().expect("a selection");
         app.meta.path = path.clone();
         app.sessions = Some(vec![a_session("one"), a_session("two")]);
-        app.sessions_refreshing.insert("one".to_string());
+        app.scans.cards.insert("one".to_string());
 
         app.handle_event(AppEvent::SessionRefreshed {
             path,
@@ -572,11 +604,11 @@ mod tests {
             sessions: Some(vec![a_live_window("one")]),
         });
         app.handle_event(AppEvent::LiveSessions { sessions: None });
-        assert!(app.live_sessions.contains_key("one"));
+        assert!(app.live.sessions.contains_key("one"));
         app.handle_event(AppEvent::LiveSessions {
             sessions: Some(Vec::new()),
         });
-        assert!(app.live_sessions.is_empty(), "a scan that ran still counts");
+        assert!(app.live.sessions.is_empty(), "a scan that ran still counts");
     }
 
     /// Pinning floats the card to the top; K/J rearrange within the pinned
@@ -600,14 +632,15 @@ mod tests {
         assert_eq!(app.state.pinned_for(&path), vec!["old", "new"]);
 
         // The cursor sits on a control of the second pinned card.
-        app.drawn_items = detail::drawn(&detail::content(&app));
+        app.pane.drawn = detail::drawn(&detail::content(&app));
         let second_card_control = app
-            .drawn_items
+            .pane
+            .drawn
             .iter()
             .position(|(item, _)| *item == DetailItem::Action(Action::ResumeSession(1)))
             .expect("the second card renders");
         app.focus = Focus::Detail;
-        app.detail_index = second_card_control;
+        app.pane.index = second_card_control;
 
         app.handle_key(key(KeyCode::Char('K')));
         assert_eq!(app.state.pinned_for(&path), vec!["new", "old"]);
@@ -616,17 +649,18 @@ mod tests {
         // The cursor rode along: it now points at the same control on the
         // card's new position, one card-width up.
         let per_card = 5 + app.settings.custom_buttons.len();
-        assert_eq!(app.detail_index, second_card_control - per_card);
+        assert_eq!(app.pane.index, second_card_control - per_card);
 
         // On an unpinned card the key falls through to the (absent) binding.
         app.sessions.as_mut().unwrap().push(a_session("loose"));
-        app.drawn_items = detail::drawn(&detail::content(&app));
+        app.pane.drawn = detail::drawn(&detail::content(&app));
         let loose_control = app
-            .drawn_items
+            .pane
+            .drawn
             .iter()
             .position(|(item, _)| *item == DetailItem::Action(Action::ResumeSession(2)))
             .expect("the loose card renders");
-        app.detail_index = loose_control;
+        app.pane.index = loose_control;
         app.handle_key(key(KeyCode::Char('J')));
         assert_eq!(app.state.pinned_for(&path), vec!["new", "old"]);
     }
@@ -642,7 +676,7 @@ mod tests {
             sessions: Some(sessions.clone()),
         });
         assert!(app.redraw, "the first result changes the frame");
-        assert_eq!(app.live_sessions.len(), 2);
+        assert_eq!(app.live.sessions.len(), 2);
 
         app.redraw = false;
         app.handle_event(AppEvent::LiveSessions {
@@ -654,7 +688,7 @@ mod tests {
         app.handle_event(AppEvent::LiveSessions {
             sessions: Some(Vec::new()),
         });
-        assert!(app.live_sessions.is_empty());
+        assert!(app.live.sessions.is_empty());
     }
 
     /// A late answer for a selection the user has already left must not put
@@ -663,7 +697,7 @@ mod tests {
     async fn a_refresh_for_another_path_is_dropped() {
         let (_dir, mut app) = app_with_fixture();
         app.sessions = Some(vec![a_session("one")]);
-        app.sessions_refreshing.insert("one".to_string());
+        app.scans.cards.insert("one".to_string());
 
         app.handle_event(AppEvent::SessionRefreshed {
             path: "/somewhere/else".to_string(),
@@ -675,7 +709,7 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "one", "another path's result was folded in");
         assert!(
-            app.sessions_refreshing.is_empty(),
+            app.scans.cards.is_empty(),
             "the spinner must clear even for a result that is dropped"
         );
     }
