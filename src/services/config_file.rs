@@ -42,9 +42,9 @@ enum Original {
     Current,
     /// Needs a copy under this suffix first.
     Uncopied(String),
-    /// Could not be copied, and the user was told it is left alone. That holds
-    /// for the whole run, whatever becomes possible later: this run's data was
-    /// made without it.
+    /// Could not be read nor copied, and the user was told it is left alone.
+    /// That holds for the whole run, whatever becomes possible later: this
+    /// run's data was made without it.
     LeftAlone(String),
 }
 
@@ -123,7 +123,7 @@ pub fn load<T: Default + Serialize + DeserializeOwned>(
         (true, Ok(copy)) => Some(format!(
             "{name} was saved by a newer forestui, so some of it may not apply here. \
              The original is kept{}",
-            kept_as(copy)
+            kept_as(copy, &file.path)
         )),
         (true, Err(error)) => Some(format!(
             "{name} was saved by a newer forestui and could not be converted: {error}"
@@ -175,10 +175,11 @@ impl ConfigFile {
                 format!(
                     "{name} could not be read ({reason}). The original is kept{}. \
                      Quit forestui before repairing it",
-                    kept_as(copy)
+                    kept_as(copy, &self.path)
                 )
             }
             Err(error) => {
+                self.original = Original::LeftAlone(error.to_string());
                 format!("{name} could not be read ({reason}) and is left alone: {error}")
             }
         };
@@ -207,11 +208,9 @@ impl ConfigFile {
                 self.original = Original::Current;
                 Ok(copy)
             }
-            Err(error) => {
-                let reason = format!("no backup could be made ({error})");
-                self.original = Original::LeftAlone(reason.clone());
-                Err(io::Error::other(reason))
-            }
+            Err(error) => Err(io::Error::other(format!(
+                "no backup could be made ({error})"
+            ))),
         }
     }
 
@@ -289,9 +288,15 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn kept_as(copy: Option<PathBuf>) -> String {
-    copy.map(|path| format!(" as {}", file_name(&path)))
-        .unwrap_or_default()
+fn kept_as(copy: Option<PathBuf>, config: &Path) -> String {
+    copy.map(|copy| {
+        if copy.parent() == config.parent() {
+            format!(" as {}", file_name(&copy))
+        } else {
+            format!(" as {}", copy.display())
+        }
+    })
+    .unwrap_or_default()
 }
 
 /// Create a file that must not exist yet, readable by nobody else.
@@ -589,7 +594,7 @@ mod tests {
 
     #[test]
     fn without_a_copy_the_original_is_never_replaced() {
-        for original in [r#"{"list": "a"}"#, "broken"] {
+        for (original, saves_later) in [(r#"{"list": "a"}"#, true), ("broken", false)] {
             let (dir, path) = with(original);
             if !readonly(dir.path()) {
                 return;
@@ -598,11 +603,17 @@ mod tests {
             assert!(loaded.notice.unwrap().contains("no backup"), "said once");
             assert!(loaded.file.save(&fake(&[], 1)).is_err());
             assert_eq!(read(&path), original);
-            // "Left alone" was said, so it holds until the next start.
             writable(dir.path());
-            assert!(loaded.file.save(&fake(&[], 1)).is_err());
-            assert_eq!(read(&path), original);
-            assert_eq!(files(&dir), ["c.json"]);
+            let saved = loaded.file.save(&fake(&["a"], 1));
+            assert_eq!(saved.is_ok(), saves_later, "{original}");
+            if saves_later {
+                // Nothing was lost in the load: the copy still comes first.
+                assert_eq!(read(&dir.path().join("c.json.v0.bak")), original);
+            } else {
+                // "Left alone" was said, so it holds until the next start.
+                assert_eq!(read(&path), original);
+                assert_eq!(files(&dir), ["c.json"]);
+            }
         }
     }
 
@@ -670,6 +681,13 @@ mod tests {
         if !readonly(dir.path()) {
             return;
         }
+        // Said with its folder, or nobody would find it.
+        std::fs::write(&real, "broken").unwrap();
+        let notice = load::<Fake>(path.clone(), FAKE).notice.unwrap();
+        let copy = dotfiles.path().join("real.json.corrupt");
+        assert!(notice.contains(&*copy.to_string_lossy()), "{notice}");
+        std::fs::remove_file(copy).unwrap();
+        std::fs::write(&real, r#"{"list": "a"}"#).unwrap();
         let mut loaded = load::<Fake>(path, FAKE);
         assert_eq!(loaded.notice, None);
         loaded.file.save(&fake(&["b"], 0)).unwrap();
@@ -825,6 +843,10 @@ mod tests {
     fn every_settings_sample_loads_intact() {
         // What each version could not say yet, oldest first.
         let without: &[fn(&mut Settings)] = &[|_| {}];
+        // A field left out of the file while empty would be missing from the
+        // recorded shape too, and nobody would be told.
+        let skips = include_str!("../models.rs").contains("skip_serializing");
+        assert!(!skips, "write every field, empty or not");
         check_samples("settings", SETTINGS, every_setting(), without);
     }
 

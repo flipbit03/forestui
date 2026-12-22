@@ -197,7 +197,8 @@ needed.
 forestui only changes tmux options on the windows it opened and on its own
 session (`window-status-format` copies of yours with the tag and icon added,
 `set-titles`). When it exits it hands them back, except that the tabs it opened
-keep their tags. If you reload `.tmux.conf`, the copies follow within a second.
+keep their tags. On the server as a whole it turns on `focus-events`
+(explained below) and tells tmux that your terminal has true color. If you reload `.tmux.conf`, the copies follow within a second.
 
 ### Remote Control
 
