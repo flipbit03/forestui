@@ -211,7 +211,9 @@ General (editor, branch prefix), Appearance (theme, spinner, tabs), Claude (the
 integration, Remote Control, custom buttons), Terminal (title, activity ring).
 Tabs switch with a click, `←`/`→` on the tab bar, or `Ctrl+←`/`→` anywhere, and
 keep unsaved edits. Save writes `~/.config/forestui/settings.json`, says
-`Settings saved`, and applies at once.
+`Settings saved`, and applies at once. An editor in the file that is not in the
+list shows as `zed --wait (custom)`: it can be cycled away from and back to, and
+any save keeps it.
 
 ### UC-35: `Esc` cancels every dialog (P1)
 The settings file is unchanged, and a previewed theme is put back.
@@ -273,13 +275,15 @@ With a `gh` that sleeps for 30 seconds, every key still answers at once.
 it is created; `is_archived` follows `h`.
 
 ### UC-50: Archived worktrees stay reachable (P1)
-They sit in an `Archived` section, which `A` shows and hides.
+They sit in an `Archived` section, which `A` shows and hides. Hiding it with one
+of them selected moves the highlight and the page to its repository, or to the
+workspace that one is folded away in. Any other selection stays.
 
 ### UC-51: A restart restores everything but the selection (P0)
 The first repository is selected.
 
 ### UC-52: Two forests share nothing but the settings (P1)
-Separate configs, separate tmux sessions.
+Separate configs, separate tmux sessions. The settings are live: see UC-119.
 
 ## J. Single keys (sweep)
 
@@ -437,6 +441,8 @@ With no key pressed, and with its worktree names.
 ### UC-112: Worktrees made elsewhere show within 3 seconds (P0)
 
 ### UC-113: Reports drive the status on both rows (P0)
+A turn that ended with an agent still running keeps spinning; the last agent's
+end stops it. A question wins over the spinner.
 
 ### UC-114: Adding a workspace absorbs its repositories (P0)
 One entry each, never two.
@@ -464,7 +470,12 @@ Start once on each of these, for `settings.json` and for the forest's
 - **A read-only folder:** forestui starts and says so once. The file is never
   replaced without a copy.
 
-A backup that exists is never overwritten: the next one gets a number.
+A backup that exists is never overwritten. There is one for each old version, the
+first, and no `.bak.2`. Broken files are numbered: each holds other text.
+
+Then with `settings.json` as a link: to a file, to a missing file (a save creates
+it there), and into a missing folder (a save fails and names the folder). The link
+is never replaced, and forestui starts every time.
 
 ### UC-118: A tmux that stops answering never freezes forestui (P0)
 Put a `tmux` first on `PATH` that holds back the replies of `tmux -C`, and hold
@@ -472,3 +483,33 @@ them. Press `t`, then move around, open Settings and close it: every key answers
 at once. After the wait one notification says the window was not opened, or may
 still open if tmux had already been asked for it, and nothing is opened a second
 time. `e` pressed twice opens one editor. `q` waits, and a second `q` quits.
+
+### UC-119: Settings are shared live (P0, sweep)
+Two forestuis on two forests. A theme, a tab look or a sidebar width saved in one
+shows in the other well under a second later, both ways, and so does an edit made
+to the file. Then, with Settings open in one and a branch prefix half typed:
+
+- a change saved in the other appears in the dialog, and the typed text stays
+- Save writes the prefix only; Cancel brings nothing old back
+
+A half-written file changes nothing. Nothing rewrites the file while idle.
+
+### UC-120: The spinner lasts until the session is free (P0)
+In `scripts/sandbox.sh`, with a real Claude. Watch the tab, the outer title, the
+sidebar row and the card, which must agree:
+
+| Do | Must show |
+|---|---|
+| two background subagents of different lengths | one unbroken spinner, `2 agents running`, then `1 agent running`; `✓` only after the last |
+| a `/goal` that needs several turns | one unbroken spinner, no `✓` in between |
+| a subagent that needs an approval | `!`, and on the card `wants to run: <command>`; the spinner is back at once when approved |
+| a background shell command | no spinner; `1 command running` |
+| `Esc`, with and without a subagent running | with one: still spinning; without: stops in half a second |
+| stop a subagent (`x` on it) | the spinner stops |
+| `claude --model no-such-model`, one prompt | `✗ model not available` |
+| `/model` | nothing changes |
+
+### UC-121: True color is added once (P1)
+Start forestui on three forests on one tmux server. `tmux show -s` (under `tu`)
+lists one `*:RGB` and one `*:Tc`, and none are added when `~/.tmux.conf` has them.
+They are still there after `q`.

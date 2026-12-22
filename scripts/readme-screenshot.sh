@@ -179,11 +179,13 @@ ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 } > "$tdir/$sid.jsonl"
 beat() { # status seq
   jq -n -c --arg sid "$sid" --argjson pid "$$" --arg pane "${TMUX_PANE:-}" --arg cwd "$cwd" \
-    --arg status "$1" --argjson seq "$2" \
-    '{session_id:$sid,pid:$pid,tmux_pane:$pane,cwd:$cwd,status:$status,seq:$seq}' \
+    --arg status "$1" --argjson seq "$2" --argjson agents "$agents" \
+    '{session_id:$sid,pid:$pid,tmux_pane:$pane,cwd:$cwd,status:$status,seq:$seq,agents:$agents}' \
     > "$HOME/.config/forestui/live/.$sid.tmp"
   mv "$HOME/.config/forestui/live/.$sid.tmp" "$HOME/.config/forestui/live/$sid.json"
 }
+agents='[]'
+[ "$name" = "api:auth" ] && agents='[{"id":"a1","type":"Explore"},{"id":"a2","type":"Explore"}]'
 printf '%s\n' "claude (README scene) — $name: $state"
 beat working 1
 case "$state" in

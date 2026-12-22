@@ -65,6 +65,9 @@ unprompted:
 
 - Never block the event loop: git, `gh`, tmux and folder scans run off it and
   come back as an `AppEvent`.
+- `settings.json` is shared by every running forestui. Change a setting only through
+  `App::change_settings`, which saves that change on top of what the file says now,
+  and never assume a setting keeps its value.
 - The main loop is the only writer of the config files. Tasks send results as
   data; the fold saves them, and announces success only once they are saved.
 - Results arrive late. Drop one whose selection has moved on, whose repository
@@ -95,6 +98,9 @@ unprompted:
 
 - A running process is the only proof that a session is live. Files say which
   session a process runs, never that it runs.
+- A turn that ended is not a session that is free: its agents may still run, or a
+  `/goal` may go on with no event. Claude's own record says when it is free; the
+  hooks only say what it is doing (`services/live_state.rs`).
 - Never start a second Claude on a running conversation: they would fork it.
 - Window and session names are untrusted text that reaches a shell; a repository
   can set them. Quote them literally, and never parse them.

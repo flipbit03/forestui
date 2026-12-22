@@ -29,7 +29,10 @@
 #     show) and `web` and a plain folder `notes`. `--workspace <path>` (repeatable) stages a real one
 #     instead: every direct child that is a git repository is cloned in, every
 #     other direct child folder is created empty — again, the original is
-#     never touched.
+#     never touched;
+#   - a script, `<sandbox>/second`, that starts a second forestui in another
+#     terminal tab, on an empty forest of its own: for what two running at once
+#     share.
 #
 # Every repository, worktree and workspace folder (with its children) the
 # sandbox starts with is pre-trusted in Claude, so no folder-trust dialog stops a session there. Claude trusts
@@ -372,6 +375,12 @@ sandbox_env=(
   # This source build installs its own plugin by itself, as a release would.
   FORESTUI_PLUGIN_AUTO_INSTALL=1
 )
+# The second forestui. Its Claude tabs get the login from the tmux server, which
+# this one starts, so the script needs no token.
+printf '#!/bin/sh\nexec %s--no-self-update %q\n' \
+  "$(printf '%q ' "${sandbox_env[@]}" "$FUI")" "$ROOT/forest2" > "$ROOT/second"
+chmod 700 "$ROOT/second"
+
 # The token goes in through the environment, after the CLAUDE_* strip above
 # was worked out — never on a command line, where `ps` would show it.
 if [ -n "$TOKEN" ]; then
@@ -388,6 +397,8 @@ cat <<EOF
   each node starts Claude in its own folder.
   The first prompt in the sandbox's fresh Claude config can be swallowed by
   Claude's first-run notices; just send it again.
+  For a second forestui, on another forest but with the same settings, run this in
+  another terminal tab, outside tmux:  $ROOT/second
   Quit forestui with q, then detach (or close the tab) to clean everything up.
 
 EOF

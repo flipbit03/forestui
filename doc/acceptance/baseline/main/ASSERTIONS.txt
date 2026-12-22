@@ -104,6 +104,8 @@ PASS UC-112    external-add-within-3s                         expected=yes      
 PASS UC-112    external-remove-within-3s                      expected=yes                          actual=yes
 PASS UC-113    working-icon-on-workspace                      expected=yes                          actual=yes
 PASS UC-113    working-icon-on-repository                     expected=yes                          actual=yes
+PASS UC-113    a-question-wins                                expected=yes                          actual=yes
+PASS UC-113    spins-while-an-agent-runs                      expected=yes                          actual=yes
 PASS UC-113    icon-follows-the-report                        expected=yes                          actual=yes
 PASS UC-114    top-level-first                                expected=yes                          actual=yes
 PASS UC-114    absorbed                                       expected=yes                          actual=yes
@@ -134,3 +136,5 @@ PASS UC-115    held-at-the-minimum                            expected=19       
 PASS UC-115    held-at-half-the-body                          expected=69                           actual=69
 PASS UC-115    double-click-resets                            expected=34                           actual=34
 PASS UC-115    reset-saved                                    expected=35                           actual=35
+PASS UC-119    half-written-changes-nothing                   expected=34                           actual=34
+PASS UC-119    applies-at-once                                expected=44                           actual=44
