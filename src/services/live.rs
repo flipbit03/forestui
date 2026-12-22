@@ -1186,6 +1186,59 @@ mod tests {
         assert_eq!((running(&end), end.shells), (vec![], 0));
     }
 
+    /// Esc ends the agents the turn was waiting for without a word, and leaves
+    /// the ones running on their own.
+    #[cfg(unix)]
+    #[test]
+    fn the_script_forgets_the_agents_esc_ended() {
+        let Some(script) = Script::new() else {
+            return;
+        };
+        script.fire("UserPromptSubmit", "");
+        for id in ["fg", "bg"] {
+            script.fire(
+                "SubagentStart",
+                &format!(r#""agent_id":"{id}","agent_type":"Explore""#),
+            );
+        }
+        let launched = script.fire(
+            "PostToolUse",
+            r#""tool_name":"Agent","tool_response":{"status":"async_launched","agentId":"bg"}"#,
+        );
+        assert_eq!(running(&launched), ["fg", "bg"]);
+        script.fire(
+            "PermissionRequest",
+            r#""agent_id":"fg","agent_type":"Explore","tool_name":"Bash","tool_input":{"command":"ls"}"#,
+        );
+        let esc = script.fire("Interrupt", "");
+        assert_eq!((esc.status.as_str(), &esc.ask), ("idle", &None));
+        assert_eq!(running(&esc), ["bg"]);
+        assert_eq!(running(&script.fire("UserPromptSubmit", "")), ["bg"]);
+        // Listed at a turn's end, it runs on its own too.
+        script.fire(
+            "Stop",
+            r#""background_tasks":[{"id":"late","type":"subagent","status":"running"}]"#,
+        );
+        assert_eq!(running(&script.fire("Interrupt", "")), ["late"]);
+    }
+
+    /// A question about a huge script reaches the user as fast as any other.
+    #[cfg(unix)]
+    #[test]
+    fn the_script_is_quick_about_a_long_command() {
+        let Some(script) = Script::new() else {
+            return;
+        };
+        let long = "word ".repeat(20_000);
+        let start = std::time::Instant::now();
+        let asked = script.fire(
+            "PermissionRequest",
+            &format!(r#""tool_name":"Bash","tool_input":{{"command":"{long}"}}"#),
+        );
+        assert_eq!(asked.ask.unwrap().text.len(), 200);
+        assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+    }
+
     /// A teammate is listed as running even while it idles, and under an id
     /// of its own; a workflow's agents are not listed at all.
     #[cfg(unix)]
@@ -1289,6 +1342,12 @@ mod tests {
         assert_eq!(
             (failed.status.as_str(), failed.error.as_str()),
             ("error", "rate_limit")
+        );
+        // Nobody has looked yet when Claude reports itself idle.
+        let later = script.fire("Notification", "");
+        assert_eq!(
+            (later.status.as_str(), later.error.as_str()),
+            ("idle", "rate_limit")
         );
         let next = script.fire("UserPromptSubmit", "");
         assert_eq!(next.error, "");

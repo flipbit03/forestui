@@ -99,7 +99,8 @@ trap 'release; exit 1' INT TERM HUP
 # it. Next to them, details forestui shows or checks against Claude's own
 # busy/idle record:
 #
-#   agents   the subagents, workflows and teammates running now
+#   agents   the subagents, workflows and teammates running now; `background`
+#            marks those known to go on without the turn that started them
 #   shells   commands left running in the background, as of the last Stop
 #   ask      what the user is being asked, by whom (`agent`, empty for the
 #            main conversation), since when, and the status to go back to
@@ -119,8 +120,9 @@ next=$(printf '%s' "$input" | jq -c --arg event "$event" --argjson old "$old" '
       ask: ($old.ask // null), error: ($old.error // "")
     } | del(.waiting_tool)) as $was
 
-  # One line of text, short enough for a card.
-  | def line: tostring | gsub("[[:cntrl:][:space:]]+"; " ") | .[0:200];
+  # One line of text, short enough for a card. Cut before it is cleaned too:
+  # a long script would keep gsub busy for seconds.
+  | def line: tostring | .[0:1000] | gsub("[[:cntrl:][:space:]]+"; " ") | .[0:200];
     def report(word): .status = word | .seq += 1;
     def waits: .status == "permission" or .status == "question";
     # The main conversation moved on, so nothing it asked is still open. A
@@ -156,7 +158,7 @@ next=$(printf '%s' "$input" | jq -c --arg event "$event" --argjson old "$old" '
       ($in.background_tasks // null) as $list
       | if ($list | type) != "array" then . else
           [$list[] | select(.type == "subagent" or .type == "workflow")
-            | {id: .id, type: (if .type == "workflow" then "workflow" else (.agent_type // "") end)}] as $listed
+            | {id: .id, type: (if .type == "workflow" then "workflow" else (.agent_type // "") end), background: true}] as $listed
           | ([$list[].type]) as $types
           | .agents = ($listed + [.agents[]
               | . as $a
@@ -183,9 +185,12 @@ next=$(printf '%s' "$input" | jq -c --arg event "$event" --argjson old "$old" '
       # Only the tool that was waiting ends the wait, and only the agent that
       # asked for it: another one finishing alongside must not hide the
       # question, and a late result must never reopen a turn that ended.
-      if waits and $tool == (.ask.tool // $tool) and $agent == (.ask.agent // "")
-      then (.ask.was // "working") as $before | .ask = null | report($before)
-      else empty end
+      ($in.tool_response | if type == "object" and .status != "completed" then .agentId else null end) as $launched
+      | if waits and $tool == (.ask.tool // $tool) and $agent == (.ask.agent // "")
+        then (.ask.was // "working") as $before | .ask = null | report($before)
+        elif $launched != null and any(.agents[]; .id == $launched)
+        then .agents |= map(if .id == $launched then .background = true else . end)
+        else empty end
     elif $event == "ElicitationResult" then
       if .status == "question" then (.ask.was // "working") as $before | .ask = null | report($before)
       else empty end
@@ -203,7 +208,10 @@ next=$(printf '%s' "$input" | jq -c --arg event "$event" --argjson old "$old" '
     elif $event == "Stop" then in_flight | main_moved_on("done")
     elif $event == "StopFailure" then
       .error = ($in.error // "" | line) | main_moved_on("error")
-    elif $event == "Interrupt" then main_moved_on("idle")
+    elif $event == "Interrupt" then
+      # Esc ends the agents the turn was waiting for, and nothing reports that.
+      .agents |= map(select(.background or (.type | startswith("workflow"))))
+      | drop_orphan_ask | main_moved_on("idle")
     else empty end
 ' 2>/dev/null)
 [ -n "$next" ] || exit 0

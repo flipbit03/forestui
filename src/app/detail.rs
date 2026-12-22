@@ -12,7 +12,7 @@
 
 use super::App;
 use crate::agent_status::Indicator;
-use crate::models::Speaker;
+use crate::models::{CustomClaudeButton, Speaker};
 use crate::services::live_state;
 use crate::theme;
 use ratatui::style::Style;
@@ -28,11 +28,12 @@ pub enum Action {
     Files,
     ClaudeNew,
     ClaudeYolo,
-    ClaudeCustom(usize),
+    /// With the button itself: the list may change under the pane.
+    ClaudeCustom(CustomClaudeButton),
     ResumeSession(usize),
     ResumeYolo(usize),
     ResumeCustom {
-        button: usize,
+        button: CustomClaudeButton,
         session: usize,
     },
     /// Switch to the tab a live session runs in. The window is carried, not
@@ -514,20 +515,20 @@ fn claude(nodes: &mut Vec<DetailNode>, app: &App) {
 }
 
 /// The user's own Claude buttons, which follow both the new-session and the
-/// resume controls. `action` maps a button index to the action it fires in
+/// resume controls. `action` maps a button to the action it fires in
 /// this particular row. Accent like the built-ins beside them — YOLO-style
 /// or not, the launch rows are one standardized vocabulary.
 fn custom_controls<'a>(
     app: &'a App,
-    action: impl Fn(usize) -> Action + 'a,
+    action: impl Fn(CustomClaudeButton) -> Action + 'a,
 ) -> impl Iterator<Item = ControlSpec> + 'a {
-    app.settings
-        .custom_buttons
-        .iter()
-        .enumerate()
-        .map(move |(index, custom)| {
-            ControlSpec::new(action(index), custom.label.as_str(), theme::Variant::Accent)
-        })
+    app.settings.custom_buttons.iter().map(move |custom| {
+        ControlSpec::new(
+            action(custom.clone()),
+            custom.label.as_str(),
+            theme::Variant::Accent,
+        )
+    })
 }
 
 /// Shared by the issue header and the per-session refresh indicator.
@@ -651,8 +652,14 @@ fn sessions(nodes: &mut Vec<DetailNode>, app: &App) {
             .collect();
         // While Claude asks for something, that is what matters: it takes the
         // last turn's place, so the card keeps its height.
+        // The icon has the last word: it may know of an answer that no hook
+        // has reported yet.
+        let waiting = matches!(
+            app.agent_glyph(&session.id),
+            Some((Indicator::Permission | Indicator::Question, _))
+        );
         let asked = live
-            .filter(|live| !live.suspended)
+            .filter(|live| waiting && !live.suspended)
             .and_then(|live| live.activity.ask.as_deref());
         if asked.is_some() {
             turns.pop();
@@ -914,7 +921,6 @@ mod tests {
     use super::*;
     use crate::app::test_support::{app_with_fixture, key};
     use crate::models::ClaudeSession;
-    use crate::models::CustomClaudeButton;
     use ratatui::crossterm::event::KeyCode;
 
     #[tokio::test]

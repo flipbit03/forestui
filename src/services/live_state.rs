@@ -136,7 +136,8 @@ pub struct Activity {
     pub commands: usize,
     /// What the user is being asked, while they are.
     pub ask: Option<String>,
-    /// Why the last turn failed, in Claude's word; empty unless it did.
+    /// Why the last turn failed, in Claude's word; empty unless it did. Kept
+    /// while the session idles, for a failure not looked at yet.
     pub error: String,
 }
 
@@ -150,7 +151,7 @@ fn free(state: AgentState) -> bool {
 
 /// Put the two together. `claude` is its status and when it last changed.
 pub fn combine(reported: Reported, claude: Option<(ClaudeStatus, u64)>) -> Activity {
-    use AgentState::{Error, Idle, Permission, Question, Working};
+    use AgentState::{Idle, Permission, Question, Working};
     let Reported { state, at, details } = reported;
     let asking = matches!(state, Permission | Question);
     let asked_at = details.ask.as_ref().map_or(at, |ask| ask.at);
@@ -200,11 +201,9 @@ pub fn combine(reported: Reported, claude: Option<(ClaudeStatus, u64)>) -> Activ
             Permission | Question => details.ask.as_ref().and_then(Ask::sentence),
             _ => None,
         },
-        error: if state == Error {
-            details.error.clone()
-        } else {
-            String::new()
-        },
+        // Whatever came after it: the card keeps showing a failure nobody has
+        // seen, and the script clears this when the next turn starts.
+        error: details.error.clone(),
     }
 }
 
@@ -450,7 +449,9 @@ mod tests {
             combine(at(Error, 100, &details), Some((ClaudeStatus::Idle, 110))).error,
             "rate_limit"
         );
-        assert_eq!(combine(at(Done, 100, &details), None).error, "");
+        // Idle since, with the failure perhaps not looked at yet.
+        let idle = combine(at(Idle, 900, &details), Some((ClaudeStatus::Idle, 110)));
+        assert_eq!((idle.state, idle.error.as_str()), (Idle, "rate_limit"));
     }
 
     #[test]

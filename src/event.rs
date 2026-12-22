@@ -86,7 +86,7 @@ pub struct ResumeCheck {
     pub home: String,
     pub session_id: String,
     pub yolo: bool,
-    pub custom_button: Option<usize>,
+    pub custom_button: Option<crate::models::CustomClaudeButton>,
     pub seed: Option<String>,
 }
 

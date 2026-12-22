@@ -500,10 +500,6 @@ impl App {
         }
     }
 
-    fn custom_button(&self, index: usize) -> Option<CustomClaudeButton> {
-        self.settings.custom_buttons.get(index).cloned()
-    }
-
     fn session_id(&self, index: usize) -> Option<String> {
         self.sessions
             .as_ref()
@@ -550,7 +546,7 @@ impl App {
         index: usize,
         path: &str,
         yolo: bool,
-        custom_button: Option<usize>,
+        custom_button: Option<&CustomClaudeButton>,
     ) -> bool {
         // A resume of this session was just checked or started: a second
         // click must not start another Claude — whether or not the live map
@@ -583,7 +579,7 @@ impl App {
             home: self.session_home(path, session),
             session_id: session.id.clone(),
             yolo,
-            custom_button,
+            custom_button: custom_button.cloned(),
             seed: self.session_window_name(index),
         };
         self.resumes.begin_check(&check.session_id);
@@ -693,13 +689,6 @@ impl App {
             );
             return;
         }
-        let custom = check.custom_button.and_then(|i| self.custom_button(i));
-        // The button was removed while the check ran: starting a plain
-        // Claude instead would not be what was clicked.
-        if check.custom_button.is_some() && custom.is_none() {
-            self.notify("That button no longer exists", Severity::Warning);
-            return;
-        }
         // The live map may still show the session in the window of a Claude
         // that just exited, until the new one reports; that sighting must
         // not end the hold.
@@ -711,7 +700,7 @@ impl App {
             &check.home,
             Some(&check.session_id),
             check.yolo,
-            custom,
+            check.custom_button,
             check.seed,
         );
     }
@@ -784,10 +773,8 @@ impl App {
             Action::Files => self.open_in_file_manager(&launch),
             Action::ClaudeNew => self.start_claude(&launch, None, false, None, None),
             Action::ClaudeYolo => self.start_claude(&launch, None, true, None, None),
-            Action::ClaudeCustom(index) => {
-                if let Some(button) = self.custom_button(index) {
-                    self.start_claude(&launch, None, false, Some(button), None);
-                }
+            Action::ClaudeCustom(button) => {
+                self.start_claude(&launch, None, false, Some(button), None);
             }
             Action::ResumeSession(index) => {
                 if !self.guard_open_session(index, &path, false, None)
@@ -808,9 +795,8 @@ impl App {
                 }
             }
             Action::ResumeCustom { button, session } => {
-                if !self.guard_open_session(session, &path, false, Some(button))
-                    && let (Some(id), Some(button)) =
-                        (self.session_id(session), self.custom_button(button))
+                if !self.guard_open_session(session, &path, false, Some(&button))
+                    && let Some(id) = self.session_id(session)
                     && let Some(home) = self.resume_dir(session, &path)
                 {
                     let seed = self.session_window_name(session);

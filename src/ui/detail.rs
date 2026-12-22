@@ -1128,6 +1128,12 @@ mod tests {
             ..Activity::default()
         });
         assert!(failed.contains("✗ usage limit"), "{failed}");
+        let unseen = show(Activity {
+            state: AgentState::Idle,
+            error: "rate_limit".into(),
+            ..Activity::default()
+        });
+        assert!(unseen.contains("✗ usage limit"), "not seen yet: {unseen}");
         let command = show(Activity {
             state: AgentState::Done,
             commands: 1,
@@ -1137,6 +1143,19 @@ mod tests {
         for screen in [&agents, &asking, &failed, &command] {
             assert_eq!(meta_row(screen), meta_row(&plain), "{screen}");
         }
+
+        // Answered, as far as the pane shows, with no hook to say so yet.
+        show(Activity {
+            state: AgentState::Permission,
+            ask: Some("wants to run: cargo publish".into()),
+            ..Activity::default()
+        });
+        app.agents
+            .tracker
+            .observe("abc", AgentState::Working, 99, false);
+        let answered = render(&mut app);
+        assert!(!answered.contains("wants to run"), "{answered}");
+        assert!(answered.contains("on it now"), "{answered}");
     }
 
     /// The launch row follows where the session runs (issue #76): nobody
