@@ -97,6 +97,18 @@ sandbox_socket() { printf '%s/tmux/tmux-%s/default' "$1" "$(id -u)"; }
 # without it, so a mistyped or crafted path can never become an `rm -rf`.
 MARKER=".fui-sandbox"
 
+# A Claude still exiting from the killed server can write into the tree while it is
+# being removed, or make it again right after. The marker is gone by then, and
+# `--cleanup` would refuse what is left: so only gone for a second is gone.
+remove_tree() {
+  local try
+  for try in 1 2 3 4 5 6; do
+    rm -rf "$1" 2>/dev/null || true
+    sleep 1
+    [ -e "$1" ] || return 0
+  done
+}
+
 if [ -n "$CLEANUP" ]; then
   if [ -L "$CLEANUP" ] || [ ! -d "$CLEANUP" ]; then
     echo "not a sandbox: $CLEANUP" >&2
@@ -111,13 +123,7 @@ if [ -n "$CLEANUP" ]; then
   fi
   sock="$(sandbox_socket "$resolved")"
   [ -S "$sock" ] && tmux -S "$sock" kill-server >/dev/null 2>&1 || true
-  # A Claude still exiting from the killed server can write into the tree
-  # while it is being removed, and the marker is gone after a first partial
-  # pass — so retry here rather than leave a directory `--cleanup` refuses.
-  for _ in 1 2 3 4 5; do
-    rm -rf "$resolved" 2>/dev/null && break
-    sleep 1
-  done
+  remove_tree "$resolved"
   [ -e "$resolved" ] && { echo "could not remove $resolved" >&2; exit 1; }
   echo "Removed $resolved"
   exit 0
@@ -215,7 +221,7 @@ cleanup() {
       echo "Sandbox kept at $ROOT."
     fi
   else
-    rm -rf "$ROOT"
+    remove_tree "$ROOT"
   fi
 }
 trap cleanup EXIT
@@ -351,7 +357,11 @@ SKIP_DANGEROUS="false"
 if [ -f "$REAL_HOME/.claude/settings.json" ]; then
   SKIP_DANGEROUS="$(jq -r '.skipDangerousModePermissionPrompt // false' "$REAL_HOME/.claude/settings.json" 2>/dev/null || echo false)"
 fi
-jq -n --argjson skip "${SKIP_DANGEROUS:-false}" '{skipDangerousModePermissionPrompt: $skip}' \
+# Without `tui`, a new config opens on a dialog offering the fullscreen renderer.
+# Enter accepts it and restarts Claude, and some versions lose what was typed.
+TUI="$(jq -r '.tui // empty' "$REAL_HOME/.claude/settings.json" 2>/dev/null || true)"
+jq -n --argjson skip "${SKIP_DANGEROUS:-false}" --arg tui "${TUI:-fullscreen}" \
+  '{skipDangerousModePermissionPrompt: $skip, tui: $tui}' \
   > "$CLAUDE_DIR/settings.json"
 
 # Everything below runs with the sandbox environment, and without anything a
@@ -372,6 +382,8 @@ sandbox_env=(
   CLAUDE_CONFIG_DIR="$CLAUDE_DIR"
   TMUX_TMPDIR="$SOCKDIR"
   FORESTUI_NO_AUTO_UPDATE=1
+  # No Claude update either: it would download into a sandbox that may be gone.
+  DISABLE_AUTOUPDATER=1
   # This source build installs its own plugin by itself, as a release would.
   FORESTUI_PLUGIN_AUTO_INSTALL=1
 )
@@ -395,8 +407,6 @@ cat <<EOF
   Open a Claude window with n (or y for YOLO) and use it as you normally would.
   The workspace (📁, below the repositories) folds open onto its repositories;
   each node starts Claude in its own folder.
-  The first prompt in the sandbox's fresh Claude config can be swallowed by
-  Claude's first-run notices; just send it again.
   For a second forestui, on another forest but with the same settings, run this in
   another terminal tab, outside tmux:  $ROOT/second
   Quit forestui with q, then detach (or close the tab) to clean everything up.
