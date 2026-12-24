@@ -37,7 +37,7 @@ start() {
     --env "TMUX_TMPDIR=$dir/tmux" --env "PATH=$dir/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin" \
     --env SHELL=/bin/sh -- env -u TMUX -u TMUX_PANE \
     -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME \
-    -u ZDOTDIR -u HISTFILE -u ENV "$@" >/dev/null
+    -u ZDOTDIR -u HISTFILE -u ENV "$@" >/dev/null || return 1
   grep -qx "$name" "$dir/sessions" || echo "$name" >> "$dir/sessions"
   echo "$name"
 }

@@ -132,6 +132,8 @@ pub struct Activity {
     /// `agents` rests on the plugin alone, which never hears of an agent the
     /// user stopped, while a dialog hides whether Claude is busy.
     pub unsure: bool,
+    /// The agents the plugin has not seen stop, running or not.
+    pub listed: Vec<String>,
     /// Agents running now.
     pub agents: usize,
     /// Commands left running in the background of a session that is
@@ -146,9 +148,10 @@ pub struct Activity {
 
 impl Activity {
     /// Opening a dialog changes nothing: a session that ran no agents before it,
-    /// and has reported nothing since, runs none now.
+    /// and has started none and reported nothing since, runs none now.
     pub fn settle(&mut self, before: &Self) {
-        if self.unsure && before.agents == 0 {
+        let started = self.listed.iter().any(|id| !before.listed.contains(id));
+        if self.unsure && before.agents == 0 && !started {
             self.agents = 0;
             self.state = before.state;
         }
@@ -201,6 +204,7 @@ pub fn combine(reported: Reported, claude: Option<(ClaudeStatus, u64)>) -> Activ
         state,
         vouched,
         unsure,
+        listed: details.agents.iter().map(|a| a.id.clone()).collect(),
         // A free session runs no agents, whatever a lost report left behind.
         agents: if quiet && vouched {
             0
@@ -490,6 +494,11 @@ mod tests {
         };
         assert_eq!(settled(&idle), (Done, 0));
         assert_eq!(settled(&busy), (Working, 1), "one that runs still does");
+        let before = combine(
+            at(Done, 100, &Details::default()),
+            Some((ClaudeStatus::Idle, 110)),
+        );
+        assert_eq!(settled(&before), (Working, 1), "started under the dialog");
     }
 
     #[test]

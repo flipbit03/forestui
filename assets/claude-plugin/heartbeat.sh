@@ -153,6 +153,7 @@ next=$(printf '%s' "$input" | jq -c --arg event "$event" --argjson old "$old" '
       | if $asker == "" or any(.agents[]; .id == $asker) then .
         else .ask.was as $before | .ask = null
           | if waits then report($before // "working") else . end end;
+    def teammate: .type as $type | .id | startswith("a" + $type + "-");
     # Everything Claude lists as running is running. Two kinds are not in
     # that list under the id they start and stop with: a teammate, which is
     # listed even while it idles, and the agents of a workflow.
@@ -166,8 +167,7 @@ next=$(printf '%s' "$input" | jq -c --arg event "$event" --argjson old "$old" '
               | . as $a
               | select(($listed | map(.id) | index($a.id)) == null)
               | select((($types | index("workflow")) != null and $a.type == "workflow-subagent")
-                    or (($types | index("teammate")) != null and ($a.id | startswith("a" + $a.type + "-"))))
-              | .background = true])
+                    or (($types | index("teammate")) != null and ($a | teammate)))])
           | .shells = ([$types[] | select(. == "shell" or . == "monitor")] | length)
           | drop_orphan_ask
         end;
@@ -213,7 +213,7 @@ next=$(printf '%s' "$input" | jq -c --arg event "$event" --argjson old "$old" '
       .error = ($in.error // "" | line) | main_moved_on("error")
     elif $event == "Interrupt" then
       # Esc ends the agents the turn was waiting for, and nothing reports that.
-      .agents |= map(select(.background or (.type | startswith("workflow"))))
+      .agents |= map(select(.background or teammate or (.type | startswith("workflow"))))
       | drop_orphan_ask | main_moved_on("idle")
     else empty end
 ' 2>/dev/null)

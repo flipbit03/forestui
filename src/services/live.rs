@@ -1233,6 +1233,7 @@ mod tests {
         script.fire("UserPromptSubmit", "");
         script.fire("SubagentStart", r#""agent_id":"abob-1","agent_type":"bob""#);
         let list = r#""background_tasks":[{"id":"t1","type":"teammate","status":"running"}]"#;
+        assert_eq!(running(&script.fire("Interrupt", "")), ["abob-1"]);
         script.fire("Stop", list);
         assert_eq!(running(&script.fire("Interrupt", "")), ["abob-1"]);
         let file = script.home.path().join(".config/forestui/live/s.json");
