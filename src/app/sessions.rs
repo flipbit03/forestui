@@ -410,10 +410,17 @@ impl App {
         // whose Claude exited stays out (that session is free again —
         // holding it hostage to a shell prompt helped nobody), and a
         // heartbeat only survives while its claude process does.
-        let fresh: HashMap<String, crate::services::live::LiveSession> = sessions
+        let mut fresh: HashMap<String, crate::services::live::LiveSession> = sessions
             .into_iter()
             .map(|session| (session.session_id.clone(), session))
             .collect();
+        for (id, session) in &mut fresh {
+            if let Some(before) = self.live.sessions.get(id)
+                && before.seq == session.seq
+            {
+                session.activity.settle(&before.activity);
+            }
+        }
         // A resumed session the live map now shows is guarded by the
         // map itself (Go to tab); its hold is no longer needed.
         self.resumes.settle(&fresh);

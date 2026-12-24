@@ -37,8 +37,8 @@ Run `tu usage` first. It is the reference for every `tu` command and key name.
 ```bash
 cargo build                                    # forestui re-executes itself: `cargo run` does not work
 F=.claude/skills/test-forestui/fixture.sh
-D=$($F new); echo "$D"                         # note it: Bash keeps no variables between calls
-$F up "$D"                                     # forestui, as the tu session `fui`
+D=$($F new); echo "$D"                         # note both: Bash keeps no variables between calls
+N=$($F up "$D"); echo "$N"                     # forestui, in a tu session such as `fui-x3Kd9a`
 ```
 
 It has its own home, Claude config, tmux server and forest, and a repository to add
@@ -51,7 +51,7 @@ fails. `$D/claude.log` lists how each Claude was started. Edit the stubs in
   grouped session: same windows, its own current one.
 - **A second forestui, sharing the settings:** `$F up "$D" fui-b other-forest`.
 - **tmux commands, detach and reattach:** `$F shell "$D"` is a shell in the tu
-  session `sh`. Type them there.
+  session it prints. Type them there.
 - **Settings and state on disk:** `$D/home/.config/forestui/settings.json` and
   `$D/forest/.forestui-config.json`.
 
@@ -67,12 +67,12 @@ $F down "$D"                                   # stops it all and deletes it
 ## Driving it
 
 ```bash
-tu press --name fui a                          # keys: `tu usage` has the names
-tu type --name fui "some text"
-tu mouse click --name fui --on-text "Terminal"
-tu wait --name fui --text "MAIN REPOSITORY" --timeout 10000
-tu screenshot --name fui | jq -r .content      # as text
-tu screenshot --name fui --png -o <scratchpad>/shot.png    # then Read it
+tu press --name $N a                           # keys: `tu usage` has the names
+tu type --name $N "some text"
+tu mouse click --name $N --on-text "Terminal"
+tu wait --name $N --text "MAIN REPOSITORY" --timeout 10000
+tu screenshot --name $N | jq -r .content      # as text
+tu screenshot --name $N --png -o <scratchpad>/shot.png    # then Read it
 ```
 
 - **Text to find things, PNG to judge them.** Color, focus, the selected row and

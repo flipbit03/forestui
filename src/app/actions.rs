@@ -65,6 +65,11 @@ impl App {
                 {
                     parent.integration_status = crate::services::claude_plugin::status();
                 }
+                if matches!(closed, Some(Modal::EditButton(_)))
+                    && let Some(Modal::CustomButtons(list)) = self.modals.last_mut()
+                {
+                    list.edit_dropped();
+                }
             }
             ModalOutcome::Push(child) => self.modals.push(*child),
             ModalOutcome::Effect(effect) => self.run_modal_effect(effect),
@@ -462,6 +467,7 @@ impl App {
             .unwrap_or(false);
         self.state.set_archived(worktree_id, !archived);
         self.refresh_sidebar_and_detail();
+        self.leave_hidden_row();
     }
 
     pub(super) fn action_delete(&mut self) {

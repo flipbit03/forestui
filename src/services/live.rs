@@ -1222,6 +1222,24 @@ mod tests {
         assert_eq!(running(&script.fire("Interrupt", "")), ["late"]);
     }
 
+    /// Esc stops the turn, not the teammates. What is asked stays the user's own.
+    #[cfg(unix)]
+    #[test]
+    fn the_script_keeps_teammates_and_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(script) = Script::new() else {
+            return;
+        };
+        script.fire("UserPromptSubmit", "");
+        script.fire("SubagentStart", r#""agent_id":"abob-1","agent_type":"bob""#);
+        let list = r#""background_tasks":[{"id":"t1","type":"teammate","status":"running"}]"#;
+        script.fire("Stop", list);
+        assert_eq!(running(&script.fire("Interrupt", "")), ["abob-1"]);
+        let file = script.home.path().join(".config/forestui/live/s.json");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
     /// A question about a huge script reaches the user as fast as any other.
     #[cfg(unix)]
     #[test]

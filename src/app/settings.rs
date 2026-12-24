@@ -52,12 +52,16 @@ impl App {
         // What a row says of its branch depends on the prefix.
         self.refresh_sidebar();
         // Buttons may have come or gone above the control the cursor is on.
-        if let Some((focused, _)) = focused
-            && let Some(index) = detail::drawn(&detail::content(self))
-                .iter()
-                .position(|(item, _)| *item == focused)
+        let items = detail::drawn(&detail::content(self));
+        if items != self.pane.drawn
+            && let Some((focused, _)) = focused
+            && let Some(index) = items.iter().position(|(item, _)| *item == focused)
         {
             self.pane.index = index;
+            // The next key may come before the next frame, and the index is only
+            // right for the new controls. A click was aimed at the old ones.
+            self.pane.drawn = items;
+            self.frame.hits.clear();
         }
         // The tabs' look, the spinner and the title; only what differs is sent.
         self.agents_sync();
@@ -326,6 +330,71 @@ mod tests {
         told(&mut here, &path);
         assert_eq!(Some(here.pane.index), at(&here));
         assert_eq!(here.pane.index, before + 1);
+        // A key pressed before the next frame acts on that same control.
+        assert_eq!(here.pane.drawn[here.pane.index].0, remove);
+    }
+
+    /// A press on the divider that moves nothing leaves the width another
+    /// forestui chose meanwhile.
+    #[tokio::test]
+    async fn a_press_on_the_divider_keeps_the_new_width() {
+        let _guard = crate::theme::test_lock();
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("settings.json");
+        let ((_a, mut here), (_b, mut there)) = (running(&path), running(&path));
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|f| crate::ui::draw(f, &mut here))
+            .expect("draw");
+        let column = here.frame.sidebar.width - 1;
+        let mouse = |kind| {
+            AppEvent::Term(ratatui::crossterm::event::Event::Mouse(
+                ratatui::crossterm::event::MouseEvent {
+                    kind,
+                    column,
+                    row: 20,
+                    modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+                },
+            ))
+        };
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        here.handle_event(mouse(MouseEventKind::Down(MouseButton::Left)));
+        assert!(here.divider.dragging);
+        set(&mut there, |s| s.sidebar_width = 55).unwrap();
+        told(&mut here, &path);
+        here.handle_event(mouse(MouseEventKind::Up(MouseButton::Left)));
+        assert_eq!(here.divider.width, 55);
+    }
+
+    /// Looking at a button and leaving it alone must not cost the ones another
+    /// forestui adds.
+    #[tokio::test]
+    async fn a_button_looked_at_does_not_freeze_the_list() {
+        let _guard = crate::theme::test_lock();
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("settings.json");
+        let ((_a, mut here), (_b, mut there)) = (running(&path), running(&path));
+        set(&mut there, |s| s.custom_buttons = vec![button("one")]).unwrap();
+        told(&mut here, &path);
+        here.handle_key(key(KeyCode::Char('s')));
+        let list = dialog(&mut here).custom_buttons.clone();
+        here.modals
+            .push(Modal::CustomButtons(crate::modal::CustomButtonsModal::new(
+                list,
+            )));
+        here.handle_key(key(KeyCode::Char('e')));
+        set(&mut there, |s| s.custom_buttons.insert(0, button("two"))).unwrap();
+        told(&mut here, &path);
+        here.handle_key(key(KeyCode::Esc));
+        set(&mut there, |s| s.custom_buttons.push(button("three"))).unwrap();
+        told(&mut here, &path);
+        here.handle_key(key(KeyCode::Char('s')));
+        let labels: Vec<_> = dialog(&mut here)
+            .custom_buttons
+            .iter()
+            .map(|b| b.label.clone())
+            .collect();
+        assert_eq!(labels, ["two", "one", "three"]);
     }
 
     #[tokio::test]

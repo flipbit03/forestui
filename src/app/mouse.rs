@@ -480,6 +480,9 @@ impl App {
     fn release_divider(&mut self) {
         if self.divider.release() {
             self.save_sidebar_width();
+        } else {
+            // Another forestui may have chosen one during the press.
+            self.divider.width = self.settings.sidebar_width;
         }
         self.redraw = true;
     }

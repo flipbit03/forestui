@@ -11,6 +11,8 @@ pub struct CustomButtonsModal {
     pub selected: usize,
     /// Index being edited, so the child's result lands in the right slot.
     pub editing: Option<usize>,
+    /// What the list became elsewhere while one of its buttons is edited.
+    changed: Option<Vec<CustomClaudeButton>>,
 }
 
 impl CustomButtonsModal {
@@ -19,26 +21,50 @@ impl CustomButtonsModal {
             buttons,
             selected: 0,
             editing: None,
+            changed: None,
         }
     }
 
     pub(super) fn apply_edit(&mut self, button: CustomClaudeButton) {
-        match self.editing.take() {
-            Some(index) if index < self.buttons.len() => self.buttons[index] = button,
-            _ => self.buttons.push(button),
+        let mut slot = self.editing.take().filter(|i| *i < self.buttons.len());
+        if let Some(now) = self.changed.take() {
+            // The same button, wherever it is in the list by now.
+            slot = slot.and_then(|i| now.iter().position(|b| *b == self.buttons[i]));
+            self.follow(now);
+        }
+        match slot {
+            Some(index) => self.buttons[index] = button,
+            None => self.buttons.push(button),
         }
     }
 
+    /// The edit was left without saving it.
+    pub fn edit_dropped(&mut self) {
+        self.editing = None;
+        if let Some(now) = self.changed.take() {
+            self.follow(now);
+        }
+    }
+
+    fn follow(&mut self, now: Vec<CustomClaudeButton>) {
+        self.selected = self.selected.min(now.len().saturating_sub(1));
+        self.buttons = now;
+    }
+
     /// The saved buttons changed from `was` to `now` under this list. It follows
-    /// unless it has been edited, or one of its buttons is being.
+    /// unless it has been edited: at once, or when the edit of a button is over.
     pub(super) fn buttons_changed(
         &mut self,
         was: &[CustomClaudeButton],
         now: &[CustomClaudeButton],
     ) {
-        if self.buttons == was && self.editing.is_none() {
-            self.buttons = now.to_vec();
-            self.selected = self.selected.min(now.len().saturating_sub(1));
+        if self.changed.as_deref().unwrap_or(&self.buttons) != was {
+            return;
+        }
+        if self.editing.is_some() {
+            self.changed = Some(now.to_vec());
+        } else {
+            self.follow(now.to_vec());
         }
     }
 
@@ -99,6 +125,32 @@ impl CustomButtonsModal {
 mod tests {
     use super::*;
     use crate::modal::test_support::key;
+
+    /// An edit lands on its button, though the list changed under it.
+    #[test]
+    fn an_edit_finds_its_button_in_a_changed_list() {
+        let make = |name: &str| CustomClaudeButton {
+            label: name.into(),
+            prefix: name.into(),
+            command: "claude".into(),
+        };
+        let labels = |modal: &CustomButtonsModal| {
+            let all: Vec<_> = modal.buttons.iter().map(|b| b.label.clone()).collect();
+            all.join(" ")
+        };
+        let edited = |now: &[CustomClaudeButton]| {
+            let was = [make("a"), make("b")];
+            let mut modal = CustomButtonsModal::new(was.to_vec());
+            modal.selected = 1;
+            modal.handle_key(key(KeyCode::Char('e')));
+            modal.buttons_changed(&was, now);
+            assert_eq!(labels(&modal), "a b", "not under the edit");
+            modal.apply_edit(make("B"));
+            labels(&modal)
+        };
+        assert_eq!(edited(&[make("new"), make("b"), make("a")]), "new B a");
+        assert_eq!(edited(&[make("a")]), "a B", "deleted elsewhere");
+    }
 
     #[test]
     fn custom_buttons_reorder_and_delete() {

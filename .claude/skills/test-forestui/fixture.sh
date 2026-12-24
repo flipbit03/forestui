@@ -4,10 +4,12 @@
 # developer's tmux, settings, forest or Claude sessions.
 #
 #   fixture.sh new                          make one and print its folder, <dir>
-#   fixture.sh up <dir> [name] [forest]     start forestui in it, as tu session
-#                                           <name> (fui), on <dir>/<forest> (forest)
-#   fixture.sh shell <dir> [name]           a shell in it (sh); tmux commands typed
-#                                           there reach the fixture's server only
+#   fixture.sh up <dir> [name] [forest]     start forestui in it on <dir>/<forest>
+#                                           (forest), and print its tu session:
+#                                           <name> (fui) and the fixture's suffix
+#   fixture.sh shell <dir> [name]           a shell in it (sh), the same way; tmux
+#                                           commands typed there reach the fixture's
+#                                           server only
 #   fixture.sh down <dir>                   stop all of it and delete <dir>
 #
 # FUI_BIN is the build to run, target/debug/forestui of this checkout by default.
@@ -17,7 +19,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
 bin="${FUI_BIN:-$here/target/debug/forestui}"
 size="${FUI_SIZE:-140x45}"
-usage() { sed -n '2,15p' "$0"; exit 1; }
+usage() { sed -n '2,17p' "$0"; exit 1; }
 
 # Only a folder this script made: `down` deletes it.
 fixture() {
@@ -26,14 +28,18 @@ fixture() {
 }
 
 # start <dir> <name> <command...>: tu's daemon has an environment of its own, so
-# everything is passed by hand. tmux reads $TMUX before TMUX_TMPDIR.
+# everything is passed by hand. tmux reads $TMUX before TMUX_TMPDIR. tu's session
+# names are shared by everyone on the machine, hence the suffix.
 start() {
-  local dir="$1" name="$2"; shift 2
-  grep -qx "$name" "$dir/sessions" || echo "$name" >> "$dir/sessions"
+  local dir="$1" name="$2-${1##*.}"; shift 2
   tu run --name "$name" --size "$size" --cwd "$dir" \
     --env "HOME=$dir/home" --env "CLAUDE_CONFIG_DIR=$dir/home/.claude" \
     --env "TMUX_TMPDIR=$dir/tmux" --env "PATH=$dir/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin" \
-    --env SHELL=/bin/sh -- env -u TMUX -u TMUX_PANE "$@" >/dev/null
+    --env SHELL=/bin/sh -- env -u TMUX -u TMUX_PANE \
+    -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME \
+    -u ZDOTDIR -u HISTFILE -u ENV "$@" >/dev/null
+  grep -qx "$name" "$dir/sessions" || echo "$name" >> "$dir/sessions"
+  echo "$name"
 }
 
 case "${1:-}" in
@@ -63,8 +69,9 @@ STUB
     dir="$(fixture "${2:-}")"; name="${3:-fui}"; forest="$dir/${4:-forest}"
     [ -x "$bin" ] || { echo "build it first: $bin" >&2; exit 1; }
     mkdir -p "$forest"
-    start "$dir" "$name" "$bin" --no-self-update "$forest"
+    name="$(start "$dir" "$name" "$bin" --no-self-update "$forest")"
     tu wait --name "$name" --text "forestui v" --timeout 15000 >/dev/null
+    echo "$name"
     ;;
   shell)
     dir="$(fixture "${2:-}")"
@@ -76,7 +83,7 @@ STUB
     # socket is named outright: this must never fall back to another server.
     sock="$dir/tmux/tmux-$(id -u)/default"
     if [ -S "$sock" ]; then
-      start "$dir" fixture-stop tmux -S "$sock" kill-server
+      start "$dir" fixture-stop tmux -S "$sock" kill-server >/dev/null
       for _ in $(seq 50); do pgrep -f "[-]-no-self-update $dir/" >/dev/null || break; sleep 0.1; done
     fi
     while read -r name; do tu kill --name "$name" >/dev/null 2>&1 || true; done < "$dir/sessions"

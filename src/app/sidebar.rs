@@ -194,7 +194,8 @@ impl App {
         }
     }
 
-    /// The archived section closed over the selected worktree: its repository
+    /// The selected worktree went into the archived section, or that section
+    /// closed over it: its repository
     /// is selected instead, or the workspace that one is folded away in.
     /// Otherwise the pane would describe a row that is not there.
     pub(super) fn leave_hidden_row(&mut self) {
@@ -319,6 +320,24 @@ mod tests {
         app.handle_key(key(KeyCode::Char('A')));
         assert!(app.state.selection.is_repository());
         assert_eq!(highlighted(&app), Some(app.state.selection));
+
+        // `h` hides a worktree the same way, unless its section is open.
+        for open in [false, true] {
+            if open {
+                app.handle_key(key(KeyCode::Char('A')));
+            }
+            app.handle_key(key(KeyCode::Down));
+            let selected = app.state.selection;
+            assert!(selected.is_worktree());
+            app.handle_key(key(KeyCode::Char('h')));
+            assert_eq!(app.state.selection == selected, open);
+            assert_eq!(highlighted(&app), Some(app.state.selection));
+            if open {
+                app.handle_key(key(KeyCode::Char('h')));
+                app.handle_key(key(KeyCode::Char('A')));
+            }
+        }
+        let (_dir, mut app) = app_with_fixture();
 
         // Anything else stays selected, through showing and hiding.
         app.handle_key(key(KeyCode::Down));

@@ -11,8 +11,8 @@
 //! still running can save a current file back without its version, so version 0
 //! may hold newer data.
 //!
-//! Nothing here stops a start, and no original is overwritten before a copy of
-//! it exists. What went wrong comes back as one line for the user.
+//! Nothing here stops a start, and the first original of each older version, and
+//! every broken one, is copied before it is overwritten. What went wrong comes back as one line for the user.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;

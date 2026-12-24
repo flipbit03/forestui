@@ -304,7 +304,7 @@ Separate configs, separate tmux sessions. The settings are live: see UC-119.
 | UC-65 | 0 | `e` again | no new tab |
 | UC-66 | 0 | `t` again | `term\|alpha:wt-a:2` |
 | UC-67 | 1 | `A` | the archived section toggles |
-| UC-68 | 0 | `h` | the worktree moves to Archived |
+| UC-68 | 0 | `h` | the worktree moves to Archived; the page moves to its repository while that section is hidden |
 | UC-69 | 0 | `h` again | it returns |
 | UC-70 | 2 | `r` | nothing changes |
 
@@ -506,7 +506,7 @@ sidebar row and the card, which must agree:
 | a background shell command | no spinner; `1 command running` |
 | `Esc`, with and without a subagent running | with one: still spinning; without: stops in half a second |
 | stop a subagent (`x` on it) | the spinner stops |
-| `claude --model no-such-model`, one prompt | `✗ model not available` |
+| `claude --model no-such-model`, one prompt, and leave the tab at once | `✗ model not available` |
 | `/model` | nothing changes |
 
 ### UC-121: True color is added once (P1)

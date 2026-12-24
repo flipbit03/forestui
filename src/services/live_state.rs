@@ -129,6 +129,9 @@ pub struct Activity {
     /// Claude's own record vouches for `state`, so reading its screen could
     /// only make it worse.
     pub vouched: bool,
+    /// `agents` rests on the plugin alone, which never hears of an agent the
+    /// user stopped, while a dialog hides whether Claude is busy.
+    pub unsure: bool,
     /// Agents running now.
     pub agents: usize,
     /// Commands left running in the background of a session that is
@@ -139,6 +142,17 @@ pub struct Activity {
     /// Why the last turn failed, in Claude's word; empty unless it did. Kept
     /// while the session idles, for a failure not looked at yet.
     pub error: String,
+}
+
+impl Activity {
+    /// Opening a dialog changes nothing: a session that ran no agents before it,
+    /// and has reported nothing since, runs none now.
+    pub fn settle(&mut self, before: &Self) {
+        if self.unsure && before.agents == 0 {
+            self.agents = 0;
+            self.state = before.state;
+        }
+    }
 }
 
 /// Not working and not waiting for the user.
@@ -156,6 +170,9 @@ pub fn combine(reported: Reported, claude: Option<(ClaudeStatus, u64)>) -> Activ
     let asking = matches!(state, Permission | Question);
     let asked_at = details.ask.as_ref().map_or(at, |ask| ask.at);
 
+    let unsure = matches!(claude, Some((ClaudeStatus::Dialog, _)))
+        && free(state)
+        && details.agent_count() > 0;
     let (state, vouched) = match claude {
         Some((ClaudeStatus::Waiting, _)) => {
             let asked = details.ask.as_ref().map(Ask::state);
@@ -164,9 +181,7 @@ pub fn combine(reported: Reported, claude: Option<(ClaudeStatus, u64)>) -> Activ
         }
         // The last report stands. The dialog covers the screen, so that has
         // nothing to add.
-        Some((ClaudeStatus::Dialog, _)) if free(state) && details.agent_count() > 0 => {
-            (Working, true)
-        }
+        Some((ClaudeStatus::Dialog, _)) if unsure => (Working, true),
         Some((ClaudeStatus::Dialog, _)) => (state, true),
         // A question newer than Claude's word: it has not caught up yet.
         Some((_, since)) if asking && since <= asked_at => (state, false),
@@ -185,6 +200,7 @@ pub fn combine(reported: Reported, claude: Option<(ClaudeStatus, u64)>) -> Activ
     Activity {
         state,
         vouched,
+        unsure,
         // A free session runs no agents, whatever a lost report left behind.
         agents: if quiet && vouched {
             0
@@ -452,6 +468,28 @@ mod tests {
         // Idle since, with the failure perhaps not looked at yet.
         let idle = combine(at(Idle, 900, &details), Some((ClaudeStatus::Idle, 110)));
         assert_eq!((idle.state, idle.error.as_str()), (Idle, "rate_limit"));
+    }
+
+    /// An agent the user stopped is still in the plugin's list. `/model` must
+    /// not bring it back to life.
+    #[test]
+    fn a_dialog_revives_no_stopped_agent() {
+        let details = Details {
+            agents: vec![Agent {
+                id: "a1".into(),
+                kind: "Explore".into(),
+            }],
+            ..Details::default()
+        };
+        let with = |status| combine(at(Done, 100, &details), Some((status, 110)));
+        let (idle, busy) = (with(ClaudeStatus::Idle), with(ClaudeStatus::Busy));
+        let settled = |before: &Activity| {
+            let mut dialog = with(ClaudeStatus::Dialog);
+            dialog.settle(before);
+            (dialog.state, dialog.agents)
+        };
+        assert_eq!(settled(&idle), (Done, 0));
+        assert_eq!(settled(&busy), (Working, 1), "one that runs still does");
     }
 
     #[test]

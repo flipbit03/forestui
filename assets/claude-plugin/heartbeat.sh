@@ -43,6 +43,8 @@ if [ "$event" = "SessionEnd" ]; then
   exit 0
 fi
 
+# What Claude asks for can hold a secret: these files are the user's alone.
+umask 077
 mkdir -p "$dir" 2>/dev/null || exit 0
 
 # Hooks of one session can overlap — a PostToolUse was seen running after the
@@ -164,7 +166,8 @@ next=$(printf '%s' "$input" | jq -c --arg event "$event" --argjson old "$old" '
               | . as $a
               | select(($listed | map(.id) | index($a.id)) == null)
               | select((($types | index("workflow")) != null and $a.type == "workflow-subagent")
-                    or (($types | index("teammate")) != null and ($a.id | startswith("a" + $a.type + "-"))))])
+                    or (($types | index("teammate")) != null and ($a.id | startswith("a" + $a.type + "-"))))
+              | .background = true])
           | .shells = ([$types[] | select(. == "shell" or . == "monitor")] | length)
           | drop_orphan_ask
         end;
