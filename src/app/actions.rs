@@ -65,6 +65,11 @@ impl App {
                 {
                     parent.integration_status = crate::services::claude_plugin::status();
                 }
+                if matches!(closed, Some(Modal::EditButton(_)))
+                    && let Some(Modal::CustomButtons(list)) = self.modals.last_mut()
+                {
+                    list.edit_dropped();
+                }
             }
             ModalOutcome::Push(child) => self.modals.push(*child),
             ModalOutcome::Effect(effect) => self.run_modal_effect(effect),
@@ -78,7 +83,7 @@ impl App {
         }
     }
 
-    /// Install, upgrade, overwrite or remove the plugin, then leave the dialog
+    /// Install, upgrade or remove the plugin, then leave the dialog
     /// showing what happened.
     ///
     /// Synchronous on purpose: this writes three small files inside the user's
@@ -92,15 +97,11 @@ impl App {
                 claude_plugin::install(false)
                     .map(|()| "Sessions started from now on are named after their tab.".to_string())
             }
-            // Reinstall writes the same bytes back; overwrite is the only path
-            // that discards a hand edit, and it is only reachable from a dialog
-            // whose button says so.
             IntegrationAction::Reinstall => {
                 claude_plugin::install(false).map(|()| "Shipped files rewritten.".to_string())
             }
-            IntegrationAction::Overwrite => {
-                claude_plugin::install(true).map(|()| "Local edits replaced.".to_string())
-            }
+            IntegrationAction::Downgrade => claude_plugin::install(true)
+                .map(|()| "Replaced with this build's files.".to_string()),
             IntegrationAction::Uninstall => claude_plugin::uninstall()
                 .map(|()| "Removed. Sessions already running keep their names.".to_string()),
             IntegrationAction::Close => return,
@@ -180,28 +181,13 @@ impl App {
                 pull_first,
                 base_branch,
             } => self.create_worktree(repo_id, name, branch, true, base_branch, pull_first),
-            ModalResult::SettingsSaved(settings) => {
-                self.settings = *settings;
-                // On every path that reaches Save the picker has already made
-                // active == theme_name (commit applies, Esc reverts), so this
-                // is not correction but ownership: the fold applies the state
-                // it was handed, rather than trusting a dialog to have left
-                // the global in the right place.
-                crate::theme::set_active(&self.settings.theme_name);
-                if let Err(error) = self.save_settings() {
+            ModalResult::SettingsSaved { from, to } => {
+                if let Err(error) = self.change_settings(&from, &to) {
                     self.notify(format!("Could not save settings: {error}"), Severity::Error);
                 } else {
                     self.notify("Settings saved", Severity::Information);
                 }
                 self.pane.index = 0;
-                // The sidebar derives each row's branch suffix from
-                // `branch_prefix`, so a changed prefix has to rebuild the rows
-                // or they keep showing the old elision until something else does.
-                // The same rows in the same order: the cursor stays put.
-                self.rebuild_rows();
-                // The spinner style or the tab look may have changed; the
-                // sync re-sends exactly the tab values that differ.
-                self.agents_sync();
             }
             // The picker already applied the theme live and `receive_child`
             // carried the slug into the Settings dialog; persisting waits for
@@ -481,6 +467,7 @@ impl App {
             .unwrap_or(false);
         self.state.set_archived(worktree_id, !archived);
         self.refresh_sidebar_and_detail();
+        self.leave_hidden_row();
     }
 
     pub(super) fn action_delete(&mut self) {
@@ -517,10 +504,6 @@ impl App {
                 ConfirmAction::RemoveRepository(id),
             )));
         }
-    }
-
-    fn custom_button(&self, index: usize) -> Option<CustomClaudeButton> {
-        self.settings.custom_buttons.get(index).cloned()
     }
 
     fn session_id(&self, index: usize) -> Option<String> {
@@ -569,7 +552,7 @@ impl App {
         index: usize,
         path: &str,
         yolo: bool,
-        custom_button: Option<usize>,
+        custom_button: Option<&CustomClaudeButton>,
     ) -> bool {
         // A resume of this session was just checked or started: a second
         // click must not start another Claude — whether or not the live map
@@ -602,7 +585,7 @@ impl App {
             home: self.session_home(path, session),
             session_id: session.id.clone(),
             yolo,
-            custom_button,
+            custom_button: custom_button.cloned(),
             seed: self.session_window_name(index),
         };
         self.resumes.begin_check(&check.session_id);
@@ -712,13 +695,6 @@ impl App {
             );
             return;
         }
-        let custom = check.custom_button.and_then(|i| self.custom_button(i));
-        // The button was removed while the check ran: starting a plain
-        // Claude instead would not be what was clicked.
-        if check.custom_button.is_some() && custom.is_none() {
-            self.notify("That button no longer exists", Severity::Warning);
-            return;
-        }
         // The live map may still show the session in the window of a Claude
         // that just exited, until the new one reports; that sighting must
         // not end the hold.
@@ -730,7 +706,7 @@ impl App {
             &check.home,
             Some(&check.session_id),
             check.yolo,
-            custom,
+            check.custom_button,
             check.seed,
         );
     }
@@ -803,10 +779,8 @@ impl App {
             Action::Files => self.open_in_file_manager(&launch),
             Action::ClaudeNew => self.start_claude(&launch, None, false, None, None),
             Action::ClaudeYolo => self.start_claude(&launch, None, true, None, None),
-            Action::ClaudeCustom(index) => {
-                if let Some(button) = self.custom_button(index) {
-                    self.start_claude(&launch, None, false, Some(button), None);
-                }
+            Action::ClaudeCustom(button) => {
+                self.start_claude(&launch, None, false, Some(button), None);
             }
             Action::ResumeSession(index) => {
                 if !self.guard_open_session(index, &path, false, None)
@@ -827,9 +801,8 @@ impl App {
                 }
             }
             Action::ResumeCustom { button, session } => {
-                if !self.guard_open_session(session, &path, false, Some(button))
-                    && let (Some(id), Some(button)) =
-                        (self.session_id(session), self.custom_button(button))
+                if !self.guard_open_session(session, &path, false, Some(&button))
+                    && let Some(id) = self.session_id(session)
                     && let Some(home) = self.resume_dir(session, &path)
                 {
                     let seed = self.session_window_name(session);

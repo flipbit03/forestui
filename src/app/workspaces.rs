@@ -851,6 +851,35 @@ mod tests {
         assert!(!archived(&app).contains(&"acme:api".to_string()));
     }
 
+    /// Hiding the archived section over a worktree whose repository is folded
+    /// away inside its workspace selects the workspace: the row that is there.
+    #[tokio::test]
+    async fn a_hidden_archived_worktree_falls_back_to_a_row_on_screen() {
+        let (_dir, mut app, id, _) = with_workspace();
+        let api = repo_named(&app, "api");
+        let mut old =
+            crate::models::Worktree::new("old".into(), "old".into(), "/f/acme/api/old".into());
+        old.is_archived = true;
+        let old_id = old.id;
+        app.state.add_worktree(api, old);
+        for folded in [false, true] {
+            if folded {
+                app.collapsed.insert(id);
+            }
+            app.state.show_archived = true;
+            app.state.select_worktree(api, old_id);
+            app.refresh_sidebar();
+            app.handle_key(key(KeyCode::Char('A')));
+            let expected = if folded {
+                Selection::Workspace(id)
+            } else {
+                Selection::Repository(api)
+            };
+            assert_eq!(app.state.selection, expected);
+            assert_eq!(app.rows[app.sidebar_index].selection(), Some(expected));
+        }
+    }
+
     /// A worktree folder that would land inside another checkout is refused
     /// before git runs (R8's collision).
     #[test]

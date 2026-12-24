@@ -533,6 +533,16 @@ impl App {
                 self.agents.screen_in_flight = false;
                 let mut changed = false;
                 for (session, screen, digest) in results {
+                    // Claude's own record settled it while the pane was read.
+                    if self
+                        .live
+                        .sessions
+                        .get(&session)
+                        .is_some_and(|live| live.activity.vouched)
+                    {
+                        self.agents.screen_digests.remove(&session);
+                        continue;
+                    }
                     // No earlier capture to compare with: give it the benefit
                     // of the doubt rather than count a miss.
                     let moved = self
@@ -685,7 +695,7 @@ impl App {
                 let state = if live.suspended {
                     crate::agent_status::AgentState::Idle
                 } else {
-                    live.state
+                    live.activity.state
                 };
                 (live.session_id.clone(), state, live.seq, viewed)
             })
@@ -844,6 +854,9 @@ impl App {
             // included) above a shell prompt: reading it would make work of
             // what is a pause.
             .filter(|live| !live.suspended)
+            // Where Claude's own record vouches for the state there is
+            // nothing for its screen to correct.
+            .filter(|live| !live.activity.vouched)
             .filter(|live| self.agents.tracker.active(&live.session_id) || recent(&live.session_id))
             .filter_map(|live| match &live.place {
                 // The session's own pane, as its heartbeat recorded it — a
@@ -1455,6 +1468,50 @@ mod tests {
                 .observe(id, AgentState::Working, 1, false);
         }
         (dir, app)
+    }
+
+    /// The turn is over and its agents are not: the tab, the title and the
+    /// rows keep the spinner, the screen has no say, and the tick comes when
+    /// Claude's own record says the session is free.
+    #[tokio::test]
+    async fn the_tick_waits_for_the_agents() {
+        use crate::agent_status::{AgentState, Screen};
+        use crate::services::live_state::Activity;
+        let (_dir, mut app) = engine();
+        let fold = |app: &mut App, activity: Activity| {
+            let mut live = app.live.sessions["tagged"].clone();
+            live.seq = 2;
+            live.activity = activity;
+            app.fold_live_sessions(Some(vec![live]));
+        };
+        // What `live_state::combine` makes of a Stop with an agent running.
+        fold(
+            &mut app,
+            Activity {
+                state: AgentState::Working,
+                vouched: true,
+                agents: 1,
+                ..Activity::default()
+            },
+        );
+        app.agents.generation = Some(0);
+        for _ in 0..5 {
+            let prompt = ("tagged".to_string(), Some(Screen::Prompt), 7);
+            app.agents_event(AgentEvent::Screens(vec![prompt], 0));
+        }
+        let shown = |app: &App| app.agents.tracker.indicator("tagged");
+        assert_eq!(shown(&app), Some(Indicator::Working));
+        assert_eq!(app.agents_desired().1, vec![Indicator::Working]);
+
+        fold(
+            &mut app,
+            Activity {
+                state: AgentState::Done,
+                vouched: true,
+                ..Activity::default()
+            },
+        );
+        assert_eq!(shown(&app), Some(Indicator::Done), "the same report, over");
     }
 
     /// The commands that set `option` on `window`, among `commands`.

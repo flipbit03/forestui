@@ -258,13 +258,34 @@ pub fn ensure_tmux(args: &Args) -> anyhow::Result<()> {
 
 /// Tell tmux the client terminal is truecolor so it stops downsampling
 /// forestui's 24-bit theme colours to the 256-colour palette. These are server
-/// options, appended so a user's own `terminal-features` are preserved. Must
+/// options, appended so a user's own are preserved, and only where missing:
+/// the server outlives forestui, and each start would add another. They stay
+/// when forestui exits, on purpose: its tabs outlive it too. Must
 /// run against a live server (a session already created) — tmux discards
 /// options set on the empty transient server it spins up when none exists. The
 /// `Tc` override covers tmux < 3.2, which predates `terminal-features`.
 fn enable_truecolor() {
-    let _ = tmux_output(&["set-option", "-as", "terminal-features", ",*:RGB"]);
-    let _ = tmux_output(&["set-option", "-ag", "terminal-overrides", ",*:Tc"]);
+    for (option, capability) in [("terminal-features", "RGB"), ("terminal-overrides", "Tc")] {
+        // An option this tmux does not have cannot be set either.
+        let Some(output) = tmux_output(&["show-options", "-sv", option]) else {
+            continue;
+        };
+        if output.status.success()
+            && !every_terminal_has(&String::from_utf8_lossy(&output.stdout), capability)
+        {
+            let entry = format!(",*:{capability}");
+            let _ = tmux_output(&["set-option", "-as", option, &entry]);
+        }
+    }
+}
+
+/// Whether a listing of one of those options, an entry per line, already gives
+/// every terminal this capability: `*:RGB`, or `*:RGB:title`.
+fn every_terminal_has(listing: &str, capability: &str) -> bool {
+    listing.lines().any(|entry| {
+        let mut parts = entry.trim().trim_matches('"').split(':');
+        parts.next() == Some("*") && parts.any(|part| part == capability)
+    })
 }
 
 fn which_tmux() -> Option<PathBuf> {
@@ -311,6 +332,17 @@ mod tests {
         assert!(!lists_forestui_window("forestui\tterm\nforestui\tclaude\n"));
         assert!(lists_forestui_window("forestui\tterm\nforestui\t\n"));
         assert!(!lists_forestui_window(""));
+    }
+
+    #[test]
+    fn true_color_is_added_only_where_it_is_missing() {
+        let tmux = "xterm*:clipboard:ccolour:cstyle:focus:title\nscreen*:title\n";
+        assert!(!every_terminal_has(tmux, "RGB"));
+        assert!(!every_terminal_has("", "RGB"));
+        // One terminal having it says nothing of the others.
+        assert!(!every_terminal_has("xterm-256color:RGB\n", "RGB"));
+        assert!(every_terminal_has(&format!("{tmux}*:RGB\n"), "RGB"));
+        assert!(every_terminal_has("linux*:AX@\n*:smcup@:Tc\n", "Tc"));
     }
 
     #[test]

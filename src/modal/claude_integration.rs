@@ -37,9 +37,9 @@ impl ClaudeIntegrationModal {
         use crate::services::claude_plugin::Status;
         let mut actions = vec![match self.status {
             Status::NotInstalled => IntegrationAction::Install,
-            Status::Installed => IntegrationAction::Reinstall,
+            Status::Installed | Status::Damaged => IntegrationAction::Reinstall,
             Status::Outdated { .. } => IntegrationAction::Upgrade,
-            Status::Drifted(_) | Status::Newer { .. } => IntegrationAction::Overwrite,
+            Status::Newer { .. } => IntegrationAction::Downgrade,
         }];
         if !matches!(self.status, Status::NotInstalled) {
             actions.push(IntegrationAction::Uninstall);

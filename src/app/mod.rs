@@ -15,6 +15,7 @@ mod pane;
 mod resume;
 mod scan_queue;
 mod sessions;
+mod settings;
 mod sidebar;
 mod startup;
 pub(crate) mod watch;
@@ -37,7 +38,7 @@ use worktrees::WorktreeChanges;
 use crate::event::{AppEvent, DetailMeta, EventTx, Severity};
 use crate::modal::Modal;
 use crate::models::{ClaudeSession, GitHubIssue, Settings};
-use crate::services::config_file::ConfigFile;
+use crate::services::settings::SettingsFile;
 use crate::services::{github, settings as settings_service};
 use crate::state::AppState;
 use std::collections::{HashMap, HashSet};
@@ -100,7 +101,9 @@ struct Scans {
 pub struct App {
     pub state: AppState,
     pub settings: Settings,
-    settings_file: ConfigFile,
+    /// Where the settings are saved. None in unit tests, which change settings
+    /// too and must never write the real ones.
+    settings_file: Option<SettingsFile>,
     /// What loading the settings has to tell the user, until the UI is up.
     settings_notice: Option<String>,
     tx: EventTx,
@@ -194,10 +197,10 @@ pub struct App {
 impl App {
     pub fn new(tx: EventTx, version: String) -> Self {
         let state = AppState::load();
-        let settings = settings_service::load_settings();
-        let mut app = Self::with_state(tx, state, settings.data);
-        app.settings_file = settings.file;
-        app.settings_notice = settings.notice;
+        let (file, settings, notice) = settings_service::load_settings();
+        let mut app = Self::with_state(tx, state, settings);
+        app.settings_file = Some(file);
+        app.settings_notice = notice;
         app.version = version;
         app
     }
@@ -216,7 +219,7 @@ impl App {
         let mut app = Self {
             state,
             settings,
-            settings_file: settings_service::settings_file(),
+            settings_file: None,
             settings_notice: None,
             tx,
             version,
@@ -341,15 +344,6 @@ impl App {
             ),
             None => self.notify(text, Severity::Information),
         }
-    }
-
-    /// Write the settings file. Unit tests change settings too, and must never
-    /// write the real one.
-    fn save_settings(&mut self) -> std::io::Result<()> {
-        if cfg!(test) {
-            return Ok(());
-        }
-        self.settings_file.save(&self.settings)
     }
 
     /// Report a failed write for a change that announces nothing when it works.

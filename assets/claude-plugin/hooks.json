@@ -36,6 +36,15 @@
         { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/heartbeat.sh Stop" }
       ] }
     ],
+    "SubagentStart": [
+      { "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/heartbeat.sh SubagentStart" } ] }
+    ],
+    "SubagentStop": [
+      { "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/heartbeat.sh SubagentStop" } ] }
+    ],
+    "Interrupt": [
+      { "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/heartbeat.sh Interrupt" } ] }
+    ],
     "StopFailure": [
       { "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/heartbeat.sh StopFailure" } ] }
     ],

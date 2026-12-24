@@ -18,7 +18,7 @@ forestui brings Git worktree management to the terminal with a TUI built on
 - **TUI Editor Integration**: Opens TUI editors (vim, nvim, helix, etc.) in tmux windows
 - **Claude Code Integration**: Track and resume Claude Code sessions per worktree
 - **Agent Status**: Every Claude tab shows what its agent is doing — a
-  spinner while it works, `!`/`?` when it needs you, `✓`/`✗` when it finished
+  spinner while it or any of its subagents works, `!`/`?` when it needs you, `✓`/`✗` when it finished
   while you were elsewhere — in the tmux tab, the sidebar, the session card,
   and your terminal's own tab title
 - **Session Management**: See which sessions are live in a tmux window,
@@ -142,11 +142,28 @@ forestui shows it everywhere at once:
 
 | Icon | Meaning |
 |---|---|
-| spinner (`◐ ◓ ◑ ◒` by default) | working — thinking, writing, running a tool |
-| `!` | waiting for you to approve a tool |
+| spinner (`◐ ◓ ◑ ◒` by default) | working — thinking, writing, running a tool — itself or through its subagents |
+| `!` | waiting for you to approve a tool, also one a subagent wants to run |
 | `?` | waiting for you to answer a question |
 | `✓` | finished while you were not looking; clears when you look |
 | `✗` | ended on an API error while you were not looking; clears when you look |
+
+The spinner goes on until the session is really free. A turn that ends while
+its subagents still run, or a `/goal` that sends Claude back to work, is not
+the end, and shows no `✓`. A command left running in the background does not
+count as work: a dev server would spin all day.
+
+The session card says more. Its first line adds how many agents are running
+(`◐ working · 2 agents running`), background commands (`1 command running`) and
+why a turn failed (`✗ usage limit`). While Claude waits for you, the card shows
+what it asks in place of the last message:
+
+```
+api:limits · ● live · ! needs permission · 1 agent running
+
+user: Add per-client rate limits with a sliding window
+wants to run: cargo bench --bench window
+```
 
 Every tab forestui opens reads `<tag>|<name>`: the **tag** says what opened
 the window — `claude`, `yolo`, a custom button's tag, `edit`, `term`, `files`
@@ -198,7 +215,8 @@ forestui only changes tmux options on the windows it opened and on its own
 session (`window-status-format` copies of yours with the tag and icon added,
 `set-titles`). When it exits it hands them back, except that the tabs it opened
 keep their tags. On the server as a whole it turns on `focus-events`
-(explained below) and tells tmux that your terminal has true color. If you reload `.tmux.conf`, the copies follow within a second.
+(explained below) and, unless your tmux already says so, tells tmux that your
+terminal has true color. That one stays: the tabs outlive forestui and need it. If you reload `.tmux.conf`, the copies follow within a second.
 
 ### Remote Control
 
@@ -366,7 +384,9 @@ forestui ~/personal  # Uses ~/personal/.forestui-config.json
 ```
 
 User preferences (editor, theme, branch prefix, custom Claude buttons) are
-stored globally in `~/.config/forestui/settings.json`.
+stored globally in `~/.config/forestui/settings.json`, and every running
+forestui follows them: a change saved in one shows in the others at once,
+whatever forest they are on. So does an edit made to the file by hand.
 
 ### Themes
 
@@ -408,10 +428,16 @@ and a newer forestui updates them by itself on start. The original is never
 lost: it is kept beside the file first, as `settings.json.v0.bak` (the number is
 the old version). A file that cannot be read does not stop forestui either. It
 starts with what it could read, keeps the original as `settings.json.corrupt`,
-and says so. An existing backup is never overwritten.
+and says so. A backup is never overwritten, and there is one for each old
+version: the first.
+
+`settings.json` can be a link into your dotfiles. It stays one, and the file is
+created there if it is missing. If its folder is missing, forestui says so and
+saves nothing.
 
 Press `s` in the app to open Settings. It has four tabs — **General**
-(editor, branch prefix), **Appearance** (theme, spinner style and speed, the
+(editor, branch prefix; an editor from the file that is not in the list shows
+as `zed --wait (custom)`), **Appearance** (theme, spinner style and speed, the
 tmux tab look),
 **Claude** (the Claude Code integration, Remote Control, custom buttons) and
 **Terminal** (hostname in the title, the activity ring). Click a tab, or
@@ -447,7 +473,8 @@ make run
 # throwaway forest; your real tmux and forestui are never touched, and closing
 # the tab deletes it all. --repo <path> clones a real repository in instead of
 # the demo one; --workspace <path> stages a real workspace (its repositories
-# cloned) instead of the demo `acme`.
+# cloned) instead of the demo `acme`. It prints a command for a second
+# terminal tab that starts another forestui on another forest.
 scripts/sandbox.sh
 ```
 

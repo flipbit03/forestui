@@ -3,8 +3,8 @@
 # name, in both directions: renaming the tab renames the session, and /rename
 # renames the tab.
 #
-# Installed and removed by forestui; edits here are reported as drift rather
-# than silently overwritten.
+# Installed, updated and removed by forestui, which puts its own copy back over
+# any change made here. For hooks of your own, write your own plugin.
 #
 # The two names are the same string, verbatim. Nothing is added, stripped or
 # interpreted — a window called "yolo:forestuiNAMESYNC" holds a session called

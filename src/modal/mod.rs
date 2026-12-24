@@ -31,7 +31,7 @@ pub use edit_button::EditButtonModal;
 #[cfg(test)]
 pub use rename_session::MAX_SESSION_NAME_LENGTH;
 pub use rename_session::RenameSessionModal;
-pub use settings::{EDITORS, SettingsModal, SettingsTab};
+pub use settings::{SettingsModal, SettingsTab};
 pub use tab_picker::{TabPickerKind, TabPickerModal};
 pub use theme_picker::ThemePickerModal;
 
@@ -64,7 +64,7 @@ pub enum ModalOutcome {
 pub enum ModalEffect {
     /// `git fetch` in the given repository, then refresh the branch list.
     Fetch(String),
-    /// Install, upgrade, overwrite or remove the Claude Code integration. The
+    /// Install, upgrade or remove the Claude Code integration. The
     /// dialog stays open and re-reads its status, so the result of the action
     /// is visible where the action was taken.
     ClaudePlugin(IntegrationAction),
@@ -74,12 +74,11 @@ pub enum ModalEffect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegrationAction {
     Install,
-    /// An older forestui installed it; upgrading is not overwriting anyone's
-    /// work, so it is offered plainly rather than as a warning.
+    /// An older forestui installed it.
     Upgrade,
     Reinstall,
-    /// The shipped files were edited by hand. Only ever reached deliberately.
-    Overwrite,
+    /// A newer forestui installed it. Only ever reached deliberately.
+    Downgrade,
     Uninstall,
     Close,
 }
@@ -90,7 +89,7 @@ impl IntegrationAction {
             IntegrationAction::Install => "Install",
             IntegrationAction::Upgrade => "Upgrade",
             IntegrationAction::Reinstall => "Reinstall",
-            IntegrationAction::Overwrite => "Overwrite my edits",
+            IntegrationAction::Downgrade => "Downgrade",
             IntegrationAction::Uninstall => "Uninstall",
             IntegrationAction::Close => "Close",
         }
@@ -99,7 +98,7 @@ impl IntegrationAction {
     pub fn is_destructive(self) -> bool {
         matches!(
             self,
-            IntegrationAction::Uninstall | IntegrationAction::Overwrite
+            IntegrationAction::Uninstall | IntegrationAction::Downgrade
         )
     }
 }
@@ -172,7 +171,12 @@ pub enum ModalResult {
         pull_first: bool,
         base_branch: Option<String>,
     },
-    SettingsSaved(Box<Settings>),
+    /// The dialog opened on `from` and was saved as `to`: what differs is what
+    /// the user changed.
+    SettingsSaved {
+        from: Box<Settings>,
+        to: Box<Settings>,
+    },
     CustomButtonsSaved(Vec<CustomClaudeButton>),
     CustomButtonSaved(Box<CustomClaudeButton>),
     /// The theme picker committed a slug; the Settings modal underneath
@@ -418,10 +422,40 @@ pub(super) mod test_support {
     /// The settings a dialog's key saved.
     pub fn saved(outcome: ModalOutcome) -> Settings {
         match outcome {
-            ModalOutcome::Submit(ModalResult::SettingsSaved(settings)) => *settings,
+            ModalOutcome::Submit(ModalResult::SettingsSaved { to, .. }) => *to,
             other => panic!("not saved: {other:?}"),
         }
     }
+}
+
+/// The settings changed under the open dialogs. What the user is editing in them
+/// stays, the rest follows, and nothing they put back on closing is old. Returns
+/// the theme to show, unless a picker is previewing one.
+pub fn settings_changed(open: &mut [Modal], now: &Settings) -> Option<&'static str> {
+    let mut theme = settings::theme_slug(now);
+    let mut previewing = false;
+    let mut buttons = None;
+    for modal in open {
+        match modal {
+            Modal::Settings(dialog) => {
+                let was = dialog.custom_buttons.clone();
+                dialog.settings_changed(now);
+                theme = dialog.theme_slug;
+                buttons = Some((was, dialog.custom_buttons.clone()));
+            }
+            Modal::CustomButtons(list) => {
+                if let Some((was, now)) = &buttons {
+                    list.buttons_changed(was, now);
+                }
+            }
+            Modal::ThemePicker(picker) => {
+                picker.opened_with = theme;
+                previewing = true;
+            }
+            _ => {}
+        }
+    }
+    (!previewing).then_some(theme)
 }
 
 #[cfg(test)]

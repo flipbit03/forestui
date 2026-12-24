@@ -571,6 +571,13 @@ focus_app; press h
 # The settle also outlives the UC-66 terminal toast, keeping the frame clean.
 await 'wt-a \(alpha\)'; sleep 2.5
 capture UC-68 worktree-archived
+# UC-50: hiding the section moves the page off the worktree it hides.
+focus_app; press A; await "MAIN REPOSITORY"; sleep 0.8
+capture UC-50 hidden-with-the-section
+press A; await 'wt-a \(alpha\)'
+# Clicked: the keys are still with the page, where UC-99 clicked last.
+tu mouse click --name "$SESS" --on-text "wt-a (alpha)" >/dev/null 2>&1
+await "Worktree: +wt-a"; sleep 0.8
 focus_app; press h
 await '└─ wt-a'; sleep 0.8
 capture UC-69 worktree-unarchived
@@ -1047,16 +1054,20 @@ assert UC-112 external-remove-within-3s "yes" "$(sidebar_gone_within '─ ext' 3
 mkdir -p "$ROOT/bin-hb"; ln -sf "$(command -v sleep)" "$ROOT/bin-hb/claude-hb"
 "$ROOT/bin-hb/claude-hb" 600 & HB_PID=$!
 live="$ROOT/home/.config/forestui/live"; mkdir -p "$live"
-beat() {
-  printf '{"session_id":"hb-1","pid":%s,"tmux_pane":"","cwd":"%s","status":"%s","seq":%s}' \
-    "$HB_PID" "$WS_REAL/api" "$1" "$2" > "$live/hb-1.json.tmp"
+beat() { # status seq [agents]
+  printf '{"session_id":"hb-1","pid":%s,"tmux_pane":"","cwd":"%s","status":"%s","seq":%s,"agents":[%s]}' \
+    "$HB_PID" "$WS_REAL/api" "$1" "$2" "${3:-}" > "$live/hb-1.json.tmp"
   mv "$live/hb-1.json.tmp" "$live/hb-1.json"
 }
 beat working 1
 assert UC-113 working-icon-on-workspace "yes" "$(sidebar_within '📁 +[^ ] acme' 3000)"
 assert UC-113 working-icon-on-repository "yes" "$(sidebar_within '^  [▼▶ ] [^ ] api' 3000)"
 capture UC-113 status-on-both-rows
-beat idle 2
+beat permission 2 '{"id":"a1","type":"Explore"}'
+assert UC-113 a-question-wins "yes" "$(sidebar_within '📁 +! acme' 3000)"
+beat done 3 '{"id":"a1","type":"Explore"}'
+assert UC-113 spins-while-an-agent-runs "yes" "$(sidebar_within '📁 +[◐◓◑◒] acme' 3000)"
+beat idle 4
 assert UC-113 icon-follows-the-report "yes" "$(sidebar_within '📁 *acme' 3000)"
 kill "$HB_PID" 2>/dev/null; HB_PID=""
 rm -f "$live/hb-1.json"
@@ -1189,6 +1200,16 @@ tu mouse click --name "$SESS" 69 20 --clicks 2 >/dev/null 2>&1; sleep 0.8
 capture UC-115 double-click-reset
 assert UC-115 double-click-resets "34" "$(divider_col)"
 assert UC-115 reset-saved "35" "$(setting sidebar_width)"
+
+# UC-119: a change another program saves in the settings file applies at
+# once, and a half-written one changes nothing.
+settings="$ROOT/home/.config/forestui/settings.json"
+cp "$settings" "$ROOT/settings.good"
+printf '{"sidebar_width": 6' > "$settings"; sleep 0.8
+assert UC-119 half-written-changes-nothing "34" "$(divider_col)"
+jq '.sidebar_width = 45' "$ROOT/settings.good" > "$settings"; sleep 0.8
+assert UC-119 applies-at-once "44" "$(divider_col)"
+capture UC-119 changed-elsewhere
 
 echo "done: $LABEL"
 if [ "$WAIT_TIMEOUTS" -gt 0 ]; then

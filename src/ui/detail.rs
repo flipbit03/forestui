@@ -1057,6 +1057,107 @@ mod tests {
         );
     }
 
+    /// What the session runs and asks is on its card, in rows the card
+    /// already had: nothing below it may move while agents come and go.
+    #[tokio::test]
+    async fn session_cards_say_what_runs_and_what_is_asked() {
+        use crate::agent_status::AgentState;
+        use crate::services::live::{LivePlace, LiveSession};
+        use crate::services::live_state::Activity;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = test_app(&dir);
+        with_worktree(&mut app);
+        use crate::models::{SessionTurn, Speaker};
+        let turn = |speaker, text: &str| SessionTurn {
+            speaker,
+            text: text.into(),
+        };
+        let mut session = a_session();
+        session.recent_turns = vec![
+            turn(Speaker::User, "go on"),
+            turn(Speaker::Claude, "on it now"),
+        ];
+        app.sessions = Some(vec![session]);
+        let mut seq = 0;
+        let mut show = |activity: Activity| {
+            let place = LivePlace::Window {
+                window_id: "@3".into(),
+                window_name: "Refactor the detail pane".into(),
+            };
+            let mut live = LiveSession::new("abc", place);
+            seq += 1;
+            live.seq = seq;
+            live.activity = activity;
+            app.handle_event(crate::event::AppEvent::LiveSessions {
+                sessions: Some(vec![live]),
+            });
+            render(&mut app)
+        };
+        let meta_row = |screen: &str| {
+            screen
+                .lines()
+                .position(|row| row.contains("12 msgs"))
+                .expect("the card's last row")
+        };
+
+        let plain = show(Activity::default());
+        assert!(plain.contains("on it now") && !plain.contains("running"));
+        let agents = show(Activity {
+            state: AgentState::Working,
+            agents: 2,
+            ..Activity::default()
+        });
+        assert!(agents.contains("working · 2 agents running"), "{agents}");
+        assert!(agents.contains("on it now"), "{agents}");
+        let asking = show(Activity {
+            state: AgentState::Permission,
+            agents: 1,
+            ask: Some("wants to run: cargo publish".into()),
+            ..Activity::default()
+        });
+        assert!(
+            asking.contains("! needs permission · 1 agent running"),
+            "{asking}"
+        );
+        assert!(asking.contains("wants to run: cargo publish"), "{asking}");
+        assert!(asking.contains("go on"), "the turn before stays: {asking}");
+        assert!(!asking.contains("on it now"), "{asking}");
+        let failed = show(Activity {
+            state: AgentState::Error,
+            error: "rate_limit".into(),
+            ..Activity::default()
+        });
+        assert!(failed.contains("✗ usage limit"), "{failed}");
+        let unseen = show(Activity {
+            state: AgentState::Idle,
+            error: "rate_limit".into(),
+            ..Activity::default()
+        });
+        assert!(unseen.contains("✗ usage limit"), "not seen yet: {unseen}");
+        let command = show(Activity {
+            state: AgentState::Done,
+            commands: 1,
+            ..Activity::default()
+        });
+        assert!(command.contains("✓ done · 1 command running"), "{command}");
+        for screen in [&agents, &asking, &failed, &command] {
+            assert_eq!(meta_row(screen), meta_row(&plain), "{screen}");
+        }
+
+        // Answered, as far as the pane shows, with no hook to say so yet.
+        show(Activity {
+            state: AgentState::Permission,
+            ask: Some("wants to run: cargo publish".into()),
+            ..Activity::default()
+        });
+        app.agents
+            .tracker
+            .observe("abc", AgentState::Working, 99, false);
+        let answered = render(&mut app);
+        assert!(!answered.contains("wants to run"), "{answered}");
+        assert!(answered.contains("on it now"), "{answered}");
+    }
+
     /// The launch row follows where the session runs (issue #76): nobody
     /// running it offers the launchers; a forestui tab offers "Go to tab";
     /// elsewhere offers nothing that fires; a duplicate offers every tab it

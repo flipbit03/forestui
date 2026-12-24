@@ -2,7 +2,7 @@
 
 use super::{CHROME, Column, Control, HOVERED, Hits, WIDE, checkbox, control, cycle, dialog};
 use crate::app::ModalClick;
-use crate::modal::{EDITORS, SettingsModal, SettingsTab};
+use crate::modal::{SettingsModal, SettingsTab};
 use crate::services::tmux_status as ts;
 use crate::theme;
 use crate::ui::widgets;
@@ -128,9 +128,6 @@ fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec
     };
     match tab {
         SettingsTab::General => {
-            let editor = EDITORS
-                .get(modal.editor_index)
-                .map_or("", |(name, _)| *name);
             vec![
                 section(
                     "DEFAULT EDITOR",
@@ -138,7 +135,7 @@ fn settings_sections(modal: &SettingsModal, tab: SettingsTab, width: u16) -> Vec
                         "What a worktree's Editor button opens; (tmux) editors open in a tmux window.",
                     ],
                     SectionBody::Controls(vec![cycle(
-                        editor,
+                        &modal.editor_label(),
                         focused(SettingsModal::FOCUS_EDITOR),
                         SettingsModal::FOCUS_EDITOR,
                     )]),

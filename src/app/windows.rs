@@ -799,6 +799,69 @@ mod tests {
         assert!(app.should_quit);
     }
 
+    /// Another forestui can delete a custom button between the click on it and
+    /// the window: what starts is the button that was clicked, not the one
+    /// that took its place in the list.
+    #[tokio::test]
+    async fn a_custom_button_starts_its_own_command_whatever_the_list_says_now() {
+        use crate::app::DetailItem;
+        use crate::models::CustomClaudeButton;
+        let button = |name: &str| CustomClaudeButton {
+            label: name.into(),
+            prefix: name.into(),
+            command: format!("claude --model {name}"),
+        };
+        let (_dir, mut app) = held_app();
+        app.sessions = Some(vec![a_session("one"), a_session("two")]);
+        app.settings.custom_buttons = vec![button("safe"), button("danger")];
+        let first_of = |app: &App, wanted: fn(&Action) -> bool| {
+            app.detail_items()
+                .into_iter()
+                .find_map(|item| match item {
+                    DetailItem::Action(action) if wanted(&action) => Some(action),
+                    _ => None,
+                })
+                .expect("the button is on the pane")
+        };
+        let new = first_of(&app, |a| matches!(a, Action::ClaudeCustom(_)));
+        let resume = first_of(&app, |a| matches!(a, Action::ResumeCustom { .. }));
+
+        app.settings.custom_buttons.remove(0);
+        // Clicked on the frame from before the change, and a resume whose
+        // check was still running when it came.
+        app.run_action(new);
+        app.run_action(resume);
+        app.resumes.begin_check("two");
+        app.handle_event(AppEvent::ResumeChecked(Box::new(
+            crate::event::ResumeCheck {
+                found: Some(None),
+                home: "/tmp".into(),
+                session_id: "two".into(),
+                yolo: false,
+                custom_button: Some(button("safe")),
+                seed: None,
+            },
+        )));
+
+        let started: Vec<_> = app
+            .windows
+            .pending
+            .iter()
+            .map(|request| match request {
+                WindowRequest::Claude(claude) => (
+                    claude.resume.as_deref(),
+                    claude.custom.as_ref().map(|b| b.command.as_str()),
+                ),
+                other => panic!("not a Claude: {other:?}"),
+            })
+            .collect();
+        let safe = Some("claude --model safe");
+        assert_eq!(
+            started,
+            [(None, safe), (Some("one"), safe), (Some("two"), safe)]
+        );
+    }
+
     /// A transcript is not deleted under a Claude that is about to start.
     #[tokio::test]
     async fn a_session_being_resumed_cannot_be_deleted() {

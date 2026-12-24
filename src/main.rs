@@ -67,7 +67,7 @@ fn main() -> anyhow::Result<()> {
 /// so this is also the way to see exactly what an install writes without
 /// running one.
 fn run_claude_plugin_action(action: cli::ClaudePluginAction) -> anyhow::Result<()> {
-    use services::claude_plugin::{self, Status};
+    use services::claude_plugin;
     use std::fmt::Write as _;
 
     let dir = claude_plugin::plugin_dir();
@@ -78,11 +78,6 @@ fn run_claude_plugin_action(action: cli::ClaudePluginAction) -> anyhow::Result<(
 
     let result = match action {
         cli::ClaudePluginAction::Status => {
-            if let Status::Drifted(files) = claude_plugin::status() {
-                for file in files {
-                    let _ = writeln!(out, "modified: {file}");
-                }
-            }
             let _ = writeln!(out);
             let _ = writeln!(
                 out,

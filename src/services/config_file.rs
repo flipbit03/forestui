@@ -11,8 +11,8 @@
 //! still running can save a current file back without its version, so version 0
 //! may hold newer data.
 //!
-//! Nothing here stops a start, and no original is overwritten before a copy of
-//! it exists. What went wrong comes back as one line for the user.
+//! Nothing here stops a start, and the first original of each older version, and
+//! every broken one, is copied before it is overwritten. What went wrong comes back as one line for the user.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -26,12 +26,15 @@ pub type Migration = fn(&mut Map<String, Value>);
 
 const VERSION_KEY: &str = "config_version";
 
+/// The suffix of a copy of a file that could not be used.
+const CORRUPT: &str = "corrupt";
+
 /// A config file this run has loaded and may write.
 #[derive(Debug, Clone)]
 pub struct ConfigFile {
     path: PathBuf,
-    /// The version this build writes.
-    version: u64,
+    /// Their number is the version this build writes.
+    migrations: &'static [Migration],
     original: Original,
 }
 
@@ -69,7 +72,7 @@ struct Versioned<'a, T> {
 /// default.
 pub fn load<T: Default + Serialize + DeserializeOwned>(
     path: PathBuf,
-    migrations: &[Migration],
+    migrations: &'static [Migration],
 ) -> Loaded<T> {
     let mut file = ConfigFile::new(path, migrations);
     let bytes = match std::fs::read(&file.path) {
@@ -83,31 +86,18 @@ pub fn load<T: Default + Serialize + DeserializeOwned>(
         }
         Err(error) => return file.unreadable(T::default(), &error.to_string()),
     };
-    let mut root = match serde_json::from_slice::<Value>(&bytes) {
-        Ok(Value::Object(root)) => root,
-        Ok(_) => return file.unreadable(T::default(), "not a JSON object"),
-        Err(error) => return file.unreadable(T::default(), &error.to_string()),
+    let (found, data) = match file.parse(&bytes) {
+        Ok(parsed) => parsed,
+        Err((rest, reason)) => return file.unreadable(rest, &reason),
     };
-
-    // A version that is no version says as little as none.
-    let found = root.remove(VERSION_KEY).map_or(0, |v| version_in(&v));
-    for migrate in migrations.iter().skip(found as usize) {
-        migrate(&mut root);
-    }
-    let newer = found > file.version;
-    let data = match serde_json::from_value(Value::Object(root.clone())) {
-        Ok(data) => data,
-        // A newer forestui may have changed what one key holds.
-        Err(_) if newer => readable_part(root),
-        Err(error) => return file.unreadable(readable_part(root), &error.to_string()),
-    };
-    if found == file.version {
+    if found == file.version() {
         return Loaded {
             file,
             data,
             notice: None,
         };
     }
+    let newer = found > file.version();
 
     // Another forestui starting at the same moment got here first: what counts
     // is what it saved.
@@ -119,6 +109,10 @@ pub fn load<T: Default + Serialize + DeserializeOwned>(
     let saved = file.write(&data);
     let notice = match (newer, saved) {
         (false, Ok(_)) => None,
+        // An earlier one's copy is kept instead, which says nothing of this one.
+        (true, Ok(None)) => Some(format!(
+            "{name} was saved by a newer forestui, so some of it may not apply here"
+        )),
         (false, Err(error)) => Some(format!("Could not update {name}: {error}")),
         (true, Ok(copy)) => Some(format!(
             "{name} was saved by a newer forestui, so some of it may not apply here. \
@@ -134,11 +128,64 @@ pub fn load<T: Default + Serialize + DeserializeOwned>(
 
 impl ConfigFile {
     /// A file to write without having read it.
-    pub fn new(path: PathBuf, migrations: &[Migration]) -> Self {
+    pub fn new(path: PathBuf, migrations: &'static [Migration]) -> Self {
         Self {
             path,
-            version: migrations.len() as u64,
+            migrations,
             original: Original::Current,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn version(&self) -> u64 {
+        self.migrations.len() as u64
+    }
+
+    /// The version a file has and what it says, in this build's shape. Or, for
+    /// one that cannot be used as it is, what can be made of it and why.
+    fn parse<T: Default + DeserializeOwned>(&self, bytes: &[u8]) -> Result<(u64, T), (T, String)> {
+        let mut root = match serde_json::from_slice::<Value>(bytes) {
+            Ok(Value::Object(root)) => root,
+            Ok(_) => return Err((T::default(), "not a JSON object".into())),
+            Err(error) => return Err((T::default(), error.to_string())),
+        };
+        // A version that is no version says as little as none.
+        let found = root.remove(VERSION_KEY).map_or(0, |v| version_in(&v));
+        for migrate in self.migrations.iter().skip(found as usize) {
+            migrate(&mut root);
+        }
+        match serde_json::from_value(Value::Object(root.clone())) {
+            Ok(data) => Ok((found, data)),
+            // A newer forestui may have changed what one key holds.
+            Err(_) if found > self.version() => Ok((found, readable_part(root))),
+            Err(error) => Err((readable_part(root), error.to_string())),
+        }
+    }
+
+    /// What the file says now, for a file that other forestuis write too.
+    /// Nothing is written, and nothing comes back for a file that is missing,
+    /// broken or half-written. What a later save owes the file is settled by
+    /// what it holds now, not by what it held at the start.
+    pub fn reread<T: Default + DeserializeOwned>(&mut self) -> Option<T> {
+        let bytes = std::fs::read(&self.path).ok()?;
+        match self.parse(&bytes) {
+            Ok((found, data)) => {
+                self.original = if found == self.version() {
+                    Original::Current
+                } else {
+                    Original::Uncopied(format!("v{found}.bak"))
+                };
+                Some(data)
+            }
+            Err(_) => {
+                if !matches!(self.original, Original::LeftAlone(_)) {
+                    self.original = Original::Uncopied(CORRUPT.into());
+                }
+                None
+            }
         }
     }
 
@@ -150,7 +197,7 @@ impl ConfigFile {
     /// [`Self::save`], and where the original was copied to, if it was.
     fn write<T: Serialize>(&mut self, data: &T) -> io::Result<Option<PathBuf>> {
         let json = serde_json::to_string_pretty(&Versioned {
-            config_version: self.version,
+            config_version: self.version(),
             data,
         })
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -166,7 +213,7 @@ impl ConfigFile {
     /// as it is until the first save, which looks again: the user may have
     /// repaired it by hand meanwhile, and that text needs a copy too.
     fn unreadable<T>(mut self, data: T, reason: &str) -> Loaded<T> {
-        let owed = Original::Uncopied("corrupt".into());
+        let owed = Original::Uncopied(CORRUPT.into());
         self.original = owed.clone();
         let name = self.name();
         let notice = match self.copy_original() {
@@ -198,7 +245,7 @@ impl ConfigFile {
             Original::Uncopied(suffix) => suffix.clone(),
         };
         let copy = match std::fs::read(&self.path) {
-            Ok(original) => self.place_copy(&original, &suffix).map(Some),
+            Ok(original) => self.place_copy(&original, &suffix),
             // Gone since: there is nothing left to lose.
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -216,7 +263,7 @@ impl ConfigFile {
 
     /// Beside the config, or beside the file it links to where the link's own
     /// folder takes none.
-    fn place_copy(&self, original: &[u8], suffix: &str) -> io::Result<PathBuf> {
+    fn place_copy(&self, original: &[u8], suffix: &str) -> io::Result<Option<PathBuf>> {
         self.place_copy_at(&self.path, original, suffix).or_else(
             |error| match std::fs::canonicalize(&self.path) {
                 Ok(real) if real != self.path => self.place_copy_at(&real, original, suffix),
@@ -225,9 +272,15 @@ impl ConfigFile {
         )
     }
 
-    /// Existing copies are never touched: one with the same contents will do,
-    /// and otherwise the next free number is taken.
-    fn place_copy_at(&self, beside: &Path, original: &[u8], suffix: &str) -> io::Result<PathBuf> {
+    /// Existing copies are never touched. One per version is enough, the first:
+    /// for a different one there is nothing to name. Files broken by hand hold
+    /// text found nowhere else, so each different one gets the next free number.
+    fn place_copy_at(
+        &self,
+        beside: &Path,
+        original: &[u8],
+        suffix: &str,
+    ) -> io::Result<Option<PathBuf>> {
         let mut number = 1;
         loop {
             let mut name = beside.as_os_str().to_owned();
@@ -242,11 +295,14 @@ impl ConfigFile {
                         let _ = std::fs::remove_file(&copy);
                         return Err(error);
                     }
-                    return Ok(copy);
+                    return Ok(Some(copy));
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     if std::fs::read(&copy).is_ok_and(|bytes| bytes == original) {
-                        return Ok(copy);
+                        return Ok(Some(copy));
+                    }
+                    if suffix != CORRUPT {
+                        return Ok(None);
                     }
                     number += 1;
                 }
@@ -543,10 +599,77 @@ mod tests {
         std::fs::write(dir.path().join("c.json.v0.bak"), "mine").unwrap();
         load::<Fake>(path, FAKE);
         assert_eq!(read(&dir.path().join("c.json.v0.bak")), "mine");
-        assert_eq!(
-            read(&dir.path().join("c.json.v0.bak.2")),
-            r#"{"list": "new"}"#
+        assert_eq!(files(&dir), ["c.json", "c.json.v0.bak"]);
+    }
+
+    /// Two forestuis of different versions side by side convert the file back
+    /// and forth: one copy per version, the first, and never a wrong claim
+    /// about where this one went.
+    #[test]
+    fn only_the_first_copy_of_a_version_is_kept() {
+        let (dir, path) = with(r#"{"config_version": 9, "size": 1}"#);
+        std::fs::write(dir.path().join("c.json.v9.bak.2"), "older release's").unwrap();
+        load::<Fake>(path.clone(), FAKE);
+        std::fs::write(&path, r#"{"config_version": 9, "size": 2}"#).unwrap();
+        let loaded = load::<Fake>(path.clone(), FAKE);
+        assert_eq!(loaded.data, fake(&[], 2));
+        let notice = loaded.notice.unwrap();
+        assert!(
+            notice.contains("newer") && !notice.contains(".bak"),
+            "{notice}"
         );
+        assert_eq!(
+            files(&dir),
+            ["c.json", "c.json.v9.bak", "c.json.v9.bak.2"],
+            "none added, none removed"
+        );
+        assert_eq!(json_of(&dir.path().join("c.json.v9.bak"))["size"], 1);
+    }
+
+    #[test]
+    fn rereading_writes_nothing_and_takes_only_a_whole_file() {
+        let (dir, path) = with(r#"{"config_version": 2, "size": 1}"#);
+        let mut file = load::<Fake>(path.clone(), FAKE).file;
+        for (text, says) in [
+            (r#"{"config_version": 2, "size": 5}"#, Some(fake(&[], 5))),
+            (r#"{"config_version": 2, "si"#, None),
+            ("", None),
+            (r#"{"config_version": 2, "size": "big"}"#, None),
+            (r#"{"list": "a"}"#, Some(fake(&["a"], 0))),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(file.reread::<Fake>(), says, "{text}");
+            assert_eq!(read(&path), text);
+        }
+        // The last one is another version's: a save copies it first.
+        file.save(&fake(&["b"], 0)).unwrap();
+        assert_eq!(files(&dir), ["c.json", "c.json.v0.bak"]);
+        // Whole again, it is no longer owed a copy as a broken one.
+        std::fs::write(&path, "{").unwrap();
+        assert_eq!(file.reread::<Fake>(), None);
+        std::fs::write(&path, r#"{"config_version": 2}"#).unwrap();
+        assert!(file.reread::<Fake>().is_some());
+        file.save(&fake(&[], 3)).unwrap();
+        assert_eq!(files(&dir), ["c.json", "c.json.v0.bak"]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(file.reread::<Fake>(), None);
+    }
+
+    /// Nothing at the end of the link is a fresh start; without its folder a
+    /// save says so and leaves the link.
+    #[test]
+    fn a_link_to_nothing_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        std::os::unix::fs::symlink("dotfiles/c.json", &path).unwrap();
+        let mut loaded = load::<Fake>(path.clone(), FAKE);
+        assert_eq!((loaded.data, loaded.notice), (Fake::default(), None));
+        let error = loaded.file.save(&fake(&[], 1)).unwrap_err().to_string();
+        assert!(error.contains("dotfiles"), "{error}");
+        std::fs::create_dir(dir.path().join("dotfiles")).unwrap();
+        loaded.file.save(&fake(&[], 1)).unwrap();
+        assert!(path.is_symlink());
+        assert_eq!(json_of(&dir.path().join("dotfiles/c.json"))["size"], 1);
     }
 
     #[test]
@@ -795,7 +918,7 @@ mod tests {
     /// newest sample instead only while no release has written that version.
     fn check_samples<T: Default + Serialize + DeserializeOwned>(
         file: &str,
-        migrations: &[Migration],
+        migrations: &'static [Migration],
         mut full: T,
         without: &[fn(&mut T)],
     ) {

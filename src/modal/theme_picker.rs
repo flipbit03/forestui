@@ -13,8 +13,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 pub struct ThemePickerModal {
     /// Highlighted row, an index into [`crate::theme::THEMES`].
     pub index: usize,
-    /// Active slug when the picker opened, restored on Esc.
-    opened_with: &'static str,
+    /// The theme Esc goes back to: the one active when the picker opened, or
+    /// the one another forestui has saved since.
+    pub(super) opened_with: &'static str,
 }
 
 impl ThemePickerModal {

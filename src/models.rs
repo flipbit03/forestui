@@ -345,7 +345,7 @@ fn default_theme_name() -> String {
 }
 
 /// Application settings, persisted to `~/.config/forestui/settings.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_editor")]
     pub default_editor: String,
@@ -427,6 +427,24 @@ pub struct Settings {
 /// The sidebar's width before anyone drags the divider, and what a
 /// double-click on it goes back to.
 pub const DEFAULT_SIDEBAR_WIDTH: u16 = 35;
+
+impl Settings {
+    /// These settings with one change made to them: each setting that differs
+    /// between `from` and `to` as it is in `to`, and the rest left alone.
+    pub fn with_change(&self, from: &Self, to: &Self) -> Self {
+        let keys = |settings: &Self| match serde_json::to_value(settings) {
+            Ok(serde_json::Value::Object(keys)) => keys,
+            _ => serde_json::Map::new(),
+        };
+        let (mut now, from) = (keys(self), keys(from));
+        for (key, value) in keys(to) {
+            if from.get(&key) != Some(&value) {
+                now.insert(key, value);
+            }
+        }
+        serde_json::from_value(now.into()).unwrap_or_else(|_| to.clone())
+    }
+}
 
 fn default_sidebar_width() -> u16 {
     DEFAULT_SIDEBAR_WIDTH

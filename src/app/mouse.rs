@@ -480,6 +480,9 @@ impl App {
     fn release_divider(&mut self) {
         if self.divider.release() {
             self.save_sidebar_width();
+        } else {
+            // Another forestui may have chosen one during the press.
+            self.divider.width = self.settings.sidebar_width;
         }
         self.redraw = true;
     }
@@ -490,8 +493,12 @@ impl App {
         if self.settings.sidebar_width == self.divider.width {
             return;
         }
-        self.settings.sidebar_width = self.divider.width;
-        if let Err(error) = self.save_settings() {
+        let from = self.settings.clone();
+        let to = crate::models::Settings {
+            sidebar_width: self.divider.width,
+            ..from.clone()
+        };
+        if let Err(error) = self.change_settings(&from, &to) {
             self.notify(
                 format!("Could not save the sidebar width: {error}"),
                 crate::app::Severity::Error,

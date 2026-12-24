@@ -9,7 +9,7 @@ use crate::models::{CustomClaudeButton, Settings};
 use crate::text_input::TextInput;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-pub const EDITORS: [(&str, &str); 10] = [
+const EDITORS: [(&str, &str); 10] = [
     ("VS Code", "code"),
     ("Cursor", "cursor"),
     ("Neovim (tmux)", "nvim"),
@@ -87,9 +87,23 @@ impl SettingsTab {
     }
 }
 
+/// The theme some settings name; the default for a name nobody knows.
+pub(super) fn theme_slug(settings: &Settings) -> &'static str {
+    crate::theme::by_slug(&settings.theme_name)
+        .unwrap_or(&crate::theme::THEMES[0])
+        .slug
+}
+
 #[derive(Debug)]
 pub struct SettingsModal {
+    /// What the dialog opened on, as it would save it: the difference to what
+    /// it would save now is what the user changed.
+    base: Settings,
+    /// An index into [`EDITORS`], and past its end [`Self::custom_editor`].
     pub editor_index: usize,
+    /// The editor from the settings file when it is not one of ours: one more
+    /// choice, for as long as the dialog is open.
+    custom_editor: Option<String>,
     /// Slug of the theme this dialog will save. The *active* theme may run
     /// ahead of it while the picker previews; Save persists this, Cancel
     /// restores the theme the dialog opened with.
@@ -117,9 +131,6 @@ pub struct SettingsModal {
     /// checked on load, and the pickers only return valid ones.
     pub tab_separator: String,
     pub tab_separator_colour: String,
-    /// Not shown here — it is set by dragging the divider — but carried
-    /// through, so saving the dialog keeps the width (issue #74 R12).
-    pub sidebar_width: u16,
     /// Whether the user uninstalled the integration, for the Claude page's
     /// "automatic install" line. Display only: the opt-out lives in its own
     /// file (`claude_plugin::opted_out`), never in what Save writes.
@@ -176,15 +187,19 @@ impl SettingsModal {
     pub fn new(settings: &Settings) -> Self {
         // Resolve an unknown slug to the default once, here, so the dialog
         // and the picker only ever see valid themes.
-        let theme_slug = crate::theme::by_slug(&settings.theme_name)
-            .unwrap_or(&crate::theme::THEMES[0])
-            .slug;
+        let theme_slug = theme_slug(settings);
+        let editor = &settings.default_editor;
+        let known = EDITORS.iter().position(|(_, command)| command == editor);
+        let custom_editor =
+            (known.is_none() && !editor.trim().is_empty()).then(|| editor.to_string());
         let look = crate::services::tmux_status::TabLook::from_settings(settings);
-        Self {
-            editor_index: EDITORS
-                .iter()
-                .position(|(_, cmd)| *cmd == settings.default_editor)
-                .unwrap_or(0),
+        let mut modal = Self {
+            base: settings.clone(),
+            editor_index: match &custom_editor {
+                Some(_) => EDITORS.len(),
+                None => known.unwrap_or(0),
+            },
+            custom_editor,
             opened_with_theme: theme_slug,
             theme_slug,
             branch_prefix: TextInput::new(settings.branch_prefix.clone()).with_placeholder("feat/"),
@@ -198,7 +213,6 @@ impl SettingsModal {
             tab_icon_position: look.position,
             tab_separator: look.separator,
             tab_separator_colour: look.colour,
-            sidebar_width: settings.sidebar_width,
             // Unit tests render this page; they must not depend on the
             // developer's own opt-out.
             claude_plugin_opted_out: !cfg!(test) && crate::services::claude_plugin::opted_out(),
@@ -210,7 +224,55 @@ impl SettingsModal {
             // On the tab bar, where Left/Right already switch pages — the
             // first thing the dialog teaches is that it has more than one.
             focus: Self::FOCUS_TABS,
+        };
+        modal.base = modal.to_settings();
+        modal
+    }
+
+    /// The saved settings changed under the dialog: what the user edited here
+    /// stays as it is, and everything else shows what is saved now.
+    pub fn settings_changed(&mut self, now: &Settings) {
+        let edited = self.to_settings();
+        let fresh = Self::new(now);
+        let merged = fresh.base.with_change(&self.base, &edited);
+        let mut next = Self::new(&merged);
+        next.base = fresh.base;
+        next.opened_with_theme = fresh.theme_slug;
+        next.custom_editor = next
+            .custom_editor
+            .or(fresh.custom_editor)
+            .or(self.custom_editor.take());
+        if next.branch_prefix.value() == self.branch_prefix.value() {
+            // With its cursor where it was.
+            next.branch_prefix = self.branch_prefix.clone();
         }
+        next.tab = self.tab;
+        next.focus = self.focus;
+        next.scroll = self.scroll.clone();
+        next.page_rows = self.page_rows.clone();
+        *self = next;
+    }
+
+    /// What the editor control says.
+    pub fn editor_label(&self) -> String {
+        match (EDITORS.get(self.editor_index), &self.custom_editor) {
+            (Some((name, _)), _) => name.to_string(),
+            (None, Some(command)) => {
+                format!("{} (custom)", crate::util::truncate(command, 40))
+            }
+            (None, None) => String::new(),
+        }
+    }
+
+    fn editor_command(&self) -> &str {
+        match (EDITORS.get(self.editor_index), &self.custom_editor) {
+            (None, Some(command)) => command,
+            (known, _) => known.unwrap_or(&EDITORS[0]).1,
+        }
+    }
+
+    fn editor_count(&self) -> usize {
+        EDITORS.len() + usize::from(self.custom_editor.is_some())
     }
 
     /// The focus ring of the current page: the tab bar, the page's
@@ -263,7 +325,7 @@ impl SettingsModal {
 
     fn to_settings(&self) -> Settings {
         Settings {
-            default_editor: EDITORS[self.editor_index].1.to_string(),
+            default_editor: self.editor_command().to_string(),
             branch_prefix: self.branch_prefix.value().to_string(),
             theme_name: self.theme_slug.to_string(),
             custom_buttons: self.custom_buttons.clone(),
@@ -276,7 +338,8 @@ impl SettingsModal {
             tab_icon_position: self.tab_icon_position.slug().to_string(),
             tab_separator: self.tab_separator.clone(),
             tab_separator_colour: self.tab_separator_colour.clone(),
-            sidebar_width: self.sidebar_width,
+            // Set by dragging the divider; there is no control for it here.
+            sidebar_width: self.base.sidebar_width,
         }
     }
 
@@ -326,11 +389,11 @@ impl SettingsModal {
                 return ModalOutcome::None;
             }
             (Self::FOCUS_EDITOR, KeyCode::Left) => {
-                self.editor_index = wrap_dec(self.editor_index, EDITORS.len());
+                self.editor_index = wrap_dec(self.editor_index, self.editor_count());
                 return ModalOutcome::None;
             }
             (Self::FOCUS_EDITOR, KeyCode::Right) => {
-                self.editor_index = (self.editor_index + 1) % EDITORS.len();
+                self.editor_index = (self.editor_index + 1) % self.editor_count();
                 return ModalOutcome::None;
             }
             // Auto → On → Off, and back the other way.
@@ -421,9 +484,10 @@ impl SettingsModal {
                 Modal::CustomButtons(CustomButtonsModal::new(self.custom_buttons.clone())),
             )),
             (Self::FOCUS_CANCEL, KeyCode::Enter) => self.close_without_saving(),
-            (_, KeyCode::Enter) => {
-                ModalOutcome::Submit(ModalResult::SettingsSaved(Box::new(self.to_settings())))
-            }
+            (_, KeyCode::Enter) => ModalOutcome::Submit(ModalResult::SettingsSaved {
+                from: Box::new(self.base.clone()),
+                to: Box::new(self.to_settings()),
+            }),
             _ => ModalOutcome::None,
         }
     }
@@ -446,6 +510,37 @@ mod tests {
         assert_eq!(back.sidebar_width, 50);
     }
 
+    /// An editor that is not in the list is one more choice, and stays one
+    /// after cycling away from it.
+    #[test]
+    fn a_custom_editor_is_a_choice_of_its_own() {
+        let settings = Settings {
+            default_editor: "zed --wait".into(),
+            ..Settings::default()
+        };
+        let mut modal = SettingsModal::new(&settings);
+        assert_eq!(modal.editor_label(), "zed --wait (custom)");
+        assert_eq!(modal.to_settings().default_editor, "zed --wait");
+        modal.focus = SettingsModal::FOCUS_EDITOR;
+        modal.handle_key(key(KeyCode::Right));
+        assert_eq!(modal.to_settings().default_editor, EDITORS[0].1);
+        modal.handle_key(key(KeyCode::Left));
+        assert_eq!(modal.to_settings().default_editor, "zed --wait");
+        for _ in 0..=EDITORS.len() {
+            modal.handle_key(key(KeyCode::Right));
+        }
+        assert_eq!(modal.editor_label(), "zed --wait (custom)", "full circle");
+
+        // One from the list adds nothing to it.
+        let mut modal = SettingsModal::new(&Settings::default());
+        modal.focus = SettingsModal::FOCUS_EDITOR;
+        for _ in 0..EDITORS.len() {
+            assert!(!modal.editor_label().contains("custom"));
+            modal.handle_key(key(KeyCode::Right));
+        }
+        assert_eq!(modal.to_settings(), modal.base);
+    }
+
     #[test]
     fn settings_cycles_selects_and_saves() {
         let mut modal = SettingsModal::new(&Settings::default());
@@ -458,7 +553,7 @@ mod tests {
 
         modal.focus = SettingsModal::FOCUS_SAVE;
         match modal.handle_key(key(KeyCode::Enter)) {
-            ModalOutcome::Submit(ModalResult::SettingsSaved(s)) => {
+            ModalOutcome::Submit(ModalResult::SettingsSaved { to: s, .. }) => {
                 assert_eq!(s.default_editor, EDITORS[modal.editor_index].1);
             }
             other => panic!("unexpected outcome: {other:?}"),
@@ -602,7 +697,7 @@ mod tests {
         assert_eq!(EDITORS[modal.editor_index].1, editor);
 
         modal.focus = SettingsModal::FOCUS_SAVE;
-        let ModalOutcome::Submit(ModalResult::SettingsSaved(saved)) =
+        let ModalOutcome::Submit(ModalResult::SettingsSaved { to: saved, .. }) =
             modal.handle_key(key(KeyCode::Enter))
         else {
             panic!("Save must submit the settings");
@@ -712,7 +807,7 @@ mod tests {
         modal.handle_key(key(KeyCode::Enter));
 
         modal.focus = SettingsModal::FOCUS_SAVE;
-        let ModalOutcome::Submit(ModalResult::SettingsSaved(saved)) =
+        let ModalOutcome::Submit(ModalResult::SettingsSaved { to: saved, .. }) =
             modal.handle_key(key(KeyCode::Enter))
         else {
             panic!("Save must submit the settings");
@@ -749,7 +844,7 @@ mod tests {
         settings.theme_slug = "nord";
         settings.focus = SettingsModal::FOCUS_SAVE;
 
-        let ModalOutcome::Submit(ModalResult::SettingsSaved(saved)) =
+        let ModalOutcome::Submit(ModalResult::SettingsSaved { to: saved, .. }) =
             settings.handle_key(key(KeyCode::Enter))
         else {
             panic!("Save must submit the settings");
